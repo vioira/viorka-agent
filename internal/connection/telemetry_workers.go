@@ -123,7 +123,7 @@ func startTelemetryWorkers(parent context.Context, s telemetrySources) *telemetr
 			<-timer.C
 			for {
 				at := time.Now()
-				round, stop := context.WithTimeout(ctx, 5*time.Second)
+				round, stop := context.WithTimeout(ctx, 12*time.Second)
 				err := s.probe(round, at)
 				stop()
 				select {

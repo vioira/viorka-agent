@@ -1,9 +1,19 @@
 package config
 
-import "testing"
+import (
+	"fmt"
+	"testing"
+)
 
 func TestTCPProbeValidation(t *testing.T) {
 	valid := TCPProbe{Targets: []string{"example.com:443", "1.1.1.1:443", "[2606:4700:4700::1111]:443"}, IntervalSeconds: 60, TimeoutMS: 1000, WindowSeconds: 600}
+	if err := valid.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	valid.Targets = nil
+	for i := range 30 {
+		valid.Targets = append(valid.Targets, fmt.Sprintf("probe%d.example.com:443", i))
+	}
 	if err := valid.Validate(); err != nil {
 		t.Fatal(err)
 	}

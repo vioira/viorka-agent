@@ -85,7 +85,7 @@ func (p *TCPProbes) Snapshot(at time.Time) *v1.TelemetryTCPProbeBatch {
 	return snapshot // Published batches and their targets are immutable.
 }
 
-// Sample performs one serial round and publishes all targets atomically.
+// Sample performs one bounded round and publishes all targets atomically.
 func (p *TCPProbes) Sample(ctx context.Context, at time.Time) (*v1.TelemetryTCPProbeBatch, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -98,23 +98,33 @@ func (p *TCPProbes) Sample(ctx context.Context, at time.Time) (*v1.TelemetryTCPP
 	if len(p.settings.Targets) == 0 {
 		return nil, nil
 	}
-	histories := make(map[string]*rollingProbeHistory, len(p.settings.Targets))
-	for _, target := range p.settings.Targets {
-		h := &rollingProbeHistory{}
-		if previous := p.histories[target]; previous != nil {
-			h.observations = slices.Clone(previous.observations)
-		}
-		ms, ok := p.measure(ctx, target)
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		h.observations = append(h.observations, tcpObservation{p.now(), ms, !ok})
-		histories[target] = h
+	targets := p.settings.Targets
+	observations := make([]tcpObservation, len(targets))
+	// Keep short rounds serial. Four workers can finish 30 one-second attempts within the round deadline.
+	workers := min(4, (len(targets)+2)/3)
+	var wg sync.WaitGroup
+	for worker := range workers {
+		wg.Go(func() {
+			for i := worker; i < len(targets) && ctx.Err() == nil; i += workers {
+				ms, ok := p.measure(ctx, targets[i])
+				observations[i] = tcpObservation{p.now(), ms, !ok}
+			}
+		})
 	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	histories := make(map[string]*rollingProbeHistory, len(targets))
 	completed := p.now()
 	batch := &v1.TelemetryTCPProbeBatch{SampledAt: completed.UTC(), Targets: make([]*v1.TelemetryTCPProbe, 0, len(p.settings.Targets))}
-	for _, target := range p.settings.Targets {
-		h := histories[target]
+	for i, target := range targets {
+		h := p.histories[target]
+		if h == nil {
+			h = &rollingProbeHistory{}
+		}
+		h.observations = append(h.observations, observations[i])
+		histories[target] = h
 		cutoff := completed.Add(-TCPProbeWindow)
 		h.observations = slices.DeleteFunc(h.observations, func(o tcpObservation) bool { return !o.at.After(cutoff) })
 		if len(h.observations) > tcpProbeSamples {

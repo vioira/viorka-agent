@@ -17,8 +17,8 @@ type TCPProbe struct {
 }
 
 func (p TCPProbe) Validate() error {
-	if len(p.Targets) > 3 || p.TimeoutMS < 100 || p.TimeoutMS > 1000 {
-		return fmt.Errorf("tcp_probe requires at most 3 targets and timeout 100–1000ms")
+	if p.TimeoutMS < 100 || p.TimeoutMS > 1000 {
+		return fmt.Errorf("tcp_probe requires timeout 100–1000ms")
 	}
 	return v1.ValidateTCPProbeTargets(p.Targets)
 }

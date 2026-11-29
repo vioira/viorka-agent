@@ -30,18 +30,18 @@ func (s *Store) ReadTelemetrySettings(value any) error {
 	if err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > 16384 {
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > v1.TelemetryMaxFrameBytes {
 		return fmt.Errorf("unsafe telemetry settings file")
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || stat.Nlink != 1 || int(stat.Uid) != os.Geteuid() {
 		return fmt.Errorf("unsafe telemetry settings ownership")
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, 16385))
+	raw, err := io.ReadAll(io.LimitReader(f, v1.TelemetryMaxFrameBytes+1))
 	if err != nil {
 		return err
 	}
-	if len(raw) > 16384 {
+	if len(raw) > v1.TelemetryMaxFrameBytes {
 		return fmt.Errorf("telemetry settings file too large")
 	}
 	return v1.DecodeTelemetry(raw, value, false)

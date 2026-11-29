@@ -2,6 +2,7 @@ package v1
 
 import (
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"strconv"
@@ -9,10 +10,13 @@ import (
 	"unicode/utf8"
 )
 
+const MaxTCPProbeTargets = 30
+const ExpandedTCPProbeCapability = "node.tcp_probe.expanded.v1"
+
 // ValidateTCPProbeTargets validates both local bootstrap and Panel settings.
 func ValidateTCPProbeTargets(targets []string) error {
-	if len(targets) > 3 {
-		return fmt.Errorf("tcp_probe allows at most 3 targets")
+	if len(targets) > MaxTCPProbeTargets {
+		return fmt.Errorf("tcp_probe allows at most %d targets", MaxTCPProbeTargets)
 	}
 	seen := map[string]bool{}
 	for _, target := range targets {
@@ -71,4 +75,18 @@ func ValidateTCPProbeNames(targets, names []string) error {
 		}
 	}
 	return nil
+}
+
+func ValidateTCPProbeResults(probes []*TelemetryTCPProbe) error {
+	if len(probes) == 0 || len(probes) > MaxTCPProbeTargets {
+		return fmt.Errorf("invalid TCP probe result count")
+	}
+	targets := make([]string, 0, len(probes))
+	for _, p := range probes {
+		if p == nil || math.IsNaN(p.Ping) || p.Ping > 60000 || (p.Ping < 0 && p.Ping != -1) || p.Loss > 100 || (p.Ping == -1) != (p.Loss == 100) {
+			return fmt.Errorf("invalid TCP probe observation")
+		}
+		targets = append(targets, p.Target)
+	}
+	return ValidateTCPProbeTargets(targets)
 }

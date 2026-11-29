@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/vioira/viorka-agent/internal/config"
 	"log/slog"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -256,5 +258,33 @@ func TestTCPProbeDiagnostics(t *testing.T) {
 				t.Fatal(record)
 			}
 		})
+	}
+}
+
+func TestTCPProbeExpandedRoundPreservesOrder(t *testing.T) {
+	p := probeForTest()
+	targets := make([]string, 30)
+	for i := range targets {
+		targets[i] = fmt.Sprintf("probe%d.example.org:443", i)
+	}
+	p.Configure(&config.TCPProbe{Targets: targets, TimeoutMS: 100})
+	var active, peak, calls atomic.Int32
+	p.dial = func(context.Context, string, string) (net.Conn, error) {
+		n := active.Add(1)
+		defer active.Add(-1)
+		for m := peak.Load(); n > m && !peak.CompareAndSwap(m, n); m = peak.Load() {
+		}
+		calls.Add(1)
+		time.Sleep(time.Millisecond)
+		return nil, errors.New("test connection refused")
+	}
+	batch, err := p.Sample(context.Background(), time.Now())
+	if err != nil || len(batch.Targets) != 30 || calls.Load() != 30 || peak.Load() > 4 {
+		t.Fatal(batch, err, calls.Load(), peak.Load())
+	}
+	for i, result := range batch.Targets {
+		if result.Target != targets[i] || result.Ping != -1 || result.Loss != 100 {
+			t.Fatal(i, result)
+		}
 	}
 }

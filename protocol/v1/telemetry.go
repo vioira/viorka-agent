@@ -106,18 +106,8 @@ func (b TelemetryBatch) ValidateIdentity(node string, now time.Time, reportSecon
 			if batch.SampledAt.IsZero() || batch.SampledAt.After(f.SampledAt) || f.SampledAt.Sub(batch.SampledAt) >= 120*time.Second {
 				return errors.New("invalid TCP probe batch time")
 			}
-			seen := map[string]bool{}
-			for _, p := range batch.Targets {
-				if p == nil {
-					return errors.New("nil TCP probe")
-				}
-				if err := ValidateTCPProbeTargets([]string{p.Target}); err != nil {
-					return err
-				}
-				if seen[p.Target] || (p.Ping < 0 && p.Ping != -1) || (p.Ping == -1) != (p.Loss == 100) {
-					return errors.New("invalid TCP probe observation")
-				}
-				seen[p.Target] = true
+			if err := ValidateTCPProbeResults(batch.Targets); err != nil {
+				return err
 			}
 		}
 		previous = f.Sequence

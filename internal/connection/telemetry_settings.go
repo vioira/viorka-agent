@@ -13,22 +13,24 @@ import (
 )
 
 type savedTelemetrySettings struct {
-	PanelURL string               `json:"panel_url"`
-	NodeID   string               `json:"node_id"`
-	Settings v1.TelemetrySettings `json:"settings"`
+	ExpandedTCPProbes bool                 `json:"expanded_tcp_probes,omitempty"`
+	PanelURL          string               `json:"panel_url"`
+	NodeID            string               `json:"node_id"`
+	Settings          v1.TelemetrySettings `json:"settings"`
 }
 
 // telemetrySettings is owned by the scheduler. Persistence is independent of
 // legacy settings and live lease state; a restart never restores a live lease.
 type telemetrySettings struct {
-	configureProbe func(*v1.TelemetryTCPProbeSettings)
-	validate       func(v1.TelemetryTrafficSettings) error
-	configure      func(v1.TelemetryTrafficSettings) error
-	logger         *slog.Logger
-	setLogLevel    func(string)
-	panel, node    string
-	current        *v1.TelemetrySettings
-	write          func(string, any) error
+	legacyProbeSettings bool
+	configureProbe      func(*v1.TelemetryTCPProbeSettings)
+	validate            func(v1.TelemetryTrafficSettings) error
+	configure           func(v1.TelemetryTrafficSettings) error
+	logger              *slog.Logger
+	setLogLevel         func(string)
+	panel, node         string
+	current             *v1.TelemetrySettings
+	write               func(string, any) error
 }
 
 func loadTelemetrySettings(store *state.Store, id state.Identity) (*telemetrySettings, error) {
@@ -45,6 +47,7 @@ func loadTelemetrySettings(store *state.Store, id state.Identity) (*telemetrySet
 		return nil, fmt.Errorf("telemetry settings identity or values invalid")
 	}
 	settings.current = &saved.Settings
+	settings.legacyProbeSettings = !saved.ExpandedTCPProbes
 	return settings, nil
 }
 func (s *telemetrySettings) apply(next v1.TelemetrySettings) v1.TelemetrySettingsResult {
@@ -57,7 +60,7 @@ func (s *telemetrySettings) apply(next v1.TelemetrySettings) v1.TelemetrySetting
 		result.ErrorCode = "invalid_settings"
 	case s.current != nil && next.Revision < s.current.Revision:
 		result.ErrorCode = "stale_revision"
-	case s.current != nil && next.Revision == s.current.Revision && !sameTelemetrySettings(next, *s.current):
+	case s.current != nil && next.Revision == s.current.Revision && !s.matchesSaved(next):
 		result.ErrorCode = "revision_conflict"
 	default:
 		if s.validate != nil {
@@ -66,7 +69,7 @@ func (s *telemetrySettings) apply(next v1.TelemetrySettings) v1.TelemetrySetting
 				return result
 			}
 		}
-		if err := s.write("node-telemetry-settings.json", savedTelemetrySettings{s.panel, s.node, next}); err != nil {
+		if err := s.write("node-telemetry-settings.json", savedTelemetrySettings{ExpandedTCPProbes: true, PanelURL: s.panel, NodeID: s.node, Settings: next}); err != nil {
 			result.ErrorCode = "persist_failed"
 			return result
 		}
@@ -80,6 +83,7 @@ func (s *telemetrySettings) apply(next v1.TelemetrySettings) v1.TelemetrySetting
 			s.configureProbe(next.TcpProbe)
 		}
 		s.current = &next
+		s.legacyProbeSettings = false
 		if s.setLogLevel != nil {
 			s.setLogLevel(next.LogLevel)
 		}
@@ -90,6 +94,20 @@ func (s *telemetrySettings) apply(next v1.TelemetrySettings) v1.TelemetrySetting
 		result.AppliedRevision = next.Revision
 	}
 	return result
+}
+
+// On the first connection after upgrade, the legacy Panel projection can be
+// expanded at the same revision only if its three saved rows match exactly.
+func (s *telemetrySettings) matchesSaved(next v1.TelemetrySettings) bool {
+	if s.legacyProbeSettings && s.current.TcpProbe != nil && len(s.current.TcpProbe.Targets) == 3 && next.TcpProbe != nil && len(next.TcpProbe.Targets) > 3 {
+		prefix := *next.TcpProbe
+		prefix.Targets = prefix.Targets[:3]
+		if len(prefix.Names) > 3 {
+			prefix.Names = prefix.Names[:3]
+		}
+		next.TcpProbe = &prefix
+	}
+	return sameTelemetrySettings(next, *s.current)
 }
 
 // An empty inherited target set is the explicit form of the original default.

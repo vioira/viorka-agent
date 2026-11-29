@@ -53,7 +53,7 @@ flowchart TB
 | `GOOS == "linux"` | `node.cpu_cores.v1` | 逻辑 CPU 核数（`/proc/self/status` `Cpus_allowed_list`） |
 | 签名构建且官方受管服务匹配 | `agent.update.v1` | Panel 触发的签名自更新与试运行回滚 |
 | Linux `amd64`/`arm64` + root + systemd/OpenRC | `engine.manage.v8`、`engine.endpoints.v1`、`engine.recovery.v1`、`engine.outbound.shadowsocks.v1`、`engine.relay.probe.v1` | 托管引擎全生命周期、已发布公网入口备份、恢复核对、Shadowsocks 共享出口、Realm 线路检查 |
-| `telemetry_v3` 为 `true`（默认） | `node.telemetry.v3`、`node.telemetry.activation.v1`、`node.traffic.v1`、`node.traffic.daily.v1`、`node.uptime.slow.v1`、`node.tcp_probe.v2`、`node.tcp_probe.settings.v2` | Telemetry v3 监控、激活确认、计费周期/日流量、慢速运行时长、TCP 线路探测与远程配置 |
+| `telemetry_v3` 为 `true`（默认） | `node.telemetry.v3`、`node.telemetry.activation.v1`、`node.traffic.v1`、`node.traffic.daily.v1`、`node.uptime.slow.v1`、`node.tcp_probe.v2`、`node.tcp_probe.settings.v2`、`node.tcp_probe.expanded.v1` | Telemetry v3 监控、激活确认、计费周期/日流量、慢速运行时长、TCP 线路探测与远程配置 |
 
 ## 4. 管理连接与并发模型
 

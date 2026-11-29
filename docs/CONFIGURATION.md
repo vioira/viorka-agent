@@ -29,7 +29,7 @@ viorka-agent config-check --config /root/.viorka-agent/agent.json --registration
 | `ca_file` | `string` | 否 | `""` | 可选私有 CA PEM 文件路径，附加至系统信任池并继续严格校验主机名 |
 | `telemetry_v3` | `bool` | 否 | `true` | `true` 启用 Telemetry v3 协商；`false` 明确关闭监控采集与上报 |
 | `telemetry_buffer_bytes` | `int` | 否 | `0`（生效 `524288`） | 未确认指标内存补传上限，仅允许 `0`、`524288`（512 KiB / 512 条）或 `1048576`（1 MiB / 1024 条） |
-| `dns_fallback_servers` | `string[]` | 否 | `[]` | 最多 3 个不重复单播 `IP:port`（端口 `1..65535`，拒绝域名、组播、未指定地址与 IPv6 zone） |
+| `dns_fallback_servers` | `string[]` | 否 | `[]` | 最多 30 个不重复单播 `IP:port`（端口 `1..65535`，拒绝域名、组播、未指定地址与 IPv6 zone） |
 | `network_filter` | `object` | 否 | 默认过滤 | 可选 `include` / `exclude` 网卡匹配规则 |
 | `tcp_probe` | `object` | 否 | `null` | 本地 TCP 探测目标与超时。协商远程设置后，Panel 可覆盖目标列表 |
 
@@ -91,7 +91,7 @@ viorka-agent config-check --config /root/.viorka-agent/agent.json --registration
 
 Panel 协商 `node.tcp_probe.settings.v2` 后，可通过 `TelemetrySettings.tcp_probe` 覆盖目标列表。该字段省略时使用本地目标。超时始终由本地配置决定，省略本地 `tcp_probe` 时使用 1000 毫秒。即使配置了目标，Agent 也只在 `node.telemetry.ready` 确认 `tcp_probe: true` 后执行探测。
 
-- `targets`：最多 3 个不重复的公网 `host:port`（端口 `1..65535`，拒绝私网、保留地址与含内网解析结果的域名）。
+- `targets`：最多 30 个不重复的公网 `host:port`（端口 `1..65535`，拒绝私网、保留地址与含内网解析结果的域名）。
 - `timeout_ms`：本地 `tcp_probe` 非空时必填，范围 `100..1000` 毫秒（覆盖 DNS 解析与 TCP 建连总预算）。
 - 兼容字段 `interval_seconds`、`window_seconds` 可被解析但已忽略；采集周期与统计窗口固定为 20 秒与 120 秒。
 

@@ -246,3 +246,17 @@ func TestManagedTCPProbeSettingsApply(t *testing.T) {
 		t.Fatal("failed persistence changed targets", result)
 	}
 }
+
+func TestExpandedTCPProbeRevisionAfterUpgrade(t *testing.T) {
+	old := v1.DefaultTelemetrySettings()
+	old.TcpProbe = &v1.TelemetryTCPProbeSettings{Targets: []string{"a.example:80", "b.example:80", "c.example:80"}, Names: []string{"A", "B", "C"}, UseGlobal: true}
+	next := old
+	next.TcpProbe = &v1.TelemetryTCPProbeSettings{Targets: []string{"a.example:80", "b.example:80", "c.example:80", "d.example:80"}, Names: []string{"A", "B", "C", "D"}, UseGlobal: true}
+	s := telemetrySettings{current: &old, legacyProbeSettings: true, write: func(string, any) error { return nil }}
+	if result := s.apply(next); result.State != "applied" || s.legacyProbeSettings {
+		t.Fatal(result)
+	}
+	if result := s.apply(old); result.ErrorCode != "revision_conflict" {
+		t.Fatal(result)
+	}
+}
