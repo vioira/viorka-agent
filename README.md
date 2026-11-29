@@ -1,96 +1,100 @@
 # Viorka Agent
 
-> M0 当前状态：已实现注册、签名会话、WSS、重连/吊销和只读 node.inspect；完整运行说明与未完成验收见 [GETTING_STARTED.md](docs/GETTING_STARTED.md)。
-**Viorka** 的独立节点守护进程项目。负责 VPS/NAT 节点本地资源探测、受控任务执行、代理核心生命周期管理和运行状态汇报。
+**Viorka** 的独立节点守护进程仓库。负责向 Panel 主动建立加密管理通道、采集主机与网络监控指标、维护月/日流量账本，以及在受支持的 Linux 主机上受控管理代理引擎生命周期。
 
-> 当前状态：**M0 本机通信闭环已实现**。已提供注册/WSS、心跳/重连/吊销和只读节点检查；代理核心安装/启动/配置下发仍未实现，真实 NAT VPS 验收待完成。
+## 设计边界
 
-## 核心约束
+- **主动出站连接**：仅通过 HTTPS / WSS 向 Panel 发起出站连接，不监听入站管理端口，不要求公网 IP 或 UDP。
+- **控制面与数据面分离**：代理业务流量由 `sing-box`、`Xray`、`Realm` 等独立进程承载，Agent 仅负责控制与观测。
+- **离线与卸载保护**：Panel 失联、Agent 重启或卸载都不会停止已有代理服务，也不删除用户身份、配置或第三方服务。
+- **无通用远程 Shell**：只接受经协议校验和能力协商的白名单类型化任务，不执行远端命令字符串或任意脚本。
 
-- Agent 主动通过 HTTPS / WSS 连接 Panel，不需要 VPS 开放管理端口。
-- 正常代理流量由 Xray / sing-box / Realm 等进程处理，Agent 只负责控制。
-- 独立版本和发布周期，协议需要向后兼容。
-- 运行需尽量适应 Debian、Ubuntu、Alpine、NAT 小鸡和受限 TCP/UDP 网络。
-- Agent 不应默认成为可远程任意执行系统命令的高权限 Shell。
-- 面板离线时已有代理进程继续运行，任务按可恢复语义处理。
+## 当前实现能力
 
-主机监控新增 Linux CPU、内存/Swap、负载、根文件系统和网卡流量；监控范围及限制见 [MONITORING.md](docs/MONITORING.md)。
+- **身份与管理通道**：Ed25519 本地密钥、单节点/批量注册、显式换钥重注册、Challenge-Response 短期会话复用、严格 TLS 校验、Panel 公开地址迁移（`panel.origin.v1`）、断线指数退避重连与优雅停机通知。
+- **Telemetry v3 监控与流量账本**：Linux CPU、内存/Swap、套接字、网卡速率、负载、进程数、去重本地文件系统容量、底层整盘磁盘 I/O 汇总、公网 IPv4/IPv6、TCP 线路探测（`node.tcp_probe.v2`）、本地持久化月/日流量账本（`traffic.dat`）与 `traffic.calibrate` 校准；支持无订阅 HTTP POST 与实时订阅 WSS 自动切换及有界内存补传。
+- **托管代理引擎（`engine.manage.v8`）**：在 Linux `amd64`/`arm64` + root + systemd/OpenRC 环境下管理 `sing-box 1.14.4`、`xray 26.10.31`、`realm 2.9.6` 的固定清单下载、SHA-256 校验、结构化配置渲染、端口/目标预检、原子切换、健康检查、失败回滚、配置只读核对、托管引擎恢复与 Realm 线路探测；拒绝接管第三方服务。
+- **更新与诊断**：只读版本检查（`update-check`）、官方后台安装的 Ed25519 签名自更新与试运行回滚（`agent.update.v1` + `viorka-agent-supervisor`），以及 `doctor` 本机/公网 IP/Panel 传输层诊断。
 
-## 一行安装并接入
+## 快速安装与卸载
 
-在 Panel 添加节点后，复制安装命令到 Linux 节点运行，命令已包含一次性令牌，无需再次输入：
+在 Panel 添加节点后，复制生成的一行安装命令到 Linux `amd64`/`arm64` 节点执行（令牌通过标准输入传入）：
 
 ```sh
 (installer=$(mktemp) && trap 'rm -f "$installer"' 0 && curl -fsSL --proto '=https' --proto-redir '=https' 'https://raw.githubusercontent.com/vioira/viorka-agent/main/install.sh' > "$installer" && printf '%s\n' '面板生成的一次性令牌' | sh "$installer" install --url='https://panel.example.com' --token-stdin)
 ```
 
-单节点首次注册使用一次性令牌。原节点重新注册的命令另带 `--reenroll-node=ID`，批量注册命令另带 `--registration`。三种命令都含有令牌，请勿分享完整命令。
-
-安装默认直连 GitHub。可在面板安装弹层选择 GitHub 下载代理，或在手动运行安装脚本时添加 `--github-proxy=https://ghfast.top`。请使用信任的代理。
-
-需要入口脚本和正式 Release 已发布。默认以 root 安装 systemd/OpenRC 后台服务并设置开机自启；无服务管理器时使用 `--foreground` 前台运行。升级已有安装时无需提供面板地址和注册令牌，更新版本、复用配置和身份并重启后台 Agent；下载失败后可直接重试。详细参数、私有 CA、失败恢复与发布前提见 [安装说明](packaging/README.md)。
-
-一键卸载（保留身份、配置和代理服务；需先发布包含卸载入口的脚本）：
+- 原节点换钥重新注册附加 `--reenroll-node=ID`；批量注册附加 `--registration`。
+- 需要通过代理访问 GitHub Release 时附加 `--github-proxy=https://代理前缀`；无 root 或无 systemd/OpenRC 时附加 `--foreground`。
+- 已安装节点直接升级复用现有配置与身份，无需 `--url` 和令牌。
+- 一键卸载（停止并移除自管 Agent 服务与二进制，保留配置、身份和代理引擎）：
 
 ```sh
 curl -fsSL --proto '=https' --proto-redir '=https' 'https://raw.githubusercontent.com/vioira/viorka-agent/main/install.sh' | sh -s -- uninstall
 ```
 
-后台模式以 root 执行；前台安装先停止 Agent，再由原用户追加 `--foreground` 执行卸载。已下载脚本可直接运行 `sh install.sh uninstall`。
+完整安装参数、systemd/OpenRC 管理、日志查看、私有 CA、自更新和故障恢复见 [安装与发布说明](packaging/README.md)。
 
-## 使用当前脚手架
+## 源码构建与常用命令
 
-源码构建需要 Go 1.26 或以上版本。
+构建需要 **Go 1.26+**（以 `go.mod` 为准）：
 
 ```bash
 go test ./...
-go run ./cmd/viorka-agent version
-go run ./cmd/viorka-agent doctor
-# 验证配置（不会实际连接到 Panel）
-go run ./cmd/viorka-agent config-check --config ./examples/agent.example.json
+make build
+./bin/viorka-agent version
+./bin/viorka-agent doctor
+./bin/viorka-agent config-check --config ./examples/agent.example.json
+./bin/viorka-agent update-check
 ```
 
-`run --config PATH` 使用已注册身份运行；配置无效、未注册、身份吊销或证书校验失败会明确退出。
-
-在服务器从 `main` 更新源码并运行测试节点，可使用 `bash scripts/run-test-node.sh`。首次注册和复用旧测试目录的步骤见[入门指南](docs/GETTING_STARTED.md#从-main-分支运行服务器测试节点)。
+- 首次注册：`./bin/viorka-agent register --config PATH --token-stdin`
+- 运行节点：`./bin/viorka-agent run --config PATH`
+- 从 `main` 分支拉取源码并运行测试节点：`bash scripts/run-test-node.sh`（详见 [入门指南](docs/GETTING_STARTED.md#从-main-分支运行服务器测试节点)）
 
 ## 目录结构
 
 ```text
 viorka-agent/
-├── cmd/viorka-agent/    # 可执行入口
-├── internal/app/        # 命令与生命周期
-├── internal/connection/ # 长连接/重连（设计占位）
-├── internal/collector/  # 节点信息采集
-├── internal/executor/   # 白名单任务执行（设计占位）
-├── internal/runtime/    # 引擎接口及 sing-box / Xray / Realm 适配器目录
-├── internal/config/     # 配置发布和回滚（设计占位）
-├── internal/state/      # 本地任务记录（设计占位）
-├── internal/supervisor/ # systemd/OpenRC 运行管理（设计占位）
-├── internal/updater/    # 版本检查、签名更新、进程切换和回滚
-├── protocol/v1/         # 当前协议数据模型（M0 改成从 schema 生成）
-├── packaging/           # 服务管理草案模板
-├── examples/            # 配置示例
-└── docs/                # Agent 设计、安装、安全和开发规范
+├── cmd/viorka-agent/    # CLI 入口
+├── internal/app/        # 子命令解析、doctor、update-check 与退出码
+├── internal/config/     # 本地 bootstrap 配置校验、网卡过滤与 TCP 探测校验
+├── internal/connection/ # 注册、重注册、会话协调、WSS 管理循环与 Telemetry v3 调度/传输
+├── internal/collector/  # 资产、CPU/内存/网络/磁盘/文件系统/公网 IP 与 TCP 探测采集
+├── internal/executor/   # 白名单任务执行与本地任务 Journal（tasks.json / engine-tasks.json）
+├── internal/runtime/    # 托管引擎下载、校验、渲染、预检、systemd/OpenRC 生命周期与回滚
+│   ├── singbox/         # 预留子包（仅 doc.go，实现位于 internal/runtime）
+│   ├── xray/            # 预留子包（仅 doc.go，实现位于 internal/runtime）
+│   └── realm/           # 预留子包（仅 doc.go，实现位于 internal/runtime）
+├── internal/supervisor/ # 预留包（仅 doc.go，引擎监督位于 internal/runtime，自更新监管位于 internal/updater）
+├── internal/state/      # 状态目录锁、身份、遥测设置持久化与月/日流量账本
+├── internal/network/    # 系统优先 + DNS over TCP 备用解析器
+├── internal/updater/    # GitHub Release 检查、Ed25519 签名验证与独立监管进程自更新
+├── internal/version/    # 唯一版本常量（Version）
+├── protocol/v1/         # 与 Panel 同步的协议 Schema、生成模型、解码器、引擎清单与测试夹具
+├── packaging/           # 安装、服务管理与发布说明
+├── scripts/             # 本地校验、协议生成、回归测试、测试节点与交互式发布脚本
+├── examples/            # 本地配置示例
+├── install.sh           # POSIX sh 安装/服务/卸载入口脚本
+└── docs/                # 架构、配置、注册、监控、引擎、安全与开发文档
 ```
 
-## 文档
+## 文档索引
 
-- [Agent 架构](docs/AGENT_ARCHITECTURE.md)
-- [节点注册与身份](docs/REGISTRATION.md)
-- [配置与兼容](docs/CONFIGURATION.md)
-- [引擎适配接口](docs/RUNTIMES.md)
-- [安全和权限](docs/SECURITY.md)
-- [开发及路线图](docs/DEVELOPMENT.md)
+| 文档 | 内容 |
+| --- | --- |
+| [入门指南](docs/GETTING_STARTED.md) | CLI 命令与退出码、源码运行、安装摘要与服务器测试节点脚本 |
+| [架构说明](docs/AGENT_ARCHITECTURE.md) | 组件边界、模块职责、能力协商、WSS 并发循环与本地状态布局 |
+| [配置与本地状态](docs/CONFIGURATION.md) | `agent.json` 全部字段约束、备用 DNS、过滤规则、状态文件与 Origin 迁移 |
+| [注册与身份生命周期](docs/REGISTRATION.md) | 单节点/批量注册、换钥重注册、共享短期会话、删旧建新与引擎恢复 |
+| [节点监控与流量账本](docs/MONITORING.md) | Telemetry v3 采集分组、C/R/W 调度、HTTP/WSS 双出口、补传缓冲、月/日流量与 TCP 探测 |
+| [托管代理引擎](docs/RUNTIMES.md) | `sing-box` / `Xray` / `Realm` 生命周期、配置渲染、分流与出口、预检、回滚与第三方隔离 |
+| [安全与运行权限](docs/SECURITY.md) | 威胁模型、权限分层、白名单执行、文件安全、签名自更新与卸载边界 |
+| [开发、测试与发布](docs/DEVELOPMENT.md) | 构建验证、协议生成同步、测试矩阵、CI 流程与交互式发布 |
+| [安装与发布说明](packaging/README.md) | `install.sh` 全量参数、systemd/OpenRC 模板、syslog 与自更新运维 |
 
-Panel 仓库参见 `github.com/vioira/viorka`（占位路径，需确认 GitHub 组织名）；M0 前不要求跨仓库 Go module 依赖。
+配套控制平面仓库位于 `github.com/vioira/viorka`，协议权威 Schema 定义于 Panel 仓库的 `api/agent/v1/`。
 
 ## 许可证
 
-尚未确定；正式对外发布前补充项目许可证。
-
-官方后台服务支持由 Panel 发起的签名更新，自动更新默认关闭，发布和恢复步骤见 [安装说明](packaging/README.md#面板自动更新和手动更新)。
-
-只读检查版本：`viorka-agent update-check`；包含预发布：`viorka-agent update-check --prerelease`。
-使用配置中的备用 DNS：`viorka-agent update-check --config "$HOME/.viorka-agent/agent.json"`。
-输出精确候选版本和手动升级命令，流程见 [更新检查与受控升级](packaging/README.md#更新检查与受控升级)。
+尚未确定；正式对外公开发布前补充项目许可证。

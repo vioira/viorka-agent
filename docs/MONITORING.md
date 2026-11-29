@@ -1,18 +1,69 @@
-# 节点主机监控
+# 节点监控与流量账本（Telemetry v3）
 
-当前只支持 `node.telemetry.v3`，旧版 Agent 监控设置、REST 设置接口、v1/v2 指标上报和自动回退路径已移除。外层 Envelope 仍为 1.0；监控能力必须单独协商。Panel 与 Agent 需要配套升级，不能再依赖旧版监控兼容。
+Agent 仅实现 **Telemetry v3**（`node.telemetry.v3`），已移除旧版 v1/v2 监控协议及自动回退路径。权威监控契约位于 Panel 仓库的 `api/agent/v1/TELEMETRY_V3.md`。
 
-默认启用 v3。Panel 的 `VIORKA_TELEMETRY_V3=false` 或 Agent 的 `telemetry_v3:false` 可明确停用新版监控，但不会恢复旧协议。管理连接、身份、只读任务和代理进程生命周期保持独立。
+`agent.json` 中 `telemetry_v3` 默认为 `true`；设为 `false` 可完全停用监控采集与上报，不影响管理连接、任务执行或代理引擎。
 
-- 常规快速采集 C 为 1–60 秒，默认 30；HTTP 上报及完整采集 R 为 30–180 秒，默认 60；实时采集/上报 W 为 1–5 秒，默认 2。C 与 R 独立。
-- Agent 冷启动后，以首次成功读取网卡计数的采样时间为起点，1 秒后加采一次快速指标。如果常规或实时采样已提供第二次读数，则复用该样本。速率按两次真实读数的时间差计算，样本沿用当前上报周期。普通管理连接重连继续使用原有采集器和网卡计数基线。
-- 无浏览器订阅时通过认证 HTTP POST 上报；有效实时需求租约使用 WSS。每组保留独立采样时间、水位与错误状态，未知值不补零。
-- fast 包含 CPU、内存/Swap、网络与套接字。full 包含负载、进程数、文件系统和设备 IO。公网 IP 启动时采集，此后每 600 秒刷新。双方协商 `node.uptime.slow.v1` 后，主机运行时长随公网 IP 独立采样，保留实际读取时间。基础 v3 会话继续在 fast 组采集运行时长。资产探测独立运行。
-- 设置使用 `node.settings.v3` / `node.settings.v3_result`，保存于固定 `node-telemetry-settings.json`，先验证和原子持久化再确认。旧 `node-settings.json` 不再读取或写入。`metrics_seconds` 已删除，旧 bootstrap 中应移除此字段。
-- Panel 设置入口仅为 `/api/v1/nodes/{id}/telemetry-settings` 及 `/status`；保存 Desired 不代表 Agent 已应用。旧 `/settings` 接口返回 404。
-- 实时窗口最多 600 点、10 分钟；历史按 UTC 30 秒桶聚合，查询保留最近 168 小时。管理连接离线不使仍新鲜的 HTTP 数据自动过期。
-- 文件系统使用率按 used/(used+available) 计算，排除保留空间；磁盘 IO 由 Agent 筛选整盘底层设备、去除分层重复后汇总；实时和历史只显示汇总图表，可切换速度、IOPS、加权等待时间和最高利用率，未知留缺口，部分数据有标记。大整数以十进制字符串传给浏览器。
+## 1. 协商与启动激活
 
-Agent 仅主动出站；断线、停用监控或停止 Agent 不停止代理服务。Linux 采集不依赖 root，权限不足报告未知；非 Linux 报告 unsupported_platform。macOS 自动化检查不能替代 Debian/Ubuntu/Alpine、Linux arm64 与低配 NAT VPS 的实机长稳验收。
+1. 管理 WSS 握手（`system.hello`）声明 `node.telemetry.v3` 及可选扩展能力：`node.telemetry.activation.v1`、`node.traffic.v1`、`node.traffic.daily.v1`、`node.uptime.slow.v1`、`node.tcp_probe.v2`、`node.tcp_probe.settings.v2`。
+2. 握手完成后，Agent 在 10 秒内等待 Panel 发送 `node.telemetry.ready`（携带初始 `TelemetrySettings` 与本会话启用的扩展标志）；超时会断开重连（`ready_timeout`），不回退旧协议。
+3. Agent 校验设置并原子持久化至 `<state_dir>/node-telemetry-settings.json`（`0600`），成功后回传 `node.settings.v3_result`（`state: "applied"`）。若双方启用 `activation_ack`，须再收到关联该消息的 `node.telemetry.activated` 后才开始发送指标。
+4. `telemetryRunner` 在整个 `run` 进程生命周期内复用同一 `run_id` 与计数基线，普通管理连接重连不会重建 CPU、网卡或磁盘基线。
 
-权威监控契约位于配套 Panel 仓库 `api/agent/v1/TELEMETRY_V3.md`；本地 Schema 与生成模型必须和该版本一致。详细本地文件权限、网络过滤和月流量账本见 [CONFIGURATION.md](CONFIGURATION.md)。
+## 2. 采集分组与口径
+
+所有 Linux 主机采集直接读取 `/proc` 与 `/sys`（受限读取 256 KiB），不调用外部命令，不要求 root。非 Linux 平台显式返回 `unsupported_platform`，缺失或失败字段通过错误码与空值表达，不补零。
+
+| 分组 | 采集内容 | 调度周期与超时 | 说明 |
+| --- | --- | --- | --- |
+| `fast` | CPU 占用率（`/proc/stat`）、内存/Swap（`/proc/meminfo`）、TCP/UDP `inuse`（`/proc/net/sockstat{,6}`）、网卡速率与计数（`/proc/net/dev`）、月/日流量视图；未协商慢速时长时附带 `/proc/uptime` | HTTP 模式按 `C`（1–60s，默认 30s）；实时模式按 `W`（1–5s，默认 2s）；单次超时 5s | 冷启动首次拿到有效网卡基线后 1 秒加采一次 fast，以尽快计算初始速率；速率差值窗口上限 600s |
+| `full` | 系统负载（`/proc/loadavg`）、当前命名空间进程数（`/proc` 枚举上限 65536）、去重本地文件系统容量、底层整盘磁盘 I/O 汇总、OS Release；启用探测时附带最新 `tcp_probes` 快照 | 始终按 `R`（30–180s，默认 60s）；单次超时 5s | 仅统计本地白名单文件系统（`ext2/3/4`、`xfs`、`btrfs`、`f2fs`、`jfs`、`reiserfs`、`nilfs2`、`bcachefs`、`vfat`、`exfat`、`ntfs3`，以及挂载在 `/` 的 `overlay`/`zfs`），最多 32 个去重文件系统，使用 `O_DIRECTORY\|O_NOFOLLOW` + `fstatfs`；磁盘 I/O 排除 `loop*`/`ram*`/`zram*`/`sr*`、分区及有 `slaves` 的堆叠设备（最多 64 设备），汇总字节速率、IOPS、IOPS 加权 await 与最高 util |
+| `public_ip` | 固定来源公网 IPv4/IPv6；协商 `node.uptime.slow.v1` 后附带主机运行时长 | 每 600s 刷新一次，缓存复用保持原 `sampled_at` 与序号；单次总超时 22s（worker 24s） | 直连出站、不走代理、不跟重定向、校验公网地址；IPv4 顺序为 `visa.cn/cdn-cgi/trace` → `qualcomm.cn/cdn-cgi/trace` → `api.ipify.org`，IPv6 顺序为 `api6.ipify.org` → `ipv6.icanhazip.com` → `cloudflare.com/cdn-cgi/trace` |
+| `tcp_probe` | 最多 3 个公网 `host:port` 的 TCP 连通性与往返延迟 | 独立 worker 固定每 20s 一轮，统计窗口固定 120s（每目标最多 6 个样本）；单目标超时 100–1000ms（默认 1000ms） | DNS 解析后复核全部 IP 均为公网地址再直连首个 IP；RTT 不含 DNS；上报中位数 `ping`（全败为 `-1`）与整数商 `loss`；不发 TLS/HTTP 业务载荷 |
+
+另有两个独立于 Telemetry v3 的轻量资产机制：
+
+- **节点资产（`node.inventory.v1`）**：上线及每 5 分钟上报 OS 发行版与公网 IP 快照（24 秒探测超时）。
+- **逻辑 CPU 核数（`node.cpu_cores.v1`）**：Linux 下读取 `/proc/self/status` 的 `Cpus_allowed_list`，每小时复查（出错 10 分钟），仅在变化时随心跳上报。
+
+## 3. 周期控制、实时租约与双出口传输
+
+设置由 `node.settings.v3` 下发（`connection_mode: "auto_http_wss"`），要求单调递增 `revision`，仅持久化成功后生效：
+
+- **HTTP 模式（无实时订阅）**：`fast` 按 `C` 采集，`full` 与 HTTP POST 按 `R` 执行，允许 `C > R`。修改 `R` 不重置 `fast` 相位，逾期不补跑。
+- **实时 WSS 模式（有实时订阅）**：Panel 通过 `node.metrics.demand` 下发绑定 `session_generation` 与单调 `demand_revision` 的启用指令，Agent 启动固定 90 秒单调时钟租约（不持久化，断线即失效）。等待在途发送结束后切换为 `W` 周期采集并经管理 WSS 分帧上报，回传 `node.metrics.demand_result`；此时 `C` 仅保存、待退出实时后生效，`full` 仍保持 `R`。
+- **HTTP POST 通道**：`POST <origin>/api/v1/agents/metrics`，复用共享短期 Bearer Token，单次超时 15 秒，请求体上限 1 MiB，响应体上限 16 KiB，校验完整 `TelemetryReceipt`。管理 WSS 断线时，只要会话凭证有效，HTTP POST 仍可独立工作。
+- **WSS 通道**：沿用管理连接单 writer，按单帧 64 KiB 上限分帧发送 `node.metrics.v3`，逐帧等待匹配的 `node.metrics.receipt`；WSS 发送失败会取消实时租约并触发一次受限的 HTTP 兜底。
+
+## 4. 内存补传缓冲与失败退避
+
+### 有界内存缓冲（`telemetry_window.go`）
+
+- 预算由本地 `telemetry_buffer_bytes` 控制：默认 **512 KiB / 512 条**，可选 **1 MiB / 1024 条**，远程设置不可突破。预算同时计入待发送、发送中与最新快照共享的编码字节。
+- 单批采样编码上限为 **56 KiB**（预留 8 KiB 给外层 JSON/信封与日流量），单批最多 300 条 `fast`、8 条 `full`、2 条 `public_ip`；单条超限直接丢弃并计数。
+- 待发送样本按原 `sampled_at` 最多保留 **5 分钟**，公网 IP 最新快照最多保留 **900 秒**；容量不足优先淘汰最旧待发送点。
+- 发送失败或 WSS 部分确认时，未确认后缀按原序号与原时间戳重新排入队首；重连协商成功后清除普通传输冷却并立即按序补传。缓存仅驻留内存，进程重启不保留未传普通指标。
+
+### 共享重试与熔断状态机（`telemetry_retry.go`）
+
+- `overloaded`（5xx）与 `rate_limited`（429）：HTTP/WSS 共享拒绝计数（上限 7），连续 1–2 次按 `R` 等待，第 3/4/5/6/7 次分别等待 **2 / 3 / 5 / 7 / 10 分钟**；429 同时遵守服务端 `Retry-After`。
+- `session_expired` / `stale_session`：双出口冷却 120 秒。
+- `invalid_batch` / `invalid_response`：对应出口冷却 120 秒。
+- `network_error` / `stale_demand` / `lease_expired`：标记 `degraded`（暂停实时 WSS 直到 HTTP 上传成功或重连），不计入拒绝阶梯。
+- `session_invalid` / `identity_revoked` / `node_disabled` / `tls_error`：永久阻断（`blocked`），不绕过认证。
+
+## 5. 月流量账本、校准与日流量
+
+流量账本保存在固定文件 `<state_dir>/traffic.dat`（`0600`，上限 256 KiB，含版本化快照与 SHA-256 校验，绑定 `panel_url` 与 `node_id`）。
+
+- **防篡改与故障保护**：写盘前核对磁盘现有文件内容哈希；若启动时文件损坏/权限异常或运行中被外部替换，进入 `blocked` 状态并保留原文件，月流量上报退化，**绝不自动清零或覆盖**。
+- **保存节奏**：后台每 60 秒尝试一次原子保存（写盘期间不阻塞采样），进程正常退出时执行一次强制最终保存（超时 5 秒）。
+- **计费周期与规则**：声明 `node.traffic.v1` 后，`TelemetrySettings.traffic` 可指定精确网卡白名单（不存在则拒绝应用）、重置日期（1–31，短月取末日）与时区；周期规则变更在当前周期结束后生效，不重置当前累计。更换网卡白名单仅重建速率基线，保留本周期累计。
+- **流量校准（`traffic.calibrate`）**：Panel 可派发绑定目标周期与上下行目标字节数的幂等任务；执行前写入 `tasks.json`，校准结果与幂等记录原子写入 `traffic.dat`，单周期最多 64 次。额度与计费方式仅用于展示，Agent 不执行限速或断网。
+- **日流量（`node.traffic.daily.v1`）**：基于原始网卡增量按配置时区累计（独立于月校准），跨午夜按时间比例分摊并标记 `boundary_estimated`，本地最多保留 366 天。每批指标最多附带 16 条未确认日记录，仅在收到匹配 `(day_start, revision)` 的服务端确认后清理已结束日期。
+
+## 6. 本地诊断日志与验收边界
+
+- 启用并协商完成后，调度器每分钟在 `info` 级别输出一条脱敏的 `Telemetry status`（包含当前模式、C/R/W、租约剩余、各 worker 最后完成/错误状态、待发/在途样本数与字节、淘汰/重排队/确认计数、拒绝次数与等待秒数）；退出时记录 `Telemetry shutdown`。
+- **验收边界**：Go 单元/并发竞争测试、procfs/sysfs 夹具测试及本地 TLS 进程测试覆盖上述状态机与采集逻辑；但 macOS 本地测试不覆盖真实 Linux 内核采集、cgroup 64/128 MiB 硬限额及多日 NAT 实机长稳，跨平台变更需结合真实 Linux 节点验证。

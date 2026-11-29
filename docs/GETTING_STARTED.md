@@ -1,57 +1,109 @@
-# Agent 入门指南
+# 入门指南
 
-已实现 `register --config PATH --token-stdin`、`run --config PATH`：Ed25519 本地身份、HTTPS challenge、WSS、心跳、退避重连和只读 `node.inspect`。`doctor` 不连接 Panel，明确报告 `not-checked`。
+本文说明 `viorka-agent` 的安装方式、CLI 子命令参考、源码运行步骤以及从 `main` 分支运行服务器测试节点的流程。
 
-Linux 用户可直接使用 Panel 生成的一行安装命令，安装器通过 `--token-stdin` 读取命令中的令牌，执行时无需再次粘贴。批量注册命令另带 `--registration`，原节点重新注册命令另带 `--reenroll-node=ID`。安装器参数、发布前提和重启方式见 [安装说明](../packaging/README.md)。本地源码开发仍可使用下述命令。
+## 1. 生产安装（Linux）
 
-配置沿用 `examples/agent.example.json`，可选 `ca_file` 用于私有 CA，仍严格验证主机名。Panel URL 必须为 HTTPS Origin，不带路径、query 或凭证，且与 Panel 的 `VIORKA_ORIGIN` 一致。节点显示名称由管理员创建注册令牌时指定。
+Linux `amd64` / `arm64` 节点推荐使用 Panel 注册弹层生成的 `install.sh` 一行命令：
 
-```sh
+- **单节点首次安装**：由 Panel 预建节点并生成 64 字符一次性令牌，经 `--token-stdin` 传入。
+- **批量自动注册**：附加 `--registration`，同一令牌在有效期与配额内自动创建多台节点。
+- **原节点换钥重注册**：附加 `--reenroll-node=ID`，保留原节点 ID 与历史数据。
+- **前台模式**：无 root 或无 systemd/OpenRC 时附加 `--foreground`。
+
+完整安装参数、GitHub 下载代理、私有 CA、systemd/OpenRC 管理命令和卸载规则见 [安装与发布说明](../packaging/README.md)。
+
+## 2. 源码构建与运行
+
+需要 Go 1.26 或以上版本（见 `go.mod`）：
+
+```bash
 go build -o /tmp/viorka-agent ./cmd/viorka-agent
+```
+
+准备配置文件（参考 [examples/agent.example.json](../examples/agent.example.json)），所有路径需为绝对路径，不自动展开 `~`：
+
+```json
+{
+  "panel_url": "https://panel.example.com",
+  "node_name": "nat-tokyo-01",
+  "state_dir": "/root/.viorka-agent/state",
+  "log_level": "warn",
+  "telemetry_v3": true
+}
+```
+
+依次校验配置、通过标准输入注册并启动：
+
+```bash
 /tmp/viorka-agent config-check --config /absolute/path/agent.json
-/tmp/viorka-agent register --config /absolute/path/agent.json --token-stdin
+printf '%s\n' '<64位注册令牌>' | /tmp/viorka-agent register --config /absolute/path/agent.json --token-stdin
 /tmp/viorka-agent run --config /absolute/path/agent.json
 ```
 
-Token 通过标准输入安全提供（或从 0600 文件重定向），不放在 CLI 参数、URL 或日志。注册响应丢失可在同一令牌有效期内从同一状态目录重试；不会覆盖已完成注册身份。
+省略 `--config` 时，`config-check`、`register`、`run` 默认读取 `~/.viorka-agent/agent.json`。
 
-状态目录必须 0700，拒绝目录本身为符号链接；系统父路径先规范化。身份和日志文件 0600，通过临时文件、fsync、rename、目录 fsync 落盘。`agent.lock` 使用内核文件锁，进程退出释放；同一目录只允许一个进程，禁止复制身份到多节点。
+## 3. CLI 命令与退出码
 
-只有 `node.inspect` 可执行，不启动/停止服务，不执行 Shell，不安装引擎。任务日志最多 1000 条/4 MiB，保存真实检查结果后回传；相同幂等键必须匹配 task/deadline。返回旧结果时更新 transport attempt，避免再次执行。截止时间 24 小时后可清理旧日志。其他任务明确拒绝并关闭当前协议连接。
+### 子命令一览
 
-会话到期重新认证；临时连接失败采用 1–30 秒指数退避和最多 50% 抖动。身份拒绝或 TLS 验证失败退出，不通过重新注册绕过吊销。SIGTERM 结束连接，不改变任何已有代理进程。
+| 命令 | 参数 | 说明 |
+| --- | --- | --- |
+| `version` | 无 | 输出 `viorka-agent <Version> (<GOOS>/<GOARCH>)` |
+| `doctor` | `--public-ip`、`--panel`、`--config PATH` | 输出本机基础信息 JSON；默认不读配置、不联网 |
+| `config-check` | `--config PATH`、`--registration-status` | 校验本地 JSON 格式（不连接 Panel）；加 `--registration-status` 检查本地状态目录返回 `registered` 或 `needs-registration` |
+| `register` | `--config PATH`、`--token-stdin`（必选）、`--name NAME`、`--replace-node ID`、`--panel-origin URL` | 单节点注册、批量注册或显式换钥重注册；`--name` 与 `--replace-node` 互斥，`--panel-origin` 须配合 `--replace-node` |
+| `run` | `--config PATH` | 使用已注册身份连接 Panel，维持管理 WSS、任务执行与 Telemetry v3 |
+| `update-check` | `--prerelease`、`--config PATH` | 只读查询官方 GitHub Releases 并输出 JSON 升级建议；仅显式传 `--config` 时读取其中的 `dns_fallback_servers` |
+| `update-supervisor` | 无参数 或 `--supported` | 官方后台服务使用的自更新监管进程；`--supported` 在签名构建下输出 `agent.update.v1` |
 
-规范唯一来源仍为 Panel `api/agent/v1`，生成代码标注 Schema SHA-256；本地同步不代表正式 release tag。生成类型不赋予新操作权限。
+### 退出码
 
-本机已进行 Go/race、持久日志重投、身份权限和双进程 TLS 注册/任务/重连/吊销测试。Linux amd64/arm64 交叉构建单独验证；真实 NAT VPS、Debian/Alpine 运行、长期压力和内存占用仍待验收。已提供用户目录安装器；代理配置/引擎生命周期、升级签名和系统服务安装尚未实现。
+| 退出码 | 含义 |
+| --- | --- |
+| `0` | 命令成功执行，或 `run` 收到 `SIGINT`/`SIGTERM` 正常退出 |
+| `1` | 运行期错误、状态目录打开失败、网络/诊断检查失败、未找到可用更新资产等 |
+| `2` | 未知子命令、非法参数组合、配置格式或 CA 文件错误 |
+| `77` | `run` 遇到 Panel 返回 HTTP 401 身份拒绝（`ErrIdentityRejected`），供测试脚本或外部封装识别 |
 
-主机监控已增加 Linux CPU、内存/Swap、负载、根文件系统、运行时长和逐网卡流量采集，通过能力协商发送给支持监控的 Panel。默认 30 秒采样；非 Linux 明确报告不支持。完整语义和验收边界见 [MONITORING.md](MONITORING.md)。
+### `doctor` 网络诊断
+
+`doctor` 整体超时 30 秒，支持 `SIGINT`/`SIGTERM` 取消：
+
+```bash
+viorka-agent doctor
+viorka-agent doctor --public-ip
+viorka-agent doctor --panel --config ~/.viorka-agent/agent.json
+viorka-agent doctor --public-ip --panel --config ~/.viorka-agent/agent.json
+```
+
+- 默认仅输出 `product`、`version`、`os`、`arch`、`runtime` 与 `connection: "not-checked"`。
+- `--panel` 读取配置并在 10 秒预算内按序执行 `dns` → `tcp`（单次拨号 3 秒）→ `tls`（TLS 1.2+、支持 `ca_file`、严格校验主机名），不读取节点身份、不发 HTTP/WSS 请求，将 `connection` 标记为 `"transport-checked"`。
+- `--public-ip` 遍历全部固定 IPv4/IPv6 探测源（每源最长 4 秒、每族最长 10 秒），报告各源耗时、地址或失败阶段（`dns`、`connection`、`tls`、`http`、`format`、`budget`）。
+- 任一请求的检查项失败或因预算跳过时退出 `1`（例如无 IPv6 网络环境下运行 `--public-ip`）。
+
+### `run` 生命周期输出
+
+`run` 的关键生命周期日志始终输出到 `stderr`，不受本地或远程 `log_level` 抑制：
+
+- `Agent starting; connecting to Panel`：进程已启动，准备建立会话。
+- `Panel connected; session established`：身份挑战与管理 WSS 握手已完成（不代表监控协商完成或代理引擎已部署）。
+- 断线重连日志包含 `phase`、`reason`、`attempt_seconds`、`retry_seconds` 及适用的 `close_code` / `http_status`，不输出凭证、原始 URL 或远端关闭文本。
+- 正常收到 `SIGINT`/`SIGTERM` 时，若管理 WSS 在线会先发送关闭码 `4001`（`agent stopping`），在最多 10 秒内等待采集器结束并执行月/日流量账本最终保存，不停止任何托管或第三方代理进程。
 
 ## 从 main 分支运行服务器测试节点
 
-服务器上准备好 Bash、Git 和 Go 1.26+，克隆仓库并切到 `main`。已有仓库首次使用此脚本前，先拉取包含脚本的提交。之后每次在仓库根目录运行同一条命令：
+在装有 Bash、Git 和 Go 1.26+ 的服务器上克隆仓库并保持在 `main` 分支，每次在仓库根目录执行：
 
 ```sh
 bash scripts/run-test-node.sh
 ```
 
-每次执行都会从 `origin/main` 快进更新、重新构建，然后前台运行 Agent，用 `Ctrl+C` 退出。新节点使用 `~/.viorka-agent-test` 保存配置和身份。首次创建配置时，若未设置 `VIORKA_TEST_PANEL_URL` 或其值为空，脚本会提示输入 Panel 域名（自动补全 `https://`）或完整 HTTPS 地址。本地节点名默认使用主机名，可通过 `VIORKA_TEST_NODE_NAME` 指定。首次注册和注册未完成时会隐藏输入并提示令牌，重试复用已保存的密钥。注册成功后，后续启动直接复用配置和身份。
+脚本行为：
 
-已注册的测试节点运行时遇到 HTTP 401，脚本会显示当前 Panel 地址和节点 ID。在终端可选择：
+1. 自动执行 `git pull --ff-only origin main` 并重新构建二进制，在前台运行 Agent（`Ctrl+C` 停止）。
+2. 默认目录为 `~/.viorka-agent-test`；可通过 `VIORKA_TEST_PANEL_URL` 指定 Panel 地址（不同 Panel 地址自动按哈希隔离测试目录）、`VIORKA_TEST_NODE_NAME` 指定本地节点标签，或 `--test-dir PATH` 指定已有目录。
+3. 首次运行无有效身份时隐藏提示输入 64 位令牌并完成 `register`；若检测到一个或多个历史 `~/viorka-agent-test.*` 目录，会引导复用或新建。
+4. 运行期若 Agent 因 HTTP 401 以退出码 `77` 退出，终端交互模式会提供选项：重试连接、使用新令牌重新注册原节点、在独立目录注册新节点或退出；非交互模式直接原样返回 `77`。
 
-- **重试连接**：沿用当前身份，再次连接同一 Panel。
-- **重新注册原节点**：在地址提示处直接回车可复用当前 Panel，也可输入新域名或完整 HTTPS 地址。然后粘贴目标 Panel 为该节点 ID 重新签发的令牌。注册成功后沿用原状态目录，在所选地址继续运行。
-- **注册新节点**：同样可回车复用当前地址或输入新地址，再粘贴新节点注册令牌。脚本创建独立测试目录，注册成功后记住新目录并继续运行。原目录可通过 `--test-dir` 再次选择。
-- **退出**：结束脚本。非交互运行遇到此类 401 时会显示地址和 ID，以状态码 77 退出。
-
-已注册节点切换 Panel 域名时，先退出正在运行的测试脚本，再执行以下命令：
-
-```bash
-VIORKA_TEST_PANEL_URL='https://panel.example.com' bash scripts/run-test-node.sh
-```
-
-本地身份绑定到完整 Panel 地址。脚本为新地址选择独立测试目录，首次连接时需要新域名对应的注册令牌。旧目录保留；后续不带环境变量启动时复用最近选择的目录。要切回旧配置，也可以通过 `--test-dir` 指定旧目录。
-
-首次从 `~/viorka-agent-test.*` 选择目录时，若只有一个旧目录包含 `agent.json`，脚本会自动复用。若有多个，在终端输入对应编号即可复用旧配置和身份，也可输入 `0` 在 `~/.viorka-agent-test/` 下新建独立目录并注册新节点。脚本会记住选择，后续可直接无参数启动。非交互运行时，可用 `bash scripts/run-test-node.sh --test-dir "$HOME/viorka-agent-test.实际后缀"` 指定已有目录。复用前先退出占用同一状态目录的旧测试进程。
-
-脚本使用独立的 Agent 身份与日志配置，托管引擎仍属于同一台主机。首次注册会读取本机已有的 Viorka 托管引擎。若使用另一节点的令牌，而原引擎 ID 仍由既有节点持有，Panel 会拒绝恢复。需要沿用既有节点时，在该节点的设置中取得重新注册令牌，再继续运行脚本。
+> 注意：测试脚本独立隔离 Agent 身份与状态目录，但本机 `/var/lib/viorka-engines` 中的托管引擎属于同一宿主机。若原引擎仍归属 Panel 上另一节点，使用新节点令牌注册会被 Panel 拒绝恢复；需延续原节点时应使用该节点的换钥重注册令牌。
