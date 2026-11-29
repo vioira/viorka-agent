@@ -2,6 +2,9 @@ package v1
 
 import (
 	"fmt"
+	"net"
+	"net/url"
+	"path"
 	"regexp"
 	"strings"
 )
@@ -97,4 +100,43 @@ func (u AgentUpdate) NewerThan(current string) bool {
 	target, err := ParseReleaseVersion(u.Version)
 	old, oldErr := ParseReleaseVersion(current)
 	return u.Valid() && err == nil && oldErr == nil && target.Compare(old) > 0
+}
+
+const UpdateDeliveryCapability = "agent.update.delivery.v1"
+
+var updateProxyPrefix = regexp.MustCompile(`^https://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$`)
+
+// ValidUpdateProxy accepts an empty direct route or a canonical HTTPS prefix.
+// The downloader also validates every resolved address at dial time.
+func ValidUpdateProxy(prefix string) bool {
+	if prefix == "" {
+		return true
+	}
+	if len(prefix) > 512 || !updateProxyPrefix.MatchString(prefix) || strings.HasSuffix(prefix, "/") {
+		return false
+	}
+	u, err := url.Parse(prefix)
+	if err != nil || u.Hostname() == "" || strings.Contains(u.Path, "//") || (u.Path != "" && path.Clean(u.Path) != u.Path) {
+		return false
+	}
+	port := u.Port()
+	if port == "" {
+		port = "443"
+	}
+	return ValidateTCPProbeTargets([]string{net.JoinHostPort(u.Hostname(), port)}) == nil
+}
+
+func (d UpdateDiagnostic) Valid() bool {
+	switch d.Stage {
+	case "prepare", "download_signature", "download_binary", "verify_signature", "verify_digest", "check_version", "check_config", "activate", "rollback":
+	default:
+		return false
+	}
+	switch d.Reason {
+	case "http":
+		return (d.Stage == "download_signature" || d.Stage == "download_binary") && d.HttpStatus != nil && *d.HttpStatus >= 100 && *d.HttpStatus <= 599
+	case "network", "dns", "tls", "timeout", "too_large", "redirect", "invalid", "io", "locked", "service", "version", "start", "interrupted", "address":
+		return d.HttpStatus == nil
+	}
+	return false
 }

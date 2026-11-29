@@ -8,6 +8,7 @@ import (
 	"github.com/vioira/viorka-agent/internal/state"
 	"github.com/vioira/viorka-agent/internal/updater"
 	"github.com/vioira/viorka-agent/internal/version"
+	v1 "github.com/vioira/viorka-agent/protocol/v1"
 	"io"
 	"os"
 	"os/signal"
@@ -32,6 +33,10 @@ func Main(args []string, out, errOut io.Writer) int {
 		fmt.Fprintf(out, "viorka-agent %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
 		return 0
 	case "update-supervisor":
+		if len(args) == 2 && args[1] == "--delivery" && updater.SignedBuild() {
+			fmt.Fprintln(out, v1.UpdateDeliveryCapability)
+			return 0
+		}
 		if len(args) == 2 && args[1] == "--supported" && updater.SignedBuild() {
 			fmt.Fprintln(out, "agent.update.v1")
 			return 0

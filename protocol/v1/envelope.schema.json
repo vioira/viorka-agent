@@ -109,6 +109,11 @@
         },
         "origin_migration": {
           "type": "boolean"
+        },
+        "update_receipt_task": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
         }
       },
       "required": [
@@ -177,6 +182,9 @@
         },
         "agent_update": {
           "$ref": "#/$defs/AgentUpdate"
+        },
+        "update_delivery": {
+          "$ref": "#/$defs/UpdateDelivery"
         }
       },
       "required": [
@@ -268,6 +276,18 @@
               ]
             }
           }
+        },
+        {
+          "if": {
+            "required": [
+              "update_delivery"
+            ]
+          },
+          "then": {
+            "required": [
+              "agent_update"
+            ]
+          }
         }
       ]
     },
@@ -325,6 +345,9 @@
         },
         "agent_update": {
           "$ref": "#/$defs/AgentUpdate"
+        },
+        "update_diagnostic": {
+          "$ref": "#/$defs/UpdateDiagnostic"
         }
       },
       "required": [
@@ -372,6 +395,24 @@
                   ]
                 }
               ]
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "update_diagnostic"
+            ]
+          },
+          "then": {
+            "required": [
+              "agent_update",
+              "error_code"
+            ],
+            "properties": {
+              "state": {
+                "const": "failed"
+              }
             }
           }
         }
@@ -2354,6 +2395,68 @@
           ]
         }
       }
+    },
+    "UpdateDelivery": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "proxy": {
+          "type": "string",
+          "maxLength": 512
+        }
+      },
+      "required": [
+        "proxy"
+      ]
+    },
+    "UpdateDiagnostic": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "stage": {
+          "type": "string",
+          "enum": [
+            "prepare",
+            "download_signature",
+            "download_binary",
+            "verify_signature",
+            "verify_digest",
+            "check_version",
+            "check_config",
+            "activate",
+            "rollback"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "network",
+            "dns",
+            "tls",
+            "timeout",
+            "http",
+            "too_large",
+            "redirect",
+            "invalid",
+            "io",
+            "locked",
+            "service",
+            "version",
+            "start",
+            "interrupted",
+            "address"
+          ]
+        },
+        "http_status": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 599
+        }
+      },
+      "required": [
+        "stage",
+        "reason"
+      ]
     }
   }
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	v1 "github.com/vioira/viorka-agent/protocol/v1"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -167,7 +168,7 @@ func (s *supervisor) restore(ctx context.Context, r receipt) error {
 		return ctx.Err()
 	}
 	if err != nil {
-		if e := r.save(s.dir, "update_rollback_failed"); e != nil {
+		if e := r.fail(s.dir, "update_rollback_failed", "rollback", "start"); e != nil {
 			return errors.Join(err, e)
 		}
 		return errors.Join(fmt.Errorf("restore previous Agent: %w", err), releaseLock(s.dir))
@@ -176,13 +177,19 @@ func (s *supervisor) restore(ctx context.Context, r receipt) error {
 }
 func (s *supervisor) apply(ctx context.Context, r receipt) error {
 	if err := ownLock(s.dir); err != nil {
-		return r.save(s.dir, "update_failed")
+		return r.fail(s.dir, "update_failed", "prepare", "locked")
 	}
 	checked, cancel := context.WithTimeout(ctx, 5*time.Second)
 	allowed := serviceMatches(checked)
 	cancel()
-	if !allowed || !r.Target.NewerThan(runningVersion(s.dir)) || !time.Now().Before(r.Deadline) {
-		return r.save(s.dir, "update_failed")
+	if !allowed {
+		return r.fail(s.dir, "update_failed", "prepare", "service")
+	}
+	if !r.Target.NewerThan(runningVersion(s.dir)) {
+		return r.fail(s.dir, "update_failed", "prepare", "version")
+	}
+	if !time.Now().Before(r.Deadline) {
+		return r.fail(s.dir, "update_failed", "prepare", "timeout")
 	}
 	bounded, cancel := context.WithDeadline(ctx, r.Deadline)
 	err := prepare(bounded, s.dir, r)
@@ -191,7 +198,13 @@ func (s *supervisor) apply(ctx context.Context, r receipt) error {
 		return ctx.Err()
 	}
 	if err != nil {
-		slog.Warn("Agent update preparation failed", "error", err)
+		var failure preparationFailure
+		if errors.As(err, &failure) {
+			r.Diagnostic = failure.detail
+		} else {
+			r.Diagnostic = &v1.UpdateDiagnostic{Stage: "prepare", Reason: "io"}
+		}
+		slog.Warn("Agent update preparation failed", "stage", r.Diagnostic.Stage, "reason", r.Diagnostic.Reason)
 		return r.save(s.dir, "update_failed")
 	}
 	return s.activate(ctx, r)
@@ -201,7 +214,7 @@ func (s *supervisor) activate(ctx context.Context, r receipt) error {
 	active := filepath.Join(s.dir, "viorka-agent")
 	if err = linkReplace(active, active+".previous"); err != nil {
 		slog.Warn("Agent update backup failed", "error", err)
-		return r.save(s.dir, "update_failed")
+		return r.fail(s.dir, "update_failed", "activate", "io")
 	}
 	if err = r.save(s.dir, "trial"); err != nil {
 		return err
@@ -214,6 +227,7 @@ func (s *supervisor) activate(ctx context.Context, r receipt) error {
 		return ctx.Err()
 	}
 	if err != nil {
+		r.Diagnostic = &v1.UpdateDiagnostic{Stage: "activate", Reason: "start"}
 		return s.restore(ctx, r)
 	}
 	return r.save(s.dir, "healthy")
@@ -281,6 +295,9 @@ func (s *supervisor) recover(ctx context.Context) error {
 	if r.Phase == "trial" || r.Phase == "restoring" {
 		if err = ownLock(s.dir); err != nil {
 			return err
+		}
+		if r.Diagnostic == nil {
+			r.Diagnostic = &v1.UpdateDiagnostic{Stage: "activate", Reason: "interrupted"}
 		}
 		if err = s.restore(ctx, r); err != nil {
 			return err

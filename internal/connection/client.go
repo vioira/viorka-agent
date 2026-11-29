@@ -323,6 +323,10 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		capabilities = append(capabilities, "node.cpu_cores.v1")
 	}
 	canUpdate := updater.CanUpdate(ctx)
+	delivery := canUpdate && updater.SupportsDelivery(ctx)
+	if delivery {
+		capabilities = append(capabilities, v1.UpdateDeliveryCapability)
+	}
 	if canUpdate {
 		capabilities = append(capabilities, v1.AgentUpdateCapability)
 	}
@@ -354,6 +358,29 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 	var ack v1.HelloAck
 	if envelope.Type != "system.hello_ack" || v1.Decode(envelope.Payload, &ack) != nil || ack.ProtocolVersion != v1.Version || ack.HeartbeatSeconds < 5 || ack.HeartbeatSeconds > 60 {
 		return connectionError("handshake", "unsupported_hello", nil)
+	}
+	// A damaged local update journal must not prevent the management session
+	// from coming online. Re-delivery remains available for reconciliation.
+	reportUpdateReceipt := func(task string) (keepWatching bool, sendErr error) {
+		reply, err := updater.CompletedUpdate(id.NodeID, task)
+		if err != nil {
+			c.log().Warn("Agent update receipt could not be read", "task_id", task, "error", err)
+			return false, nil
+		}
+		if reply == nil {
+			return true, nil
+		}
+		msg := v1.Message("task.result", id.NodeID, ID(), reply)
+		msg.CorrelationID = reply.TaskID
+		return false, send(msg)
+	}
+	if ack.UpdateReceiptTask != "" {
+		if !delivery || len(ack.UpdateReceiptTask) > 128 {
+			return connectionError("handshake", "unexpected_update_receipt", nil)
+		}
+		if _, err = reportUpdateReceipt(ack.UpdateReceiptTask); err != nil {
+			return err
+		}
 	}
 	var sentCPUs uint64
 	if ack.KnownCPUCores != nil {
@@ -489,6 +516,17 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		err   error
 	}
 	engineResults := make(chan engineCompletion, 1)
+	var updateTick <-chan time.Time
+	var updateTicker *time.Ticker
+	var activeUpdate string
+	stopUpdateWatch := func() {
+		if updateTicker != nil {
+			updateTicker.Stop()
+			updateTicker = nil
+			updateTick = nil
+		}
+	}
+	defer stopUpdateWatch()
 	var engineBusy bool
 	defer func() {
 		if engineBusy {
@@ -542,6 +580,14 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 			continue
 		}
 		select {
+		case <-updateTick:
+			keepWatching, err := reportUpdateReceipt(activeUpdate)
+			if err != nil {
+				return err
+			}
+			if !keepWatching {
+				stopUpdateWatch()
+			}
 		case <-negotiationExpired:
 			negotiationExpired = nil
 			if telemetry.generation == "" || telemetry.awaitingActivation {
@@ -619,7 +665,7 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 				return connectionError("task", "invalid_dispatch", nil)
 			}
 			if d.Operation == v1.AgentUpdateOperation {
-				if !canUpdate {
+				if !canUpdate || d.UpdateDelivery != nil && !delivery {
 					return errors.New("update capability unavailable")
 				}
 				if engineBusy {
@@ -632,6 +678,15 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 				kind := "task.result"
 				if reply.State == "accepted" {
 					kind = "task.ack"
+					if d.UpdateDelivery != nil {
+						activeUpdate = d.TaskID
+						if updateTicker == nil {
+							updateTicker = time.NewTicker(time.Second)
+							updateTick = updateTicker.C
+						}
+					}
+				} else {
+					stopUpdateWatch()
 				}
 				msg := v1.Message(kind, id.NodeID, ID(), reply)
 				msg.CorrelationID = d.TaskID
@@ -640,7 +695,7 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 				}
 				continue
 			}
-			if d.AgentUpdate != nil {
+			if d.AgentUpdate != nil || d.UpdateDelivery != nil {
 				return errors.New("unexpected update payload")
 			}
 			if v1.EngineOperation(d.Operation) {

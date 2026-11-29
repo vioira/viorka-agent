@@ -9,7 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
+
 	"io"
 	"net/http"
 	"os"
@@ -34,11 +34,14 @@ const journalName = ".agent-update.json"
 var releasePublicKey string
 
 type receipt struct {
-	Task     string         `json:"task"`
-	Node     string         `json:"node"`
-	Target   v1.AgentUpdate `json:"target"`
-	Deadline time.Time      `json:"deadline"`
-	Phase    string         `json:"phase"`
+	Attempt    uint64               `json:"attempt,omitempty"`
+	Delivery   *v1.UpdateDelivery   `json:"delivery,omitempty"`
+	Diagnostic *v1.UpdateDiagnostic `json:"diagnostic,omitempty"`
+	Task       string               `json:"task"`
+	Node       string               `json:"node"`
+	Target     v1.AgentUpdate       `json:"target"`
+	Deadline   time.Time            `json:"deadline"`
+	Phase      string               `json:"phase"`
 }
 
 func (r receipt) save(dir, phase string) error {
@@ -54,7 +57,7 @@ func readReceipt(dir string) (r receipt, err error) {
 		return r, err
 	}
 	err = json.Unmarshal(b, &r)
-	if err == nil && (!r.Target.Valid() || r.Task == "" || r.Node == "") {
+	if err == nil && (!r.Target.Valid() || r.Task == "" || r.Node == "" || r.Delivery != nil && !v1.ValidUpdateProxy(r.Delivery.Proxy) || r.Diagnostic != nil && !r.Diagnostic.Valid()) {
 		err = errors.New("invalid update journal")
 	}
 	return r, err
@@ -104,7 +107,7 @@ func UpdateReply(node string, d v1.TaskDispatch) (v1.TaskReply, error) {
 }
 func updateReply(dir, node, current string, d v1.TaskDispatch) (v1.TaskReply, error) {
 	var reply v1.TaskReply
-	if d.Operation != v1.AgentUpdateOperation || d.Engine != nil || d.TrafficCalibration != nil || d.ConfigSHA256 != "" || d.ResourceID != node || d.ResourceKind != "node" || d.Attempt == nil || *d.Attempt == 0 || d.TaskID == "" || len(d.TaskID) > 128 || d.IdempotencyKey == "" || len(d.IdempotencyKey) > 128 || d.AgentUpdate == nil || !d.AgentUpdate.Valid() || d.DeadlineAt.IsZero() || time.Until(d.DeadlineAt) > 11*time.Minute {
+	if d.UpdateDelivery != nil && !v1.ValidUpdateProxy(d.UpdateDelivery.Proxy) || d.Operation != v1.AgentUpdateOperation || d.Engine != nil || d.TrafficCalibration != nil || d.ConfigSHA256 != "" || d.ResourceID != node || d.ResourceKind != "node" || d.Attempt == nil || *d.Attempt == 0 || d.TaskID == "" || len(d.TaskID) > 128 || d.IdempotencyKey == "" || len(d.IdempotencyKey) > 128 || d.AgentUpdate == nil || !d.AgentUpdate.Valid() || d.DeadlineAt.IsZero() || time.Until(d.DeadlineAt) > 11*time.Minute {
 		return reply, errors.New("invalid update dispatch")
 	}
 	reply = v1.TaskReply{TaskID: d.TaskID, Attempt: *d.Attempt, ResourceID: node, State: "accepted"}
@@ -113,25 +116,10 @@ func updateReply(dir, node, current string, d v1.TaskDispatch) (v1.TaskReply, er
 		return reply, err
 	}
 	if r.Task == d.TaskID {
-		if r.Node != node || r.Target != *d.AgentUpdate || !r.Deadline.Equal(d.DeadlineAt) {
+		if (r.Attempt != 0 && r.Attempt != *d.Attempt) || !sameDelivery(r.Delivery, d.UpdateDelivery) || r.Node != node || r.Target != *d.AgentUpdate || !r.Deadline.Equal(d.DeadlineAt) {
 			return reply, errors.New("update identity mismatch")
 		}
-		switch r.Phase {
-		case "pending", "trial", "restoring":
-			return reply, nil
-		case "healthy":
-			if strings.TrimPrefix(current, "v") != strings.TrimPrefix(r.Target.Version, "v") {
-				return reply, errors.New("running version differs from receipt")
-			}
-			reply.State = "succeeded"
-		case "update_failed", "update_rolled_back", "update_rollback_failed":
-			reply.State = "failed"
-			reply.ErrorCode = r.Phase
-		default:
-			return reply, errors.New("invalid update phase")
-		}
-		reply.AgentUpdate = d.AgentUpdate
-		return reply, nil
+		return r.reply(current, *d.Attempt)
 	}
 	if r.Phase == "pending" || r.Phase == "trial" || r.Phase == "restoring" {
 		return reply, errors.New("another update is active")
@@ -139,11 +127,62 @@ func updateReply(dir, node, current string, d v1.TaskDispatch) (v1.TaskReply, er
 	if time.Now().After(d.DeadlineAt) || !d.AgentUpdate.NewerThan(current) {
 		reply.State = "failed"
 		reply.ErrorCode = "update_failed"
+		if time.Now().After(d.DeadlineAt) {
+			reply.ErrorCode = "deadline_exceeded"
+		} else if d.UpdateDelivery != nil {
+			reply.UpdateDiagnostic = &v1.UpdateDiagnostic{Stage: "prepare", Reason: "version"}
+		}
 		reply.AgentUpdate = d.AgentUpdate
 		return reply, nil
 	}
-	r = receipt{Task: d.TaskID, Node: node, Target: *d.AgentUpdate, Deadline: d.DeadlineAt}
+	r = receipt{Attempt: *d.Attempt, Delivery: d.UpdateDelivery, Task: d.TaskID, Node: node, Target: *d.AgentUpdate, Deadline: d.DeadlineAt}
 	return reply, r.save(dir, "pending")
+}
+
+func (r receipt) reply(current string, attempt uint64) (v1.TaskReply, error) {
+	reply := v1.TaskReply{TaskID: r.Task, Attempt: attempt, ResourceID: r.Node, State: "accepted"}
+	switch r.Phase {
+	case "pending", "trial", "restoring":
+		return reply, nil
+	case "healthy":
+		if strings.TrimPrefix(current, "v") != strings.TrimPrefix(r.Target.Version, "v") {
+			return reply, errors.New("running version differs from receipt")
+		}
+		reply.State = "succeeded"
+	case "update_failed", "update_rolled_back", "update_rollback_failed":
+		reply.State = "failed"
+		reply.ErrorCode = r.Phase
+		if r.Delivery != nil {
+			reply.UpdateDiagnostic = r.Diagnostic
+		}
+	default:
+		return reply, errors.New("invalid update phase")
+	}
+	reply.AgentUpdate = &r.Target
+	return reply, nil
+}
+func sameDelivery(a, b *v1.UpdateDelivery) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+// CompletedUpdate only reads the journal. A disappearing receipt must never
+// turn a completion check into a new installation.
+func CompletedUpdate(node, task string) (*v1.TaskReply, error) {
+	r, err := readReceipt(installDir)
+	if err != nil {
+		return nil, err
+	}
+	if r.Task != task || r.Node != node || r.Attempt == 0 || r.Delivery == nil {
+		return nil, nil
+	}
+	reply, err := r.reply(agentversion.Version, r.Attempt)
+	if err != nil || reply.State == "accepted" {
+		return nil, err
+	}
+	return &reply, nil
 }
 
 func download(ctx context.Context, client *http.Client, url string, limit int64, out io.Writer) error {
@@ -157,14 +196,14 @@ func download(ctx context.Context, client *http.Client, url string, limit int64,
 	}
 	defer res.Body.Close()
 	if res.StatusCode != 200 {
-		return fmt.Errorf("release asset HTTP %d", res.StatusCode)
+		return assetHTTPError(res.StatusCode)
 	}
 	n, err := io.Copy(out, io.LimitReader(res.Body, limit+1))
 	if err != nil {
 		return err
 	}
 	if n > limit {
-		return errors.New("release asset too large")
+		return errAssetTooLarge
 	}
 	return nil
 }
@@ -174,14 +213,18 @@ func prepare(ctx context.Context, dir string, r receipt) error {
 		return err
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.DialContext = network.NewDNS(cfg.DNSFallbackServers).DialContext
+	dns := network.NewDNS(cfg.DNSFallbackServers)
+	transport.DialContext = dns.DialContext
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, CheckRedirect: releaseRedirect}
+	if r.Delivery != nil && r.Delivery.Proxy != "" {
+		client.CheckRedirect = proxyTransport(transport, dns, r.Delivery.Proxy)
+	}
 	return prepareAsset(ctx, dir, r, client)
 }
 func releaseRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) > 3 || req.URL.Scheme != "https" || req.URL.User != nil || req.URL.Host != "release-assets.githubusercontent.com" {
-		return errors.New("untrusted release redirect")
+		return errUpdateRedirect
 	}
 	return nil
 }
@@ -192,13 +235,16 @@ func prepareAsset(ctx context.Context, dir string, r receipt, client *http.Clien
 	}
 	asset := "viorka-agent-linux-" + runtime.GOARCH
 	base := "https://github.com/vioira/viorka-agent/releases/download/" + r.Target.Version + "/" + asset
+	if r.Delivery != nil && r.Delivery.Proxy != "" {
+		base = r.Delivery.Proxy + "/" + base
+	}
 	var sig strings.Builder
 	if err = download(ctx, client, base+".sig", ed25519.SignatureSize, &sig); err != nil {
-		return err
+		return preparationFailure{downloadFailure("download_signature", err)}
 	}
 	manifest := r.Target.Version + "\n" + asset + "\n" + r.Target.SHA256 + "\n"
 	if !ed25519.Verify(key, []byte(manifest), []byte(sig.String())) {
-		return errors.New("release signature mismatch")
+		return failedAt("verify_signature", "invalid")
 	}
 	// One partial per installation bounds leftover downloads after a power loss.
 	partial := filepath.Join(dir, ".agent-next.partial")
@@ -213,10 +259,10 @@ func prepareAsset(ctx context.Context, dir string, r receipt, client *http.Clien
 	defer f.Close()
 	h := sha256.New()
 	if err = download(ctx, client, base, 128<<20, io.MultiWriter(f, h)); err != nil {
-		return err
+		return preparationFailure{downloadFailure("download_binary", err)}
 	}
 	if hex.EncodeToString(h.Sum(nil)) != r.Target.SHA256 {
-		return errors.New("binary digest mismatch")
+		return failedAt("verify_digest", "invalid")
 	}
 	if err = f.Chmod(0700); err != nil {
 		return err
@@ -229,10 +275,10 @@ func prepareAsset(ctx context.Context, dir string, r receipt, client *http.Clien
 	}
 	b, err := exec.CommandContext(ctx, f.Name(), "version").Output()
 	if err != nil || strings.TrimSpace(string(b)) != "viorka-agent "+strings.TrimPrefix(r.Target.Version, "v")+" (linux/"+runtime.GOARCH+")" {
-		return errors.New("candidate version mismatch")
+		return failedAt("check_version", "invalid")
 	}
 	if err = exec.CommandContext(ctx, f.Name(), "config-check", "--config", filepath.Join(dir, "agent.json")).Run(); err != nil {
-		return err
+		return failedAt("check_config", "invalid")
 	}
 	return os.Rename(f.Name(), filepath.Join(dir, ".agent-next"))
 }

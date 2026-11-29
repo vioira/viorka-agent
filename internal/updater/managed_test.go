@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vioira/viorka-agent/internal/network"
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
@@ -70,10 +72,20 @@ func TestSignedCandidate(t *testing.T) {
 	digest := sha256.Sum256([]byte(binary))
 	r.Target.SHA256 = hex.EncodeToString(digest[:])
 	signature := string(ed25519.Sign(priv, []byte(r.Target.Version+"\n"+asset+"\n"+r.Target.SHA256+"\n")))
-	for _, scenario := range []string{"ok", "bad signature", "bad binary"} {
+	for _, scenario := range []string{"ok", "via proxy", "proxy unavailable", "bad signature", "bad binary"} {
 		t.Run(scenario, func(t *testing.T) {
 			dir := t.TempDir()
+			candidate := r
+			if scenario == "via proxy" || scenario == "proxy unavailable" {
+				candidate.Delivery = &v1.UpdateDelivery{Proxy: "https://mirror.example.com/github"}
+			}
 			client := &http.Client{Transport: roundTrip(func(req *http.Request) (*http.Response, error) {
+				if candidate.Delivery != nil && !strings.HasPrefix(req.URL.String(), candidate.Delivery.Proxy+"/https://github.com/vioira/viorka-agent/releases/download/"+r.Target.Version+"/"+asset) {
+					t.Fatalf("unexpected proxy request %s", req.URL)
+				}
+				if scenario == "proxy unavailable" {
+					return &http.Response{StatusCode: 502, Body: io.NopCloser(strings.NewReader(""))}, nil
+				}
 				b := binary
 				if strings.HasSuffix(req.URL.Path, ".sig") {
 					b = signature
@@ -85,12 +97,18 @@ func TestSignedCandidate(t *testing.T) {
 				}
 				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(b))}, nil
 			})}
-			err := prepareAsset(context.Background(), dir, r, client)
-			if (err == nil) != (scenario == "ok") {
+			err := prepareAsset(context.Background(), dir, candidate, client)
+			if scenario == "proxy unavailable" {
+				var failure preparationFailure
+				if !errors.As(err, &failure) || failure.detail.Stage != "download_signature" || failure.detail.HttpStatus == nil || *failure.detail.HttpStatus != 502 {
+					t.Fatal(err)
+				}
+			}
+			if (err == nil) != (scenario == "ok" || scenario == "via proxy") {
 				t.Fatal(err)
 			}
 			_, err = os.Stat(filepath.Join(dir, ".agent-next"))
-			if (err == nil) != (scenario == "ok") {
+			if (err == nil) != (scenario == "ok" || scenario == "via proxy") {
 				t.Fatal("unverified file staged", err)
 			}
 		})
@@ -159,5 +177,67 @@ func TestActivationRecovery(t *testing.T) {
 				t.Fatal("unexpected installed binary", err)
 			}
 		})
+	}
+}
+
+func TestProxyFailureReceipt(t *testing.T) {
+	dir := t.TempDir()
+	r := testReceipt()
+	attempt := uint64(1)
+	d := v1.TaskDispatch{TaskID: r.Task, Operation: v1.AgentUpdateOperation, AgentUpdate: &r.Target, UpdateDelivery: &v1.UpdateDelivery{Proxy: "https://mirror.example.com/releases"}, Attempt: &attempt, ResourceID: r.Node, ResourceKind: "node", DeadlineAt: r.Deadline, IdempotencyKey: "upgrade"}
+	if reply, err := updateReply(dir, r.Node, "1.0.0", d); err != nil || reply.State != "accepted" {
+		t.Fatal(reply, err)
+	}
+	saved, err := readReceipt(dir)
+	if err != nil || saved.Delivery == nil || saved.Delivery.Proxy != d.UpdateDelivery.Proxy {
+		t.Fatal(saved, err)
+	}
+	diagnostic := downloadFailure("download_binary", assetHTTPError(502))
+	saved.Diagnostic = diagnostic
+	if err = saved.save(dir, "update_failed"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := updateReply(dir, r.Node, "1.0.0", d)
+	if err != nil || got.State != "failed" || got.UpdateDiagnostic == nil || *got.UpdateDiagnostic.HttpStatus != 502 {
+		t.Fatal(got, err)
+	}
+	d.UpdateDelivery = &v1.UpdateDelivery{}
+	if _, err = updateReply(dir, r.Node, "1.0.0", d); err == nil {
+		t.Fatal("changed proxy accepted on replay")
+	}
+}
+
+func TestUpdateProxyBoundaries(t *testing.T) {
+	for _, prefix := range []string{"https://user:secret@mirror.example.com", "http://mirror.example.com", "https://mirror.example.com/?key=secret", "https://127.0.0.1", "https://mirror.example.com/a/../b", "https://mirror.example.com:65536"} {
+		if v1.ValidUpdateProxy(prefix) {
+			t.Fatalf("invalid update proxy accepted: %s", prefix)
+		}
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	redirects := proxyTransport(tr, network.NewDNS(nil), "https://mirror.example.com/prefix")
+	for _, target := range []string{"127.0.0.1:443", "[::1]:443", "169.254.169.254:443"} {
+		conn, err := tr.DialContext(context.Background(), "tcp", target)
+		if conn != nil {
+			conn.Close()
+		}
+		if !errors.Is(err, errUpdateAddress) {
+			t.Fatal("non-public destination", target, err)
+		}
+	}
+	for _, test := range []struct {
+		url     string
+		allowed bool
+	}{
+		{"https://mirror.example.com/file", true}, {"https://release-assets.githubusercontent.com/file", true},
+		{"https://other.example.com/file", false}, {"http://mirror.example.com/file", false},
+		{"https://user@mirror.example.com/file", false},
+	} {
+		req, err := http.NewRequest("GET", test.url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (redirects(req, nil) == nil) != test.allowed {
+			t.Fatal(test.url)
+		}
 	}
 }
