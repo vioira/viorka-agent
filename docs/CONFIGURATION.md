@@ -31,7 +31,7 @@ viorka-agent config-check --config /root/.viorka-agent/agent.json --registration
 | `telemetry_buffer_bytes` | `int` | 否 | `0`（生效 `524288`） | 未确认指标内存补传上限，仅允许 `0`、`524288`（512 KiB / 512 条）或 `1048576`（1 MiB / 1024 条） |
 | `dns_fallback_servers` | `string[]` | 否 | `[]` | 最多 3 个不重复单播 `IP:port`（端口 `1..65535`，拒绝域名、组播、未指定地址与 IPv6 zone） |
 | `network_filter` | `object` | 否 | 默认过滤 | 可选 `include` / `exclude` 网卡匹配规则 |
-| `tcp_probe` | `object` | 否 | `null` | 可选本地 TCP 探测配置（Panel 支持 `node.tcp_probe.settings.v2` 时由远程设置覆盖） |
+| `tcp_probe` | `object` | 否 | `null` | 本地 TCP 探测目标与超时。协商远程设置后，Panel 可覆盖目标列表 |
 
 完整示例：
 
@@ -89,10 +89,10 @@ viorka-agent config-check --config /root/.viorka-agent/agent.json --registration
 
 ### 2.4 本地 TCP 探测（`tcp_probe`）
 
-Panel 协商 `node.tcp_probe.settings.v2` 后，远程下发的目标与超时会覆盖本地 `tcp_probe`；仅在连接不支持远程配置的旧 Panel 时回退本地配置：
+Panel 协商 `node.tcp_probe.settings.v2` 后，可通过 `TelemetrySettings.tcp_probe` 覆盖目标列表。该字段省略时使用本地目标。超时始终由本地配置决定，省略本地 `tcp_probe` 时使用 1000 毫秒。即使配置了目标，Agent 也只在 `node.telemetry.ready` 确认 `tcp_probe: true` 后执行探测。
 
 - `targets`：最多 3 个不重复的公网 `host:port`（端口 `1..65535`，拒绝私网、保留地址与含内网解析结果的域名）。
-- `timeout_ms`：必填，范围 `100..1000` 毫秒（覆盖 DNS 解析与 TCP 建连总预算）。
+- `timeout_ms`：本地 `tcp_probe` 非空时必填，范围 `100..1000` 毫秒（覆盖 DNS 解析与 TCP 建连总预算）。
 - 兼容字段 `interval_seconds`、`window_seconds` 可被解析但已忽略；采集周期与统计窗口固定为 20 秒与 120 秒。
 
 ### 2.5 指标补传缓冲（`telemetry_buffer_bytes`）
@@ -116,6 +116,7 @@ Panel 协商 `node.tcp_probe.settings.v2` 后，远程下发的目标与超时�
 - 打开目录时通过 `agent.lock` 获取非阻塞排他内核 `flock` 锁，禁止两个 Agent 进程共享同一状态目录。
 - 所有写盘通过同目录临时文件 `.pending-*`（`0600`）→ `fsync` → 原子 `rename` → 目录 `fsync` 完成。
 - `node-telemetry-settings.json`（上限 16 KiB）与 `traffic.dat`（上限 256 KiB）读取时使用 `O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC`，并通过 `fstat` 校验普通文件、精确 `0600` 权限、单硬链接（`Nlink == 1`）与文件所有者为当前 UID。
+- `identity.json` 和任务 Journal 等通用状态文件由 `Store.Read` 读取，打开前用 `lstat` 确认是普通文件、无组或其他用户权限，且大小在 4 MiB 以内。
 
 ## 4. Panel 公开地址迁移（`panel.origin.v1`）
 

@@ -50,6 +50,8 @@ printf '%s\n' '<重置令牌>' | viorka-agent register \
 
 若重置同时切换了 Panel 地址，可追加 `--panel-origin https://new-panel.example.com`。
 
+CLI 换钥成功后，按原运行方式启动 Agent。OpenRC 使用 `rc-service viorka-agent start`，systemd 使用 `systemctl start viorka-agent.service`，前台模式重新执行 `viorka-agent run --config PATH`。
+
 执行语义：
 
 - 校验本地 `identity.json` 的 `node_id` 与 `--replace-node` 一致（跨节点拒绝）。
@@ -96,14 +98,16 @@ rc-service viorka-agent status
 )
 ```
 
-随后运行 Panel 为新节点生成的安装命令或 `viorka-agent register`（跨 Panel 迁移需同步更新 `agent.json` 中的 `panel_url` 与 `ca_file`）。验证成功应以日志 `Panel connected; session established` 及 Panel 节点在线为准。
+使用 Panel 为新节点生成的安装命令时，后台安装器在注册成功后启动 Agent 服务。若使用 CLI 手动迁移，跨 Panel 时先在 `agent.json` 更新 `panel_url` 并按需更新 `ca_file`，然后执行 `viorka-agent register --config /root/.viorka-agent/agent.json --token-stdin`。注册成功后，OpenRC 执行 `rc-service viorka-agent start`，systemd 执行 `systemctl start viorka-agent.service`，前台模式重新执行 `viorka-agent run --config PATH`。
+
+启动后检查日志 `Panel connected; session established` 和 Panel 节点在线状态。
 
 ## 托管引擎复用与已发布入口备份
 
 Agent 与 Panel 协作支持在节点重建或重新注册时保留宿主机上已有的 Viorka 托管引擎：
 
-- **注册时自动提交只读快照**：执行 `register` 时，Agent 检查 `/var/lib/viorka-engines/{sing-box,xray,realm}` 的目录权限、服务模板、二进制可执行性与生效配置一致性，随请求携带有效托管引擎快照（含原 `engine_id`、当前配置及可选已发布入口备份；已安装但无活动配置时标记 `unconfigured`）。若该引擎仍归属 Panel 上另一节点，Panel 返回 `409` 并回滚注册与配额。
-- **在线核对恢复（`engine.recovery.v1`）**：节点已重新注册后，管理员可在 Panel 通过只读 `engine.recover`（或备份恢复时的 `engine.inspect` `recovery_check=true`）核对宿主机真实托管配置并恢复记录，整个过程不启停或改写代理进程。
+- **新节点注册时自动提交只读快照**。Agent 检查 `/var/lib/viorka-engines/{sing-box,xray,realm}` 的目录权限、服务模板、二进制可执行性与生效配置一致性，随请求携带有效托管引擎快照。快照包含原 `engine_id`、当前配置及可选的已发布入口备份。已安装且无活动配置的引擎标记为 `unconfigured`。若引擎仍归属 Panel 上另一节点，Panel 返回 `409` 并回滚注册与配额。
+- **在线核对恢复（`engine.recovery.v1`）**：节点上线后，管理员可在 Panel 通过 `engine.recover` 按指定引擎逐个核对托管配置并恢复记录。Panel 备份恢复流程也可派发 `engine.inspect`（`recovery_check=true`）核对单个引擎。两条路径均为只读。
 - **已发布公网入口备份（`engine.endpoints.v1`）**：管理连接在线期间，Panel 可经 `engine.endpoints` 下发已发布且已确认的服务公网入口，Agent 校验配置摘要后原子保存为 `/var/lib/viorka-engines/<name>/published-endpoints.json`（`0600`），供后续重建或迁移节点时随引擎快照一并恢复。
 - **第三方服务隔离**：第三方安装的同类进程、二进制或系统服务不会被纳入恢复快照，也不会被自动接管。
 

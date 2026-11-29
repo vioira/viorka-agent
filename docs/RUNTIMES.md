@@ -32,16 +32,18 @@ Agent 在受支持的 Linux 节点上通过 `internal/runtime`（`Managed` 实�
 `internal/executor/engines.go` 仅接受以下白名单操作，并要求 `config_sha256` 与结构化 `EngineCommand` 规范序列化摘要完全一致：
 
 - `engine.install`：下载、校验并安装二进制与服务模板（安装后默认不启动）。
-- `engine.upgrade`：备份现有二进制为 `previous-binary`，流式替换新二进制并验证配置/健康状态，失败自动回滚。
-- `engine.apply`：渲染结构化配置、原生校验、预检、原子切换、按目标运行意愿启停与健康检查，失败有界回滚。
+- `engine.upgrade` 备份现有二进制为 `previous-binary`，替换后按需校验现有配置。原服务运行时还会重启并检查健康状态。校验、重启或健康检查失败时尝试回滚。
+- `engine.apply` 先预检，再渲染、校验并原子切换结构化配置，按目标运行意愿启停。目标为运行时执行健康检查。
 - `engine.start` / `engine.stop`：验证二进制与归属后执行服务启停与开机自启配置（停止意愿同步取消自启）。
-- `engine.uninstall`：停止并禁用自管服务，移除服务文件与引擎目录。
+- `engine.uninstall` 停止并禁用托管服务，移除服务文件与引擎二进制，并在 `state.json` 中写入 `installed: false`。引擎目录、现有配置文件与状态文件会保留。
 - `engine.inspect`：只读核对归属、状态与监听；可选 `include_config=true` 读取生效原生配置、`recovery_check=true`（与 `include_config` 互斥）用于备份恢复核对，或 `relay_probe` 执行 Realm 线路检查。
-- `engine.recover`：跨全引擎只读核对并上报托管配置快照，不写入 `engine-tasks.json`（避免凭据滞留任务日志）。
+- `engine.recover` 使用当前节点 ID 作为 `resource_id`，按 `EngineCommand.Name` 只读核对一个引擎。返回原引擎 ID、配置与实际状态，跳过 `engine-tasks.json` 以避免凭据滞留。首次注册时的 `RecoverySnapshots` 会逐一检查三种固定引擎。
 
 ### 第三方服务隔离
 
-在安装、应用或恢复前，Agent 会检查系统常见二进制路径（`/usr/bin`、`/usr/local/bin`、`/bin`、`/opt`）、`/etc/init.d/<name>`、systemd 常见 unit 路径及 `/proc/<pid>/comm`（读取 `/proc` 失败按 fail-closed 拒绝）。若发现非 Viorka 托管标记的服务、进程或 `engine_id` 不匹配，立即返回 `engine_external` 拒绝操作，绝不停止或接管第三方实例。
+- **常规托管操作**检查已有状态中的 `engine_id`，并检查能够读取的服务文件是否带有 Viorka 托管标记前缀。任一不匹配时返回 `engine_external`。
+- **引擎安装**额外扫描 `/usr/bin`、`/usr/local/bin`、`/bin`、`/opt` 中的同名二进制、`/etc/init.d/<name>`、常见 systemd unit 路径及 `/proc/<pid>/comm`。发现同类实例或无法枚举 `/proc` 时拒绝安装。`engine.inspect` 带 `recovery_check=true` 且本机记录为未安装时，也执行这项扫描。
+- **注册快照与 `engine.recover`** 核对完整服务模板及文件归属和权限。systemd 上还检查 `FragmentPath` 与 `DropInPaths`，用于确认实际加载的服务来源。两条路径只读取并核对托管状态。
 
 ## 3. 流式下载、校验与 Alpine 依赖修复
 
@@ -69,16 +71,17 @@ Agent 在受支持的 Linux 节点上通过 `internal/runtime`（`Managed` 实�
 
 ### 4.2 预检、健康检查与回滚
 
-1. **预检（`preflight.go`）**：检查启用服务 TCP 监听端口是否冲突（跳过当前运行中同引擎已占用的 `(host, port)`）；DNS 解析目标地址（5 秒）并拒绝指向本机相同端口的自循环；直连探测目标可达性（3 秒：Realm 执行 TCP 拨号，可通过 `allow_unreachable` 显式豁免；sing-box/Xray 执行 TLS 1.3 握手）。
+1. **应用前预检（`preflight.go`）**：检查启用服务 TCP 监听端口是否冲突（跳过当前运行中同引擎已占用的 `(host, port)`）；DNS 解析目标地址（5 秒）并拒绝指向本机相同端口的自循环；直连探测目标可达性（3 秒：Realm 执行 TCP 拨号，可通过 `allow_unreachable` 显式豁免；sing-box/Xray 执行 TLS 1.3 握手）。
 2. **服务模板**：
    - systemd：`/etc/systemd/system/viorka-engine-<name>.service`（`0644`），含 `# Managed exclusively by Viorka Agent` 标记、`NoNewPrivileges=true`、`UMask=0077`、`LimitNOFILE=65536`、`Restart=on-failure`（10s 间隔、120s 最多 3 次）、日志输出 `/dev/null`。
    - OpenRC：`/etc/init.d/viorka-engine-<name>`（`0755`），基于 `supervise-daemon`，同样配置 10s/3 次/120s 崩溃恢复、`umask=0077` 与 `/dev/null` 输出。
 3. **健康检查**：最多轮询 10 次（间隔 300ms），确认服务 `is-active` 且每个启用服务监听端口本地 TCP 拨号成功（超时 300ms）。
-4. **原子切换与回滚**：变更前保留旧配置/旧版本目录或 `previous-binary`；启动或健康检查失败时在 30 秒无取消窗口内回滚旧配置/二进制并恢复原启停状态。仅健康通过才更新 `state.json` 的 Observed Revision；回滚失败明确返回 `engine_rollback_failed`（`degraded`）并保留现场。
+4. **切换与回滚**。`apply` 切换配置后，服务操作或健康检查失败会触发回滚。`upgrade` 替换二进制后，配置校验、重启或健康检查失败会触发回滚。Agent 在独立于任务取消的 30 秒窗口内尝试恢复旧配置或二进制及原运行状态。回滚失败返回 `engine_rollback_failed`（`degraded`）。
+5. **保存修订**。服务操作和适用的健康检查完成后，Agent 才把新修订写入 `state.json`。`apply` 目标为停止时，停止服务后即可保存修订。若 `apply` 或 `upgrade` 在最后写入状态时失败，任务返回 `engine_io_failed`，此时新配置或二进制可能已经生效。
 
 ## 5. 只读检查、诊断与线路探测
 
-- **任务阶段诊断**：每个引擎任务在 `engine-tasks.json` 持续更新执行阶段（`prepare`、`verify_binary`、`install_dependencies`、`download`、`checksum`、`extract`、`install_binary`、`install_service`、`backup`、`validate`、`preflight`、`apply_config`、`start`、`stop`、`enable`、`disable`、`inspect`、`health`、`rollback`、`persist_state`）。任务失败时返回脱敏诊断信息（阶段、分类原因、可选 HTTP 状态码或退出码），不泄露凭据或校验器原始输出；若进程在任务中途异常中断，重投时拒绝重复副作用并直接返回 `engine_result_unknown`（`interrupted: true`）。
+- **任务阶段诊断**。写入 `engine-tasks.json` 的引擎任务会更新执行阶段（`prepare`、`verify_binary`、`install_dependencies`、`download`、`checksum`、`extract`、`install_binary`、`install_service`、`backup`、`validate`、`preflight`、`apply_config`、`start`、`stop`、`enable`、`disable`、`inspect`、`health`、`rollback`、`persist_state`）。任务失败时返回脱敏诊断（阶段、分类原因、可选 HTTP 状态码或退出码）。若进程在任务中途异常中断，重投时直接返回 `engine_result_unknown`（`interrupted: true`）并拒绝重复执行副作用。
 - **读取生效配置（`include_config=true`）**：验证文件 `0600`、总大小不超过 32 KiB（JSON 编码上限 48 KiB）且与最后成功渲染结果字节一致后返回原生配置正文。
 - **Realm 线路检查（`engine.relay.probe.v1`）**：在 `engine.inspect` 中携带 `relay_probe` 与 `applied_revision`，仅当受管 Realm 运行中且本地修订匹配时，从本地 `state.json` 读取规则监听和目标地址执行限时 3 秒 TCP 拨号并分别回报结果（`passed`/`timeout`/`dns`/`refused`/`unreachable`），不接受请求中注入任意探测地址。
 

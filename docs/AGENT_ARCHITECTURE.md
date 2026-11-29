@@ -62,8 +62,8 @@ flowchart TB
 3. **控制优先调度**：主循环优先写出 Telemetry 控制回执（`node.settings.v3_result`、`node.metrics.demand_result`）与心跳（`Ping` + `node.heartbeat`），仅在入站队列为空时才发送 WSS 监控指标帧，避免监控流量阻塞任务或心跳。
 4. **任务并发约束**：
    - `node.inspect` 与 `traffic.calibrate` 在会话循环内同步执行。
-   - 托管引擎任务（`engine.*`）在独立 goroutine 执行，并由节点级单并发锁 `engineBusy` 串行化；执行期间新到达的引擎任务或 `agent.update` 会被跳过，等待 Panel 按任务租约重投。
-   - `agent.update` 在 `engineBusy == false` 时将更新计划写入 `.agent-update.json` 并返回 `accepted`，实际下载校验与二进制切换由独立父进程 `viorka-agent-supervisor` 完成。
+   - 托管引擎任务（`engine.*`）在独立 goroutine 执行，由管理连接主循环的 `engineBusy` 标记串行化。执行期间主循环跳过新到达的引擎任务和 `agent.update`，等待 Panel 按任务租约重投。
+   - 接受新 `agent.update` 时，Agent 将 `pending` 更新计划写入 `.agent-update.json` 并返回 `task.ack`（`accepted`）。独立父进程 `viorka-agent-supervisor` 负责下载、校验和切换。在更新处于已派发、已接收或运行中时，Panel 暂停领取同一节点的其他任务。
 5. **断线重连与关闭**：
    - 临时断线采用基础 1 秒起步、每次翻倍至上限 30 秒的指数退避，并叠加 `[0, delay/2)` 随机抖动；会话健康存活超过 1 分钟后重置退避。
    - 遇到 `ErrIdentityRejected`（含 HTTP 401/403）或 `*tls.CertificateVerificationError` 立即终止进程（401 返回退出码 `77`），不通过自动重新注册绕过吊销。
@@ -86,7 +86,7 @@ Agent 自身数据与托管代理引擎目录物理隔离：
 | `<state_dir>/node-telemetry-settings.json` | `0600` | Panel 下发的持久化 Telemetry v3 与日志等级设置 |
 | `<state_dir>/traffic.dat` | `0600` | 带 SHA-256 校验封装的月/日流量与校准账本 |
 | `<state_dir>/tasks.json` | `0600` | 节点级任务（`node.inspect`、`traffic.calibrate`）幂等 Journal |
-| `<state_dir>/engine-tasks.json` | `0600` | 引擎任务执行意图、阶段检查点与终态 Journal |
+| `<state_dir>/engine-tasks.json` | `0600` | 引擎任务执行意图、阶段检查点与终态 Journal（`engine.recover` 跳过此文件） |
 | `/var/lib/viorka-engines/<engine>/` | `0700` | 托管引擎专属目录（二进制、配置、`state.json`、`published-endpoints.json`） |
 
 ## 6. 资源与吞吐边界

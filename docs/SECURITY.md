@@ -8,10 +8,10 @@ Agent 常运行于具备较高权限的 VPS/NAT 节点。所有来自 Panel 或�
 | --- | --- |
 | 伪造 Panel / 中间人攻击 | 强制 TLS 1.2+ 校验系统 CA（或显式 `ca_file`）与主机名，禁用 HTTP 重定向，Challenge 绑定精确 Origin、Node ID、Nonce 与 2 分钟有效期；禁止生产跳过证书校验 |
 | 窃取或冒用节点身份 | 每节点独立 Ed25519 私钥，仅存本机 `0600` 文件；注册令牌仅经标准输入传入；短期会话凭证仅驻留内存；永久拒绝（401/403）直接阻断退出，不自动重新注册 |
-| 任务重放与中断重复副作用 | 绑定 `(node_id, idempotency_key)` 持久化 `tasks.json` / `engine-tasks.json`；引擎任务先落盘执行意图与阶段检查点，异常中断后重投直接报 `engine_result_unknown` 拒绝重放 |
+| 任务重放与中断重复副作用 | 绑定 `(node_id, idempotency_key)` 持久化 `tasks.json` / `engine-tasks.json`。有副作用的引擎任务先落盘执行意图，再记录阶段检查点。异常中断后重投返回 `engine_result_unknown` |
 | 远程命令注入 / 任意 Shell | 无通用 Shell/SSH 任务；操作严格限定白名单类型；外部进程全部使用固定路径与定长 `argv` 调用 `exec.CommandContext` 并配置最小环境变量与超时 |
-| 路径穿越与符号链接逃逸 | 状态目录与引擎目录固定或受白名单约束，拒绝符号链接；关键文件使用 `O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC` + `fstat` 核验 `0600`、所有者 UID 与单硬链接；写盘采用临时文件 + `fsync` + 原子 `rename` + 目录 `fsync` |
-| 误接管或破坏第三方服务 | Agent 服务安装/升级/卸载与托管引擎均严格校验专属服务模板标记、文件权限及无 systemd drop-in / OpenRC `conf.d` 覆盖；检测到第三方同类二进制/进程/服务时直接报 `engine_external` 拒绝 |
+| 路径穿越与符号链接逃逸 | 本地 `state_dir` 的末级目录及常规引擎操作使用的托管目录拒绝符号链接。`node-telemetry-settings.json` 与 `traffic.dat` 使用 `O_RDONLY\|O_NOFOLLOW\|O_NONBLOCK\|O_CLOEXEC` 打开，并用 `fstat` 核验普通文件、精确 `0600`、所有者 UID 和单硬链接。`identity.json`、任务 Journal 等通用状态文件在打开前用 `lstat` 检查类型、权限和大小。状态写入使用临时文件、`fsync`、原子 `rename` 和目录 `fsync` |
+| 误接管或破坏第三方服务 | Agent 安装器按模板、归属和权限核验自己的 `viorka-agent` 服务，拒绝 systemd drop-in 或 OpenRC `conf.d` 覆盖。托管引擎常规操作检查已有的 `engine_id` 与已读到的服务标记，安装前额外扫描常见第三方实例。注册快照和 `engine.recover` 校验完整服务模板，systemd 上另查 `FragmentPath` 与 `DropInPaths`。见 [引擎服务归属检查](RUNTIMES.md#第三方服务隔离) |
 | 供应链与恶意二进制替换 | 引擎二进制仅从固定 `engine-releases.json` HTTPS 来源下载并校验 SHA-256、ELF 头与 `version`；Agent 自更新额外验证构建期嵌入的 Ed25519 公钥签名 `.sig` |
 | 敏感凭据泄露 | 日志、诊断回执与错误消息自动脱敏，不输出注册令牌、Bearer Token、私钥、代理配置正文、下载签名 URL 或校验器原始输出 |
 
@@ -20,7 +20,7 @@ Agent 常运行于具备较高权限的 VPS/NAT 节点。所有来自 Panel 或�
 - **无托管引擎场景**：Agent 自身采集主机监控（Linux `/proc`、`/sys`）、执行 `node.inspect` / `traffic.calibrate` 和前台运行（`install.sh install --foreground`）均不要求 root 权限。
 - **后台服务与托管引擎场景**：
   - 官方 `install.sh` 默认后台安装要求 root、`HOME=/root` 及受支持的 systemd/OpenRC，拒绝安装路径包含符号链接或可由非 root 写入。
-  - 托管代理引擎（`engine.manage.v8`）与签名自更新（`agent.update.v1`）均要求 Linux `amd64`/`arm64` + root + 官方未篡改的 systemd/OpenRC 服务。
+  - 托管代理引擎（`engine.manage.v8`）要求 Linux `amd64`/`arm64`、root 和受支持的 systemd/OpenRC。签名自更新（`agent.update.v1`）还要求 Agent 自身的后台服务通过模板完整性检查，并由更新监管进程启动。
   - 托管引擎的 systemd unit 启用 `NoNewPrivileges=true`、`UMask=0077`，OpenRC 脚本启用 `umask=0077`，并将业务 stdout/stderr 导向 `/dev/null`。
 
 ## 3. 签名自更新安全（`agent.update.v1`）

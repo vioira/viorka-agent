@@ -20,7 +20,7 @@ Agent 仅实现 **Telemetry v3**（`node.telemetry.v3`），已移除旧版 v1/v
 | `fast` | CPU 占用率（`/proc/stat`）、内存/Swap（`/proc/meminfo`）、TCP/UDP `inuse`（`/proc/net/sockstat{,6}`）、网卡速率与计数（`/proc/net/dev`）、月/日流量视图；未协商慢速时长时附带 `/proc/uptime` | HTTP 模式按 `C`（1–60s，默认 30s）；实时模式按 `W`（1–5s，默认 2s）；单次超时 5s | 冷启动首次拿到有效网卡基线后 1 秒加采一次 fast，以尽快计算初始速率；速率差值窗口上限 600s |
 | `full` | 系统负载（`/proc/loadavg`）、当前命名空间进程数（`/proc` 枚举上限 65536）、去重本地文件系统容量、底层整盘磁盘 I/O 汇总、OS Release；启用探测时附带最新 `tcp_probes` 快照 | 始终按 `R`（30–180s，默认 60s）；单次超时 5s | 仅统计本地白名单文件系统（`ext2/3/4`、`xfs`、`btrfs`、`f2fs`、`jfs`、`reiserfs`、`nilfs2`、`bcachefs`、`vfat`、`exfat`、`ntfs3`，以及挂载在 `/` 的 `overlay`/`zfs`），最多 32 个去重文件系统，使用 `O_DIRECTORY\|O_NOFOLLOW` + `fstatfs`；磁盘 I/O 排除 `loop*`/`ram*`/`zram*`/`sr*`、分区及有 `slaves` 的堆叠设备（最多 64 设备），汇总字节速率、IOPS、IOPS 加权 await 与最高 util |
 | `public_ip` | 固定来源公网 IPv4/IPv6；协商 `node.uptime.slow.v1` 后附带主机运行时长 | 每 600s 刷新一次，缓存复用保持原 `sampled_at` 与序号；单次总超时 22s（worker 24s） | 直连出站、不走代理、不跟重定向、校验公网地址；IPv4 顺序为 `visa.cn/cdn-cgi/trace` → `qualcomm.cn/cdn-cgi/trace` → `api.ipify.org`，IPv6 顺序为 `api6.ipify.org` → `ipv6.icanhazip.com` → `cloudflare.com/cdn-cgi/trace` |
-| `tcp_probe` | 最多 3 个公网 `host:port` 的 TCP 连通性与往返延迟 | 独立 worker 固定每 20s 一轮，统计窗口固定 120s（每目标最多 6 个样本）；单目标超时 100–1000ms（默认 1000ms） | DNS 解析后复核全部 IP 均为公网地址再直连首个 IP；RTT 不含 DNS；上报中位数 `ping`（全败为 `-1`）与整数商 `loss`；不发 TLS/HTTP 业务载荷 |
+| `tcp_probe` | 最多 3 个公网 `host:port` 的 TCP 连通性与往返延迟 | 独立 worker 固定每 20s 一轮，统计窗口固定 120s（每目标最多 6 个样本）。单目标超时由本地配置设为 100–1000ms，默认 1000ms | `node.telemetry.ready` 确认 `tcp_probe: true` 后才探测。DNS 解析后复核全部 IP 均为公网地址再直连首个 IP；RTT 不含 DNS；上报中位数 `ping`（全败为 `-1`）与整数商 `loss`；不发 TLS/HTTP 业务载荷 |
 
 另有两个独立于 Telemetry v3 的轻量资产机制：
 
@@ -43,7 +43,7 @@ Agent 仅实现 **Telemetry v3**（`node.telemetry.v3`），已移除旧版 v1/v
 - 预算由本地 `telemetry_buffer_bytes` 控制：默认 **512 KiB / 512 条**，可选 **1 MiB / 1024 条**，远程设置不可突破。预算同时计入待发送、发送中与最新快照共享的编码字节。
 - 单批采样编码上限为 **56 KiB**（预留 8 KiB 给外层 JSON/信封与日流量），单批最多 300 条 `fast`、8 条 `full`、2 条 `public_ip`；单条超限直接丢弃并计数。
 - 待发送样本按原 `sampled_at` 最多保留 **5 分钟**，公网 IP 最新快照最多保留 **900 秒**；容量不足优先淘汰最旧待发送点。
-- 发送失败或 WSS 部分确认时，未确认后缀按原序号与原时间戳重新排入队首；重连协商成功后清除普通传输冷却并立即按序补传。缓存仅驻留内存，进程重启不保留未传普通指标。
+- 发送失败或 WSS 部分确认时，未确认后缀按原序号与原时间戳重新排入队首。重连协商成功后，Agent 清除各出口的传输冷却并安排补传，无需等到下一个常规上报周期。实际发送仍受拒绝退避与 `Retry-After` 约束。缓存仅驻留内存，进程重启不保留未传普通指标。
 
 ### 共享重试与熔断状态机（`telemetry_retry.go`）
 
@@ -61,7 +61,8 @@ Agent 仅实现 **Telemetry v3**（`node.telemetry.v3`），已移除旧版 v1/v
 - **保存节奏**：后台每 60 秒尝试一次原子保存（写盘期间不阻塞采样），进程正常退出时执行一次强制最终保存（超时 5 秒）。
 - **计费周期与规则**：声明 `node.traffic.v1` 后，`TelemetrySettings.traffic` 可指定精确网卡白名单（不存在则拒绝应用）、重置日期（1–31，短月取末日）与时区；周期规则变更在当前周期结束后生效，不重置当前累计。更换网卡白名单仅重建速率基线，保留本周期累计。
 - **流量校准（`traffic.calibrate`）**：Panel 可派发绑定目标周期与上下行目标字节数的幂等任务；执行前写入 `tasks.json`，校准结果与幂等记录原子写入 `traffic.dat`，单周期最多 64 次。额度与计费方式仅用于展示，Agent 不执行限速或断网。
-- **日流量（`node.traffic.daily.v1`）**：基于原始网卡增量按配置时区累计（独立于月校准），跨午夜按时间比例分摊并标记 `boundary_estimated`，本地最多保留 366 天。每批指标最多附带 16 条未确认日记录，仅在收到匹配 `(day_start, revision)` 的服务端确认后清理已结束日期。
+- **日流量（`node.traffic.daily.v1`）**。基于原始网卡增量按配置时区累计，独立于月校准。跨午夜按时间比例分摊并标记边界估算。每批指标最多附带 16 条日记录，积压时取最旧 15 条和最新一条。Panel 在日记录事务提交后返回 `daily_traffic_acks`，Agent 用匹配的 `(day_start, revision)` 清理已结束日，保留最新一条。
+- **日流量历史缺口**。本地最多保留 366 条日记录。超过上限时淘汰最旧记录，相邻两次观测相隔超过 366×24 小时时从当日重建。两种情况都可能丢弃未确认记录，并在最新记录标记历史缺口（`quality` 位 `8`）。
 
 ## 6. 本地诊断日志与验收边界
 
