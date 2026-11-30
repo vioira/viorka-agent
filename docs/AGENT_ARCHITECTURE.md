@@ -63,7 +63,7 @@ flowchart TB
 4. **任务并发约束**：
    - `node.inspect` 与 `traffic.calibrate` 在会话循环内同步执行。
    - 托管引擎任务（`engine.*`）在独立 goroutine 执行，由管理连接主循环的 `engineBusy` 标记串行化。执行期间主循环跳过新到达的引擎任务和 `agent.update`，等待 Panel 按任务租约重投。
-   - 接受新 `agent.update` 时，Agent 将 `pending` 更新计划写入 `.agent-update.json` 并返回 `task.ack`（`accepted`）。独立父进程 `viorka-agent-supervisor` 负责下载、校验和切换。在更新处于已派发、已接收或运行中时，Panel 暂停领取同一节点的其他任务。
+   - 接受新 `agent.update` 时，Agent 将 `pending` 更新计划写入 `.agent-update.json` 并返回 `task.ack`（`accepted`）。平时由服务管理器直接监管 Agent。接到更新后，Agent 排空采集并释放状态锁，以同一服务 PID 切换成独立更新监管器。监管器在准备期间运行旧版 Agent，校验、切换及试运行结束后重新进入单 Agent 模式。在更新处于已派发、已接收或运行中时，Panel 暂停领取同一节点的其他任务。
 5. **断线重连与关闭**：
    - 临时断线采用基础 1 秒起步、每次翻倍至上限 30 秒的指数退避，并叠加 `[0, delay/2)` 随机抖动；会话健康存活超过 1 分钟后重置退避。
    - 遇到 `ErrIdentityRejected`（含 HTTP 401/403）或 `*tls.CertificateVerificationError` 立即终止进程（401 返回退出码 `77`），不通过自动重新注册绕过吊销。

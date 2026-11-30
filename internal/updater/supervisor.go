@@ -259,51 +259,74 @@ func Supervise(ctx context.Context) error {
 	}
 	s := supervisor{dir: installDir}
 	defer func() { s.worker.stop() }()
-	if err = s.recover(ctx); err != nil {
-		return err
-	}
-	tick := time.NewTicker(time.Second)
-	defer tick.Stop()
+	// The service always starts this installer-owned binary, including after a
+	// failed trial. In steady state exec leaves only the Agent at the service PID.
 	for {
 		r, err := readReceipt(s.dir)
 		if err != nil {
 			return err
 		}
-		if r.Phase == "pending" {
-			if err = s.apply(ctx, r); err != nil {
+		switch r.Phase {
+		case "pending":
+			// Keep the old Agent available while the release is being prepared.
+			if err = s.start(false, ctx); err == nil {
+				err = s.apply(ctx, r)
+			}
+		case "trial", "restoring":
+			err = s.recover(ctx, r)
+		case "", "healthy", "update_failed", "update_rolled_back", "update_rollback_failed":
+			if err = releaseLock(s.dir); err != nil {
 				return err
 			}
+			return execServiceAgent(ctx, lock)
+		default:
+			return fmt.Errorf("unknown update phase %q", r.Phase)
 		}
-		if err = releaseLock(s.dir); err != nil {
+		s.worker.stop()
+		s.worker = nil
+		if err != nil {
 			return err
 		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case err := <-s.worker.done:
-			return err
-		case <-tick.C:
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 	}
 }
 
-func (s *supervisor) recover(ctx context.Context) error {
-	r, err := readReceipt(s.dir)
-	if err != nil {
+func execServiceAgent(ctx context.Context, lock *os.File) error {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if r.Phase == "trial" || r.Phase == "restoring" {
-		if err = ownLock(s.dir); err != nil {
-			return err
-		}
-		if r.Diagnostic == nil {
-			r.Diagnostic = &v1.UpdateDiagnostic{Stage: "activate", Reason: "interrupted"}
-		}
-		if err = s.restore(ctx, r); err != nil {
-			return err
-		}
-	} else if err = s.start(false, ctx); err != nil {
+	active := filepath.Join(installDir, "viorka-agent")
+	if err := os.Setenv("VIORKA_SUPERVISED", "service"); err != nil {
 		return err
 	}
-	return nil
+	fd := lock.Fd()
+	if err := os.Setenv("VIORKA_SERVICE_LOCK_FD", strconv.FormatUint(uint64(fd), 10)); err != nil {
+		return err
+	}
+	if _, _, errno := syscall.Syscall(syscall.SYS_FCNTL, fd, syscall.F_SETFD, 0); errno != 0 {
+		return errno
+	}
+	return syscall.Exec(active, []string{active, "run", "--config", filepath.Join(installDir, "agent.json")}, os.Environ())
+}
+
+// EnterUpdate runs after the Agent has drained collectors and closed its state
+// lock. The manager keeps the same service PID and can recover after any crash.
+func EnterUpdate() error {
+	if !DirectService() {
+		return errors.New("managed service handoff unavailable")
+	}
+	helper := filepath.Join(installDir, "viorka-agent-supervisor")
+	return syscall.Exec(helper, []string{helper, "update-supervisor"}, os.Environ())
+}
+
+func (s *supervisor) recover(ctx context.Context, r receipt) error {
+	if err := ownLock(s.dir); err != nil {
+		return err
+	}
+	if r.Diagnostic == nil {
+		r.Diagnostic = &v1.UpdateDiagnostic{Stage: "activate", Reason: "interrupted"}
+	}
+	return s.restore(ctx, r)
 }

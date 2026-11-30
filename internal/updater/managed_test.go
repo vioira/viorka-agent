@@ -152,7 +152,7 @@ func TestActivationRecovery(t *testing.T) {
 				if err = r.save(dir, "trial"); err != nil {
 					t.Fatal(err)
 				}
-				err = s.recover(ctx)
+				err = s.recover(ctx, r)
 			} else {
 				err = s.activate(ctx, r)
 			}

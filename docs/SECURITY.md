@@ -29,7 +29,7 @@ Panel 触发的托管自更新仅在同时满足以下前提时宣告并执行�
 
 1. 运行在 Linux `amd64`/`arm64` 且 `euid == 0`，安装目录固定为 `/root/.viorka-agent`。
 2. 二进制在正式 Release 构建时通过 `-ldflags` 嵌入了 Ed25519 更新公钥（`internal/updater.releasePublicKey`）。
-3. 由父进程 `/root/.viorka-agent/viorka-agent-supervisor`（`VIORKA_SUPERVISED=1`）监管启动，且系统服务文件 SHA-256 与 `.agent-service-sha256` 一致（无 systemd drop-in 或 OpenRC `conf.d`）。
+3. 由官方服务入口启动。平时入口通过 `exec` 把同一 PID 交给 Agent，Agent 核对自身路径、服务管理器父进程及继承的监管锁文件描述符。试运行及旧安装继续核对独立监管进程的路径。两种模式均检查服务文件 SHA-256 与 `.agent-service-sha256` 一致，且无 systemd drop-in 或 OpenRC `conf.d`。
 
 更新流程：
 

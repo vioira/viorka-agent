@@ -26,7 +26,20 @@ wait_for() {
     i=0
     until "$@"; do i=$((i+1)); [ "$i" -lt 45 ]; sleep 1; done
 }
-wait_for test -s "$dir/.agent-ready"
+idle_agent() {
+    pid=$(cat "$dir/.agent-ready" 2>/dev/null) || return 1
+    [ "$(readlink "/proc/$pid/exe")" = "$dir/viorka-agent" ] || return 1
+    for exe in /proc/[0-9]*/exe; do
+        [ "$(readlink "$exe" 2>/dev/null)" != "$dir/viorka-agent-supervisor" ] || return 1
+    done
+}
+wait_for idle_agent
+# The idle service continues to own the supervisor lock across exec.
+if error=$(timeout 5 "$dir/viorka-agent-supervisor" update-supervisor 2>&1); then
+    echo 'concurrent update launcher unexpectedly succeeded' >&2
+    exit 1
+fi
+printf '%s\n' "$error" | grep -q 'supervisor already active'
 service_action stop
 cp "$dir/viorka-agent" "$dir/viorka-agent.previous"
 printf '#!/bin/sh\nexit 1\n' > "$dir/broken"
@@ -40,7 +53,14 @@ service_action start
 wait_for grep -q update_rolled_back "$dir/.agent-update.json"
 cmp "$dir/viorka-agent.previous" "$dir/viorka-agent"
 wait_for test ! -L "$dir/.install-lock"
-kill -0 "$(cat "$dir/.agent-ready")"
+wait_for idle_agent
+# A durable request left before handoff also re-enters the transaction on boot.
+service_action stop
+sed 's/update_rolled_back/pending/' "$dir/.agent-update.json" > "$dir/interrupted"
+mv "$dir/interrupted" "$dir/.agent-update.json"
+service_action start
+wait_for grep -q update_failed "$dir/.agent-update.json"
+wait_for idle_agent
 sh install.sh uninstall
 # Preserve the fixture and leave the path free for the other service tests.
 saved=$(mktemp -d)

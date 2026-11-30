@@ -162,7 +162,7 @@ sh install.sh install --version=v1.2.3 --foreground
 
 ### 面板自动更新和手动更新
 
-支持 Linux amd64/arm64，需从带更新公钥的发行版引导安装一次。官方安装器会为 systemd 或 OpenRC 配置私有的 `viorka-agent-supervisor`。监管进程独立于正在更新的 Agent，服务模板及覆盖配置在执行前核对。前台运行和未配置签名的本地构建可继续使用原安装方式。自动更新开关在 Panel 按节点保存，默认关闭。
+支持 Linux amd64/arm64，需从带更新公钥的发行版引导安装一次。官方安装器会为 systemd 或 OpenRC 配置私有的 `viorka-agent-supervisor`。服务入口启动时先核对更新记录，平时直接运行 Agent；更新与中断恢复期间才另外启动受监管的 Agent 进程。服务模板及覆盖配置在执行前核对。已有节点通过官方安装器原地安装含此改动的签名版本后启用按需模式，沿用现有身份。仅经 Panel 更新主程序的旧节点仍由原有监管程序托管。前台运行和未配置签名的本地构建可继续使用原安装方式。自动更新开关在 Panel 按节点保存，默认关闭。
 
 发行工作流使用 GitHub Actions 的 `release` Environment。请在该环境中配置 Secret `AGENT_UPDATE_SIGNING_KEY`（独立保管的 Ed25519 PKCS#8 PEM 私钥）和变量 `AGENT_UPDATE_PUBLIC_KEY`（对应公钥的 DER SubjectPublicKeyInfo，以标准 Base64 单行编码）。构建时核对公私钥并嵌入公钥。每个二进制旁新增 64 字节原始签名 `.sig`，签名输入依次为版本标签、资产名和小写 SHA-256，每项以 LF 结束。保留已有的 `.sha256` 产物。发布负责人配置正式密钥后才可发布；更换信任根需先安排已安装节点的引导升级。
 

@@ -21,6 +21,10 @@ import (
 // Probe the running helper. A managed update can replace the child while its
 // installer-provided supervisor remains an older executable.
 func SupportsDelivery(ctx context.Context) bool {
+	// This launcher mode was introduced after delivery v1 support.
+	if DirectService() {
+		return true
+	}
 	bounded, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	output, err := exec.CommandContext(bounded, "/proc/"+strconv.Itoa(os.Getppid())+"/exe", "update-supervisor", "--delivery").Output()

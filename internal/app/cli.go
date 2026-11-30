@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"github.com/vioira/viorka-agent/internal/connection"
@@ -21,6 +22,8 @@ import (
 )
 
 const Version = version.Version
+
+const enterManagedUpdate = 75
 
 // Main executes the small set of commands that are actually implemented.
 func Main(args []string, out, errOut io.Writer) int {
@@ -74,7 +77,14 @@ func Main(args []string, out, errOut io.Writer) int {
 		fmt.Fprintln(out, "configuration format OK (connection not attempted)")
 		return 0
 	case "run", "register":
-		return connect(args, out, errOut)
+		code := connect(args, out, errOut)
+		if code == enterManagedUpdate {
+			if err := updater.EnterUpdate(); err != nil {
+				fmt.Fprintln(errOut, err)
+				return 1
+			}
+		}
+		return code
 	case "help", "-h", "--help":
 		usage(out)
 		return 0
@@ -148,6 +158,9 @@ func connect(args []string, out, errOut io.Writer) int {
 	}
 	if err != nil {
 		fmt.Fprintln(errOut, err)
+		if errors.Is(err, connection.ErrUpdatePending) && ctx.Err() == nil {
+			return enterManagedUpdate
+		}
 		if args[0] == "run" && connection.IsUnauthorized(err) {
 			return 77
 		}

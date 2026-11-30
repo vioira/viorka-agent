@@ -167,6 +167,11 @@ func ID() string {
 	}
 	return hex.EncodeToString(b[:])
 }
+
+// The receipt is durable before this signal is returned. The service manager
+// re-enters the stable launcher even if the last acknowledgement was lost.
+var ErrUpdatePending = errors.New("managed Agent update pending")
+
 func (c *Client) Run(ctx context.Context) (runErr error) {
 	c.lifecycle().Info("Agent starting; connecting to Panel")
 	if runtime.GOOS == "linux" {
@@ -175,7 +180,9 @@ func (c *Client) Run(ctx context.Context) (runErr error) {
 		}
 	}
 	defer func() {
-		if runErr != nil {
+		if errors.Is(runErr, ErrUpdatePending) {
+			c.lifecycle().Info("Agent handing off to update supervisor")
+		} else if runErr != nil {
 			c.lifecycle().Error("Agent run failed")
 		} else {
 			c.lifecycle().Info("Agent stopped")
@@ -232,6 +239,9 @@ func (c *Client) Run(ctx context.Context) (runErr error) {
 		err = c.connect(runCtx, id, exec)
 		if ctx.Err() != nil {
 			return nil
+		}
+		if errors.Is(err, ErrUpdatePending) {
+			return err
 		}
 		if errors.Is(err, ErrIdentityRejected) || errors.Is(err, errTelemetryStopped) {
 			c.logConnectionEnd(err, time.Since(started), 0, true)
@@ -690,7 +700,11 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 				}
 				msg := v1.Message(kind, id.NodeID, ID(), reply)
 				msg.CorrelationID = d.TaskID
-				if err = send(msg); err != nil {
+				err = send(msg)
+				if reply.State == "accepted" && updater.DirectService() {
+					return errors.Join(ErrUpdatePending, err)
+				}
+				if err != nil {
 					return err
 				}
 				continue
