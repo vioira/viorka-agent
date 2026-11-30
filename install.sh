@@ -135,8 +135,9 @@ UNIT
 #!/sbin/openrc-run
 name="Viorka Agent"
 supervisor=supervise-daemon
-command=/root/.viorka-agent/viorka-agent
-command_args="run --config /root/.viorka-agent/agent.json"
+agent=/root/.viorka-agent/viorka-agent
+command=/bin/sh
+command_args="-c 'exec $agent run --config /root/.viorka-agent/agent.json 2>&1'"
 directory=/root/.viorka-agent
 pidfile=/run/viorka-agent.pid
 umask=0077
@@ -145,16 +146,12 @@ respawn_max=5
 respawn_period=60
 retry="TERM/20/KILL/5"
 output_logger="logger -t viorka-agent"
-error_logger="logger -t viorka-agent"
 depend() {
     use net logger
 }
 start_pre() {
-    "$command" config-check --config /root/.viorka-agent/agent.json
+    "$agent" config-check --config /root/.viorka-agent/agent.json
 }
-RC
-            [ "${1:-}" != legacy ] || return 0
-            cat <<'RC'
 # PID 1 in a container may leave an exited process visible in /proc.
 process_exited() {
     [ ! -d "/proc/$1" ] || grep -q '^State:[[:space:]]*Z' "/proc/$1/status"
@@ -195,16 +192,28 @@ RC
         render_service | sed \
             -e 's|^ExecStartPre=.*|ExecStartPre=/root/.viorka-agent/viorka-agent-supervisor version|' \
             -e 's|^ExecStart=.*|ExecStart=/root/.viorka-agent/viorka-agent-supervisor update-supervisor|' \
-            -e 's|^command=/root/.viorka-agent/viorka-agent$|command=/root/.viorka-agent/viorka-agent-supervisor|' \
-            -e 's|^command_args=.*|command_args="update-supervisor"|' \
-            -e 's|^    "\$command" config-check .*|    "$command" version >/dev/null|'
+            -e 's|^agent=/root/.viorka-agent/viorka-agent$|&-supervisor|' \
+            -e 's|exec \$agent run --config /root/.viorka-agent/agent.json|exec $agent update-supervisor|' \
+            -e 's|^    "\$agent" config-check .*|    "$agent" version >/dev/null|'
+    }
+    # Reconstruct previously shipped templates for exact ownership checks.
+    render_old_openrc_service() {
+        old_args='run --config /root/.viorka-agent/agent.json'
+        [ "$1" != update ] || old_args=update-supervisor
+        if [ "$1" = update ]; then render_update_service; else render_service; fi | sed \
+            -e 's/^agent=/command=/' -e '/^command=\/bin\/sh$/d' \
+            -e "s|^command_args=.*|command_args=\"$old_args\"|" \
+            -e 's/"\$agent"/"$command"/' \
+            -e '/^output_logger=/{p;s/^output_logger=/error_logger=/;}' | {
+            if [ "$1" = legacy ]; then sed '/^# PID 1/,$d'; else cat; fi
+        }
     }
     render_install_service() {
         if [ "${update_service:-0}" = 1 ]; then render_update_service; else render_service; fi
     }
     migrate_openrc_service() {
         [ "${legacy_openrc:-0}" = 1 ] || return 0
-        render_service legacy | cmp -s - "$service_file" || fail '旧服务模板已变化，拒绝迁移。'
+        render_old_openrc_service legacy | cmp -s - "$service_file" || fail '旧服务模板已变化，拒绝迁移。'
         tmp_service=$(mktemp "$service_file.XXXXXX") || fail '无法创建临时服务文件。'
         if render_service > "$tmp_service" && chmod 755 "$tmp_service" && mv -f "$tmp_service" "$service_file"; then
             return 0
@@ -254,8 +263,13 @@ RC
             elif render_update_service | cmp -s - "$service_file"; then
                 existing_update_service=1
                 [ "$action" != service ] || fail '服务文件已存在，请使用服务管理器管理。'
-            elif [ "$service_manager" = openrc ] && render_service legacy | cmp -s - "$service_file"; then
+            elif [ "$service_manager" = openrc ] && render_old_openrc_service legacy | cmp -s - "$service_file"; then
                 legacy_openrc=1
+            elif [ "$service_manager" = openrc ] && render_old_openrc_service dual | cmp -s - "$service_file"; then
+                dual_logger_service=1
+            elif [ "$service_manager" = openrc ] && render_old_openrc_service update | cmp -s - "$service_file"; then
+                dual_logger_service=1
+                existing_update_service=1
             else
                 fail '已有服务与安装器模板不符，拒绝覆盖。'
             fi
@@ -455,7 +469,7 @@ RC
             render_update_service | sha256sum | cut -d ' ' -f 1 > "$digest_tmp"
             mv -f "$digest_tmp" .agent-service-sha256
         fi
-        if [ "${existing_service:-0}" = 1 ] && [ "${existing_update_service:-0}" != "$update_service" ]; then
+        if [ "${existing_service:-0}" = 1 ] && { [ "${existing_update_service:-0}" != "$update_service" ] || [ "${dual_logger_service:-0}" = 1 ]; }; then
             tmp_service=$(mktemp "$service_file.XXXXXX")
             mode=644
             [ "$service_manager" != openrc ] || mode=755

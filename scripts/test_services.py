@@ -133,6 +133,21 @@ exit 0
                 self.assertTrue(service.exists())
                 self.assertIn(str(install), service.read_text())
                 self.assertEqual(service.stat().st_mode & 0o777, 0o644 if manager == 'systemd' else 0o755)
+                if manager == 'openrc':
+                    current = service.read_text()
+                    self.assertEqual(current.count('logger -t viorka-agent'), 1)
+                    target = install / ('viorka-agent-supervisor' if signed else 'viorka-agent')
+                    args = 'update-supervisor' if signed else f'run --config {install}/agent.json'
+                    previous = current.replace(f'agent={target}\ncommand=/bin/sh', f'command={target}')
+                    previous = re.sub(r'^command_args=.*$', f'command_args="{args}"',
+                                      previous, flags=re.MULTILINE)
+                    previous = previous.replace('"$agent"', '"$command"').replace(
+                        'output_logger="logger -t viorka-agent"',
+                        'output_logger="logger -t viorka-agent"\nerror_logger="logger -t viorka-agent"')
+                    service.write_text(previous)
+                    subprocess.run(['sh', str(local), 'service'], env=env, check=True,
+                                   capture_output=True, timeout=10)
+                    self.assertEqual(service.read_text(), current)
                 if signed:
                     supervisor = install / 'viorka-agent-supervisor'
                     self.assertEqual(supervisor.read_bytes(), agent.read_bytes())
@@ -147,8 +162,8 @@ exit 0
                     subprocess.run(['sh', '-n', str(service)], check=True)
                     current = service.read_text()
                     # The shipped legacy template ends immediately after start_pre.
-                    legacy_end = current.index('\n}', current.index('start_pre()')) + 3
-                    service.write_text(current[:legacy_end])
+                    legacy_end = previous.index('\n}', previous.index('start_pre()')) + 3
+                    service.write_text(previous[:legacy_end])
                     prior_calls = calls.read_bytes()
                     subprocess.run(['sh', str(local), 'service'], env=env, check=True,
                                    capture_output=True, timeout=10)
