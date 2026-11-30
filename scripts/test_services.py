@@ -116,7 +116,7 @@ exit 0
             self.assertEqual((install / 'state/identity.json').read_text(), identity)
             if failure:
                 self.assertNotEqual(result.returncode, 0, result.stdout)
-                self.assertNotIn('后台服务已启动'.encode(), result.stdout)
+                self.assertNotIn('已启动并设为开机自启'.encode(), result.stdout)
                 self.assertNotIn('常用命令'.encode(), result.stdout)
                 if failure == 'existing':
                     self.assertEqual(service.read_text(), 'do not touch')
@@ -127,8 +127,8 @@ exit 0
                     self.assertFalse(service.exists())
             else:
                 self.assertEqual(result.returncode, 0, result.stderr.decode())
-                self.assertIn(f'[安装中] 正在配置并启动 Agent 后台服务（{manager}）…'.encode(), result.stdout)
-                self.assertIn('后台服务已启动'.encode(), result.stdout)
+                self.assertIn(f'[2/2] 配置并启动 {manager} 服务'.encode(), result.stdout)
+                self.assertIn('已启动并设为开机自启'.encode(), result.stdout)
                 self.assert_commands(result.stdout.replace(os.fsencode(root), b''), manager, log_mode)
                 self.assertTrue(service.exists())
                 self.assertIn(str(install), service.read_text())
@@ -194,9 +194,9 @@ pathlib.Path(args[args.index('--output')+1]).write_bytes(data)
                     prior_calls = calls.read_text()
                     result = subprocess.run(command, env=dict(env, FAILURE=upgrade_failure), capture_output=True, timeout=15)
                     self.assertEqual(result.returncode == 0, not upgrade_failure, result.stderr.decode())
-                    self.assertIn(f'当前 Agent 版本（磁盘）：{current_version} (linux/amd64)'.encode(), result.stdout)
-                    self.assertIn('目标 Agent 版本：v0.1.0 (linux/amd64)'.encode(), result.stdout)
-                    restart_progress = f'[安装中] 正在配置并重启 Agent 后台服务（{manager}）…'.encode()
+                    self.assertIn(f'当前版本（磁盘）  v{current_version} (linux/amd64)'.encode(), result.stdout)
+                    self.assertIn('目标版本          v0.1.0 (linux/amd64)'.encode(), result.stdout)
+                    restart_progress = f'[{2 if same_version else 5}/{2 if same_version else 5}] 配置并重启 {manager} 服务'.encode()
                     self.assertEqual(restart_progress in result.stdout, upgrade_failure != 'download')
                     self.assertEqual(service.read_bytes(), initial_service)
                     self.assertEqual((install / 'agent.json').read_bytes(), initial_config)
@@ -206,7 +206,9 @@ pathlib.Path(args[args.index('--output')+1]).write_bytes(data)
                         self.assertIn('跳过下载'.encode(), result.stdout)
                         self.assertEqual((install / 'viorka-agent.previous').read_bytes(), previous_binary)
                     if upgrade_failure:
-                        self.assertNotIn('已安装 Agent 版本：'.encode(), result.stdout)
+                        self.assertNotRegex(result.stdout.decode(), r'==> (更新完成|已是目标版本)')
+                        self.assertIn('失败'.encode(), result.stderr)
+                        self.assertNotIn(b'\x1b', result.stderr)
                         self.assertEqual(agent.read_bytes(), old_binary)
                         if upgrade_failure in ('upgrade', 'rollback'):
                             self.assertEqual('已恢复旧 Agent 二进制'.encode() in result.stderr, not same_version)
@@ -218,15 +220,16 @@ pathlib.Path(args[args.index('--output')+1]).write_bytes(data)
                     self.assertNotIn('xray', calls.read_text())
                     if not upgrade_failure:
                         self.assertIn(b'new release', agent.read_bytes())
-                        self.assertIn('已安装 Agent 版本：0.1.0 (linux/amd64)'.encode(), result.stdout)
-                        self.assert_commands(result.stdout.replace(os.fsencode(root), b''), manager, log_mode)
+                        title = '已是目标版本 (v0.1.0)' if same_version else '更新完成 (v0.0.9 -> v0.1.0)'
+                        self.assertIn(title.encode(), result.stdout)
+                        self.assert_commands(result.stdout.replace(os.fsencode(root), b''), manager, log_mode, brief=True)
                 self.assertNotIn('syslog start', calls.read_text())
                 self.assertNotIn('busybox syslogd', calls.read_text())
 
-    def assert_commands(self, output, manager, log_mode):
+    def assert_commands(self, output, manager, log_mode, brief=False):
         for action in ('start', 'stop', 'restart', 'status'):
             command = f'systemctl {action} viorka-agent' if manager == 'systemd' else f'rc-service viorka-agent {action}'
-            self.assertIn(command.encode(), output)
+            self.assertEqual(command.encode() in output, action == 'status' or not brief)
         if manager == 'systemd':
             self.assertIn(b'journalctl -u viorka-agent -n 100 --no-pager', output)
             self.assertIn(b'journalctl -u viorka-agent -f', output)
@@ -250,7 +253,8 @@ pathlib.Path(args[args.index('--output')+1]).write_bytes(data)
                              log_mode in ('missing', 'syslog-service', 'busybox'))
             self.assertNotIn(b'logread probe output', output)
             self.assertNotIn(b'systemctl', output)
-        self.assertIn(b'install.sh\' | sh -s -- install\n', output)
+        self.assertEqual(b"install.sh' | sh -s -- install\n" in output, not brief)
+        self.assertEqual(b'curl -fsSL' in output, not brief)
         self.assertNotIn(b'--url=', output)
         self.assertNotIn(b'--token=', output)
         self.assertNotIn(b'--foreground', output)

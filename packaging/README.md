@@ -94,11 +94,9 @@ tail -F /var/log/messages | grep 'viorka-agent'
 
 旧版 OpenRC 服务在容器 PID 1 未回收已退出的监督进程时，可能卡在 `Stopping Viorka Agent`。用修复版安装脚本执行 `sh install.sh service` 可原地更新匹配的旧模板，然后执行 `rc-service viorka-agent stop`。新版在确认 Agent 与监督进程均已退出、监督进程已清理 PID 文件后输出 `[ ok ]`，最多等待约 30 秒。
 
-安装和更新成功后，安装器会按实际使用的 systemd、OpenRC 或前台模式输出管理及日志提示。开头标有「安装前检查」的进程状态对应安装前的环境。
+安装器按本次操作显示计划、带编号的执行步骤和完成结果。计划列出当前磁盘版本（如有）、目标版本、安装目录、身份处理和安装前检测到的进程。本地程序的版本和架构均与目标一致时，跳过下载和程序替换，继续执行适用的配置校验、注册与服务操作。自动查询最新正式版时，会在计划前显示查询提示。
 
-更新时，安装器先用本地二进制的 `version` 命令显示当前磁盘版本，读取失败会提示并继续。下载前显示目标 Release 标签和架构。后台安装在服务启动或重启并通过状态检查后显示已安装版本。前台安装显示已写入磁盘的版本，已有前台进程需要重启才能加载本次安装的程序。
-
-安装器在查询最新正式版、下载、校验、注册及启动或重启服务前显示对应的「安装中」提示。
+首次安装后显示完整的管理、日志、更新和卸载命令。日常更新和原节点换钥后仅显示状态与日志入口。后台服务启动或重启后会检查服务状态；请从面板或本次启动后的握手日志确认连接。已有前台进程由原终端或 supervisor 重启以加载新程序。终端可显示颜色，设置 `NO_COLOR` 或 `TERM=dumb` 可关闭。重定向的输出流使用纯文本。
 
 如果 OpenRC 提示 `/sys/fs/cgroup/openrc.viorka-agent` 所在文件系统只读，或在依赖缓存阶段报告 `hwdrivers`、`machine-id` 缺少 `dev`，请结合 `rc-service viorka-agent status` 与 Agent 日志判断结果。状态为 `started` 表示 OpenRC 已启动服务，Panel 在线仍以握手日志或面板状态为准。安装器沿用宿主机的 OpenRC 与 cgroup 设置。[OpenRC 服务与 cgroup 文档](https://github.com/OpenRC/openrc/blob/master/user-guide.md#ulimit-and-cgroups)
 

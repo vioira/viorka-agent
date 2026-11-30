@@ -5,7 +5,39 @@ main() {
     set -eu
     umask 077
     export LC_ALL=C
-    fail() { printf '%s\n' "$1" >&2; exit 1; }
+    bold= green= cyan= yellow= reset= red_err= reset_err=
+    if [ -z "${NO_COLOR+x}" ] && [ "${TERM:-}" != dumb ]; then
+        if [ -t 1 ]; then
+            bold=$(printf '\033[1m')
+            green=$(printf '\033[32m')
+            cyan=$(printf '\033[36m')
+            yellow=$(printf '\033[33m')
+            reset=$(printf '\033[0m')
+        fi
+        if [ -t 2 ]; then red_err=$(printf '\033[31m'); reset_err=$(printf '\033[0m'); fi
+    fi
+    step=0 total=0 stage=
+    heading() { printf '\n%s==> %s%s\n\n' "$bold" "$1" "$reset"; }
+    begin_step() {
+        step=$((step + 1))
+        stage=$1
+        printf '  [%s/%s] %s…\n' "$step" "$total" "$stage"
+    }
+    end_step() {
+        printf '        %s%s%s\n' "$green" "${1:-完成}" "$reset"
+        stage=
+    }
+    failed_step() {
+        if [ -n "$stage" ]; then
+            printf '  %s[%s/%s] %s ... 失败%s\n' "$red_err" "$step" "$total" "$stage" "$reset_err" >&2
+            stage=
+        fi
+    }
+    fail() {
+        failed_step
+        printf '%s错误：%s%s\n' "$red_err" "$1" "$reset_err" >&2
+        exit "${2:-1}"
+    }
     plain_text() {
         case "$1" in *'
 '*) fail '参数或路径不能包含换行。' ;; esac
@@ -36,7 +68,7 @@ main() {
     release_repo=https://github.com/vioira/viorka-agent/releases
     resolve_release() {
         [ -z "$release_tag" ] || return 0
-        printf '[安装中] 正在查询 GitHub 上的最新正式版…\n'
+        printf '正在查询 GitHub 上的最新正式版…\n'
         if [ -n "$github_proxy" ]; then
             # Read the tag redirect before a proxy tries to serve the HTML release page.
             release_url=$(download "$release_repo/latest" --no-location --max-filesize 1048576 \
@@ -67,16 +99,17 @@ main() {
         (ulimit -f 2 && timeout -k 2 10 "$1" version </dev/null > "$staging/version") || return 1
         cat "$staging/version"
     }
-    print_current_version() {
+    probe_current_version() {
         if [ -x ./viorka-agent ]; then
             current_version=$(read_agent_version ./viorka-agent 2>/dev/null) || current_version=
         fi
         case "$current_version" in *'
 '*) current_version= ;; esac
         if printf '%s\n' "$current_version" | grep -Eq "^viorka-agent ${semver_pattern} \(linux/(amd64|arm64)\)$"; then
-            printf '当前 Agent 版本（磁盘）：%s\n' "${current_version#viorka-agent }"
+            current_display="v${current_version#viorka-agent }"
         else
-            printf '当前 Agent 版本（磁盘）：无法读取，将继续安装。\n'
+            current_version=
+            current_display='无法读取，将重新下载'
         fi
     }
     validate_token() {
@@ -221,6 +254,12 @@ RC
         rm -f "$tmp_service"
         fail '更新 OpenRC 服务模板失败。'
     }
+    release_lock() {
+        code=$?
+        if [ "$code" -ne 0 ]; then failed_step; fi
+        rmdir .install-lock
+        exit "$code"
+    }
     service_preflight() {
         existing_service=0
         [ "$(uname -s)" = Linux ] || fail '后台服务仅支持 Linux。'
@@ -315,9 +354,13 @@ RC
         if [ -d "$install_dir" ]; then
             cd "$install_dir"
             mkdir .install-lock 2>/dev/null || fail '另一个安装或卸载正在进行；请确认无安装进程后再处理残留锁。'
-            trap 'rmdir .install-lock' 0
+            trap release_lock 0
             trap 'exit 1' 1 2 15
         fi
+        heading "Viorka Agent 卸载"
+        printf '  安装目录  %s\n' "$install_dir"
+        total=1
+        [ "$foreground" -eq 1 ] || total=3
         [ -d /proc ] && readlink /proc/self/exe >/dev/null || fail '无法检查 /proc 中的 Agent 进程，停止卸载。'
         if [ "$foreground" -eq 0 ]; then
             service_preflight
@@ -330,9 +373,10 @@ RC
                 case "$mode" in *[2367][0-7]|*[0-7][2367]) fail '服务目录权限不安全。' ;; esac
                 path=$(dirname "$path")
             done
+            heading 执行步骤
+            begin_step "停止 $service_manager 服务并取消开机自启"
             migrate_openrc_service
             if [ "$existing_service" -eq 1 ]; then
-                printf '正在停止 Agent 服务并取消开机自启（%s）...\n' "$service_manager"
                 if [ "$service_manager" = systemd ]; then
                     timeout 45 systemctl stop viorka-agent.service || fail '停止 Agent 服务失败，保留服务文件和程序。'
                     active_state=$(timeout 15 systemctl show viorka-agent.service -p ActiveState --value) || fail '无法确认 Agent 已停止，保留服务文件和程序。'
@@ -359,6 +403,11 @@ RC
                     [ ! -e "$link" ] && [ ! -L "$link" ] || fail '仍有 Agent 开机自启链接，保留文件并停止卸载。'
                 done
             fi
+            if [ "$existing_service" -eq 1 ]; then
+                end_step
+            else
+                end_step "跳过（无服务文件）"
+            fi
         elif [ "$HOME" = /root ]; then
             for path in /etc/systemd/system/viorka-agent.service /etc/init.d/viorka-agent /etc/conf.d/viorka-agent; do
                 [ ! -e "$path" ] && [ ! -L "$path" ] || fail '检测到后台 Agent 服务，请使用 uninstall（不加 --foreground）。'
@@ -372,15 +421,31 @@ RC
             esac
         done
         if [ "$foreground" -eq 0 ]; then
+            if [ "$service_manager" = systemd ]; then
+                begin_step "移除服务文件并重载 systemd"
+            else
+                begin_step "移除 OpenRC 服务文件"
+            fi
             if [ "$existing_service" -eq 1 ]; then
                 rm "$service_file" || fail '删除 Agent 服务文件失败，程序已保留。'
             fi
             if [ "$service_manager" = systemd ]; then
                 timeout 30 systemctl daemon-reload || fail '刷新 systemd 失败；服务文件可能已移除，程序已保留，请重试卸载。'
             fi
+            if [ "$existing_service" -eq 0 ] && [ "$service_manager" = openrc ]; then
+                end_step "跳过（无服务文件）"
+            else
+                end_step
+            fi
+        else
+            heading 执行步骤
         fi
+        begin_step "移除 Agent 程序文件"
         rm -f "$install_dir/viorka-agent" "$install_dir/viorka-agent.previous" "$install_dir/viorka-agent-supervisor" "$install_dir/.agent-service-sha256" "$install_dir/.agent-next" "$install_dir/.agent-next.partial" "$install_dir/.agent-ready" "$install_dir/.agent-update.json" "$install_dir/.supervisor-lock" || fail '删除 Agent 程序失败，请检查权限后重试。'
-        printf 'Agent 卸载完成（重复执行安全）。\n配置、身份和其他数据保留在：%s\n未停止或删除代理服务、代理配置及服务商映射；Panel 节点记录需在面板单独处理。\n' "$install_dir"
+        end_step
+        heading "Agent 卸载完成（可重复执行）"
+        printf '  已保留    配置、身份和其他数据（%s）\n' "$install_dir"
+        printf '  未受影响  已运行的代理服务、代理配置及服务商映射\n  后续提醒  如需移除节点记录，请在 Panel 面板单独操作。\n'
     }
     print_openrc_log_commands() {
         if [ ! -S /dev/log ]; then
@@ -416,33 +481,41 @@ RC
         fi
     }
     print_commands() {
-        printf '\n常用命令（请使用本次安装用户执行）：\n'
+        if [ -n "${service_result:-}" ]; then printf '  服务状态  %s\n' "$service_result"; fi
+        printf '  面板确认  请查看面板在线状态，或核对本次启动后的握手日志 Panel connected; session established。\n'
+        printf '\n%s常用命令（请使用本次安装用户执行）%s\n' "$cyan" "$reset"
         case "${service_manager:-foreground}" in
             systemd)
-                printf '  服务管理：systemd\n'
-                printf '  启动：systemctl start viorka-agent\n'
-                printf '  停止：systemctl stop viorka-agent\n'
-                printf '  重启：systemctl restart viorka-agent\n'
+                if [ "$command_detail" = full ]; then
+                    printf '  启动：systemctl start viorka-agent\n'
+                    printf '  停止：systemctl stop viorka-agent\n'
+                    printf '  重启：systemctl restart viorka-agent\n'
+                fi
                 printf '  状态：systemctl status viorka-agent\n'
                 printf '  最近日志：journalctl -u viorka-agent -n 100 --no-pager\n'
                 printf '  实时日志：journalctl -u viorka-agent -f\n'
                 ;;
             openrc)
-                printf '  服务管理：OpenRC（以 root 执行）\n'
                 printf '  状态：rc-service viorka-agent status\n'
-                printf '  启动：rc-service viorka-agent start\n'
-                printf '  停止：rc-service viorka-agent stop\n'
-                printf '  重启：rc-service viorka-agent restart\n'
+                if [ "$command_detail" = full ]; then
+                    printf '  启动：rc-service viorka-agent start\n'
+                    printf '  停止：rc-service viorka-agent stop\n'
+                    printf '  重启：rc-service viorka-agent restart\n'
+                fi
                 print_openrc_log_commands
                 ;;
             foreground)
-                printf '  运行方式：前台\n'
+                if [ "$command_detail" = brief ]; then
+                    printf '  日志：查看原终端或外部 supervisor 的日志。\n'
+                    return
+                fi
                 printf '  启动："$HOME/.viorka-agent/viorka-agent" run --config "$HOME/.viorka-agent/agent.json"\n'
                 printf '  停止：在运行 Agent 的终端按 Ctrl+C；若由外部 supervisor 管理，请使用其停止命令。\n'
                 printf '  重启：停止后重新执行启动命令；若由外部 supervisor 管理，请使用其重启命令。\n'
                 printf '  运行日志：直接显示在运行 Agent 的终端；外部 supervisor 的日志请按其配置查看。\n'
                 ;;
         esac
+        [ "$command_detail" = full ] || return 0
         printf '\n更新 Agent（保留配置和身份，无需注册令牌）：\n'
         installer_url=$(github_url https://raw.githubusercontent.com/vioira/viorka-agent/main/install.sh)
         printf "  curl -fsSL --proto '=https' --proto-redir '=https' '%s' | sh -s -- install" "$installer_url"
@@ -457,9 +530,14 @@ RC
         printf '\n卸载 Agent（保留配置、身份和代理服务）：\n'
         printf "  curl -fsSL --proto '=https' --proto-redir '=https' '%s' | sh -s -- uninstall" "$installer_url"
         [ "$foreground" -eq 0 ] || printf ' --foreground'
-        printf '\n\nPanel 在线状态：请查看面板。握手成功时 Agent 会输出 Panel connected; session established。\n\n'
+        printf '\n'
     }
     install_service() {
+        if [ "${existing_service:-0}" -eq 1 ]; then
+            begin_step "配置并重启 $service_manager 服务"
+        else
+            begin_step "配置并启动 $service_manager 服务"
+        fi
         update_service=0
         if [ "$(./viorka-agent update-supervisor --supported 2>/dev/null || :)" = agent.update.v1 ]; then
             update_service=1
@@ -476,17 +554,16 @@ RC
             render_install_service > "$tmp_service" && chmod "$mode" "$tmp_service" && mv -f "$tmp_service" "$service_file" || fail '更新 Agent 服务模板失败。'
         fi
         if [ "${existing_service:-0}" -eq 1 ]; then
-            printf '[安装中] 正在配置并重启 Agent 后台服务（%s）…\n' "$service_manager"
             if [ "$service_manager" = systemd ]; then
                 timeout 30 systemctl daemon-reload && timeout 30 systemctl enable viorka-agent.service || fail '设置 Agent 服务失败。'
             else
                 timeout 30 rc-update add viorka-agent default || fail '设置 Agent 服务失败。'
             fi
-            restart_service || fail '新版 Agent 服务启动失败。'
-            printf '\nAgent 服务已重启。\n'
+            restart_service || fail 'Agent 服务重启或状态检查失败。'
+            service_result="已重启，状态检查通过 ($service_manager)"
+            end_step
             return
         fi
-        printf '[安装中] 正在配置并启动 Agent 后台服务（%s）…\n' "$service_manager"
         # Do not clobber existing files, including dangling symlinks, on retries.
         if [ "$service_manager" = systemd ]; then
             (set -C; render_install_service > "$service_file") || fail '创建 systemd 服务失败，身份已保留。'
@@ -499,8 +576,12 @@ RC
             timeout 30 rc-update add viorka-agent default && timeout 45 rc-service viorka-agent start &&
                 timeout 15 rc-service viorka-agent status || fail '服务启动失败；身份已保留，请检查 rc-service viorka-agent status 和系统日志，勿重新注册。'
         fi
-        printf '\nAgent 后台服务已启动并设置开机自启。\n'
+        service_result="已启动并设为开机自启 ($service_manager)"
+        end_step
     }
+    current_display= service_result= service_manager=
+    command_detail=full
+    url_given=0 ca_given=0
     action=${1:-}
     case "$action" in install|service|uninstall) ;; *) fail '用法：sh install.sh install --url=https://panel.example.com [--token=TOKEN] [--version=vX.Y.Z] [--github-proxy=https://proxy.example.com] [--ca-file=/path/ca.pem] [--foreground] [--reenroll-node=ID] [--registration] [--token-stdin]；已有安装转后台：sh install.sh service；卸载：sh install.sh uninstall [--foreground]' ;; esac
     shift
@@ -515,7 +596,7 @@ RC
             --token-stdin) token_stdin=1 ;;
             --foreground) foreground=1 ;;
             --reenroll-node=*) reenroll_node=${arg#*=} ;;
-            --url=*|-url=*) panel_url=${arg#*=} ;;
+            --url=*|-url=*) panel_url=${arg#*=}; url_given=1 ;;
             --version=*)
                 release_tag=${arg#*=}
                 [ -n "$release_tag" ] || fail '请为 --version 提供 v 开头的 SemVer。' ;;
@@ -526,7 +607,7 @@ RC
                 printf '%s\n' "$github_proxy" | grep -Eq '^https://([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$' ||
                     fail '--github-proxy 需要 HTTPS 前缀，可带端口和路径，不含凭证、查询或片段。'
                 while [ "${github_proxy%/}" != "$github_proxy" ]; do github_proxy=${github_proxy%/}; done ;;
-            --ca-file=*) ca_file=${arg#*=} ;;
+            --ca-file=*) ca_file=${arg#*=}; ca_given=1 ;;
             --token=*)
                 [ "$token_supplied" -eq 0 ] || fail '请勿重复指定 --token。'
                 enrollment_token=${arg#*=}
@@ -542,14 +623,19 @@ RC
     fi
     if [ "$action" = service ]; then
         [ -z "$panel_url$release_tag$ca_file$enrollment_token$reenroll_node" ] && [ "$token_supplied" -eq 0 ] && [ "$foreground" -eq 0 ] && [ "$registration" -eq 0 ] && [ "$token_stdin" -eq 0 ] || fail 'service 不接受安装参数。'
+        heading "Viorka Agent 后台服务配置"
         service_preflight
         cd /root/.viorka-agent
         mkdir .install-lock 2>/dev/null || fail '另一个安装或卸载正在进行，请稍后重试。'
-        trap 'rmdir .install-lock' 0
+        trap release_lock 0
         trap 'exit 1' 1 2 15
         if [ "${legacy_openrc:-0}" = 1 ]; then
+            total=1
+            heading 执行步骤
+            begin_step "更新旧版 OpenRC 服务模板"
             migrate_openrc_service
-            printf 'OpenRC 服务模板已更新。\n'
+            end_step
+            heading "OpenRC 服务模板已更新"
             return
         fi
         for path in viorka-agent agent.json state state/identity.json; do
@@ -561,8 +647,13 @@ RC
         if grep -Eq '"node_id"[[:space:]]*:[[:space:]]*""' state/identity.json; then
             fail '注册尚未完成，请先使用原配置和密钥完成 register，再安装服务。'
         fi
-        ./viorka-agent config-check --config agent.json
+        total=2
+        heading 执行步骤
+        begin_step "校验 Agent 配置"
+        ./viorka-agent config-check --config agent.json || fail '请检查 Agent 配置后重试。' "$?"
+        end_step
         install_service
+        heading "后台服务配置完成"
         print_commands
         return
     fi
@@ -646,21 +737,40 @@ RC
     cleanup() {
         code=$?
         trap - 0
+        if [ "$code" -ne 0 ]; then failed_step; fi
+        if [ "$code" -ne 0 ] && [ -n "$current_display" ] && [ -z "$release_tag" ]; then
+            printf '  当前版本（磁盘）  %s\n' "$current_display" >&2
+        fi
         if [ -n "$tty_state" ]; then stty "$tty_state" <&3 || :; fi
         unset enrollment_token
         if [ "$swapped" -eq 1 ] && [ "$committed" -eq 0 ] && [ -f viorka-agent.previous ]; then
             if mv -f viorka-agent.previous viorka-agent; then
-                printf '更新失败，已恢复旧 Agent 二进制。\n' >&2
+                printf '回滚：已恢复旧 Agent 二进制%s。\n' "${current_version:+（${current_display%% *}）}" >&2
             else
                 recover_service=0
-                printf '旧 Agent 二进制恢复失败，请人工处理。\n' >&2
+                printf '%s回滚未完成：旧 Agent 二进制恢复失败，请检查 viorka-agent.previous 和目录权限。%s\n' "$red_err" "$reset_err" >&2
             fi
         fi
         if [ "$recover_service" -eq 1 ] && [ "$committed" -eq 0 ] && [ -z "$retired" ]; then
-            restart_service || printf '旧 Agent 服务恢复失败，请人工检查服务日志。\n' >&2
+            if restart_service >&2; then
+                printf '回滚：已重新启动 Agent 服务，状态检查通过。\n' >&2
+            else
+                printf '%s回滚未完成：旧 Agent 服务恢复失败，需要人工处理。%s\n' "$red_err" "$reset_err" >&2
+            fi
+        fi
+        if [ "$code" -ne 0 ] && [ "$recover_service" -eq 1 ]; then
+            if [ "$service_manager" = systemd ]; then
+                printf '排查：journalctl -u viorka-agent -n 100 --no-pager\n' >&2
+            else
+                printf '排查：rc-service viorka-agent status\n' >&2
+                print_openrc_log_commands >&2
+            fi
         fi
         if [ "$code" -ne 0 ] && [ -n "$retired" ]; then
-            printf '重新安装未完成。旧配置和状态保留在 %s；新注册状态保留以便重试，未自动启动旧身份。\n' "$retired" >&2
+            printf '重新安装未完成。请核对备份目录 %s 和安装目录中的配置与状态。\n' "$retired" >&2
+            if [ -d "$retired/state" ] && [ -f state/identity.json ]; then
+                printf '新注册的本地身份文件已保留，请先核对 Panel 节点状态再重试。\n' >&2
+            fi
         fi
         [ -z "$staging" ] || rm -rf "$staging"
         rmdir .install-lock
@@ -670,8 +780,10 @@ RC
     trap 'exit 1' 1 2 15
     if [ -f viorka-agent ]; then
         staging=$(mktemp -d "$install_dir/.install-XXXXXX")
-        print_current_version
+        probe_current_version
     fi
+    operation=安装
+    identity_plan=使用注册令牌注册节点
     registered=0
     if [ -f "$install_dir/state/identity.json" ]; then
         [ -f "$install_dir/agent.json" ] || fail '身份存在但配置缺失，请恢复原配置，勿重复注册。'
@@ -682,30 +794,36 @@ RC
         # the state lock and refuses to overwrite an already registered node.
         if [ -z "$reenroll_node" ] && grep -Eq '"node_id"[[:space:]]*:[[:space:]]*""' state/identity.json; then
             registered=0
-            printf '检测到未完成注册，将保留原配置和密钥，使用本次令牌继续注册（忽略本次 URL 和 CA）。\n'
+            operation=继续注册
+            identity_plan=检测到未完成注册，将复用已有配置和密钥
         elif [ -z "$reenroll_node" ]; then
             [ "$registration" -eq 0 ] || fail '此 Agent 已注册，批量注册不会替换已有身份。升级时请去掉 --registration 和令牌。'
             if [ "$token_supplied" -eq 1 ]; then
-                printf '检测到历史节点数据。\n1) 覆盖重新安装（备份旧配置和状态，使用新令牌注册并恢复本机托管引擎）\n2) 退出并查看恢复说明（默认）\n'
                 # Script stdin may be curl's pipe. Never read confirmation there.
                 if ! (exec 3<>/dev/tty) 2>/dev/null; then
                     reinstall_help
                     fail '没有交互终端，无法确认覆盖；请在服务器交互终端重新执行。'
                 fi
                 exec 3<>/dev/tty
+                printf '! 检测到已有节点数据（%s/state）\n\n' "$install_dir" >&3
+                printf '1) 覆盖重新安装：停止本安装器管理的 Agent，备份旧配置和状态，使用新令牌注册。\n   已运行的代理服务不受影响。旧节点历史和流量基线不会迁移。\n2) 退出并查看恢复说明（默认）\n\n' >&3
                 printf '请选择 [1/2，默认 2]：' >&3
                 choice=
                 IFS= read -r choice <&3 || choice=
                 exec 3>&-
                 case "$choice" in
-                    1) reinstall=1 ;;
+                    1) reinstall=1; operation=覆盖重装; identity_plan=备份旧配置和状态，使用新令牌注册 ;;
                     *) reinstall_help; exit 1 ;;
                 esac
             else
-                printf '检测到已有身份，将保留配置和身份，忽略本次 URL 和 CA，更新 Agent。\n'
+                operation=更新
+                identity_plan=保留已有身份与配置
+                command_detail=brief
             fi
         else
-            printf '已选择重新注册：保留原配置，成功后替换 Agent 身份。\n'
+            operation=原节点换钥
+            identity_plan=保留原配置，注册成功后替换原节点密钥
+            command_detail=brief
         fi
     fi
     running=0
@@ -713,31 +831,65 @@ RC
         executable=$(readlink "$proc" 2>/dev/null || :)
         case "$executable" in "$install_dir/viorka-agent"|"$install_dir/viorka-agent (deleted)") running=1 ;; esac
     done
-    if [ "$running" -eq 1 ]; then
-        printf '安装前检查：检测到 Agent 进程正在运行。\n'
-    else
-        printf '安装前检查：未检测到正在运行的 Agent 进程。\n'
-    fi
     [ "$running" -eq 0 ] || [ "$registered" -eq 1 ] || fail 'Agent 正在运行但身份不完整，请先检查已有进程。'
     if [ "$running" -eq 1 ] && [ "$foreground" -eq 0 ] && [ "${existing_service:-0}" -eq 0 ]; then
         fail '检测到未由本安装器服务管理的 Agent，请先停止前台进程再转为后台。'
     fi
     resolve_release
     if [ -z "$staging" ]; then staging=$(mktemp -d "$install_dir/.install-XXXXXX"); fi
-    printf '安装目录：%s\n' "$install_dir"
-    printf '目标 Agent 版本：%s (linux/%s)\n' "$release_tag" "$arch"
     target_version="viorka-agent ${release_tag#v} (linux/$arch)"
+    heading "Viorka Agent $operation"
+    if [ -n "${current_display:-}" ]; then printf '  当前版本（磁盘）  %s\n' "$current_display"; fi
+    target_note=
+    total=1  # Every install validates configuration.
     if [ "$current_version" = "$target_version" ]; then
-        printf '[安装中] 本地 Agent 版本和架构与目标一致，跳过下载。\n'
+        target_note='（已是目标版本，跳过下载）'
+    else
+        total=$((total + 3))  # Download, verify, replace.
+    fi
+    needs_registration=0
+    if [ "$registered" -eq 0 ] || [ -n "$reenroll_node" ] || [ "$reinstall" -eq 1 ]; then
+        needs_registration=1
+        total=$((total + 1))
+    fi
+    if [ -n "$reenroll_node" ] && [ "${existing_service:-0}" -eq 1 ]; then total=$((total + 1)); fi
+    if [ "${legacy_openrc:-0}" = 1 ]; then total=$((total + 1)); fi
+    [ "$reinstall" -eq 0 ] || total=$((total + 1))
+    [ "$foreground" -eq 1 ] || total=$((total + 1))
+    printf '  目标版本          %s (linux/%s)%s\n' "$release_tag" "$arch" "$target_note"
+    printf '  安装目录          %s\n  身份与配置        %s\n' "$install_dir" "$identity_plan"
+    if [ -f agent.json ] && [ "$reinstall" -eq 0 ]; then
+        ignored=
+        [ "$url_given" -eq 0 ] || ignored=--url
+        [ "$ca_given" -eq 0 ] || ignored="${ignored:+$ignored 和 }--ca-file"
+        if [ -n "$ignored" ]; then printf '  %s沿用原配置，忽略本次 %s。%s\n' "$yellow" "$ignored" "$reset"; fi
+    fi
+    if [ "$running" -eq 1 ]; then
+        process_status='检测到正在运行的 Agent 进程'
+    else
+        process_status='未检测到正在运行的 Agent 进程'
+    fi
+    printf '  进程检查          %s\n' "$process_status"
+    printf '  运行方式          %s\n' "${service_manager:-前台}"
+    if [ "$foreground" -eq 0 ]; then
+        if [ "${existing_service:-0}" -eq 1 ]; then
+            printf '  服务操作          重启已有服务\n'
+        else
+            printf '  服务操作          创建并启动服务\n'
+        fi
+    fi
+    if [ -n "$github_proxy" ]; then printf '  下载代理          %s\n' "$github_proxy"; fi
+    heading 执行步骤
+    if [ "$current_version" = "$target_version" ]; then
         candidate=./viorka-agent
     else
         asset="viorka-agent-linux-$arch"
         base="$release_repo/download/$release_tag"
-        printf '[安装中] 正在下载 Agent 安装包…\n'
+        begin_step "下载安装包与 SHA-256 校验文件"
         download "$base/$asset" --max-filesize 134217728 --output "$staging/viorka-agent" || fail "下载 Agent 失败：请确认 Release $release_tag 及 $asset 已发布（版本标签必须精确匹配），可直接重试。"
-        printf '[安装中] 正在下载 SHA-256 校验文件…\n'
         download "$base/$asset.sha256" --max-filesize 128 --output "$staging/viorka-agent.sha256" || fail '下载校验文件失败，可直接重试。'
-        printf '[安装中] 正在校验安装包的 SHA-256、版本和架构…\n'
+        end_step
+        begin_step "校验安装包完整性、版本与架构"
         checksum=$(cat "$staging/viorka-agent.sha256")
         [ "${#checksum}" -eq 64 ] || fail '安装包校验文件无效。'
         case "$checksum" in *[!a-fA-F0-9]*) fail '安装包校验文件无效。' ;; esac
@@ -750,18 +902,25 @@ RC
         chmod 700 "$staging/viorka-agent"
         binary_version=$(read_agent_version "$staging/viorka-agent") || fail '无法执行下载的 Agent。'
         [ "$binary_version" = "$target_version" ] || fail '下载的 Agent 版本或平台与指定 Release 不符。'
+        end_step
         candidate="$staging/viorka-agent"
     fi
+    begin_step "校验 Agent 配置"
     config_path=agent.json
     if [ ! -f "$config_path" ] || [ "$reinstall" -eq 1 ]; then
         config_path="$staging/agent.json"
         printf '{"panel_url":"%s","node_name":"viorka-node","state_dir":"%s/state","log_level":"warn","ca_file":"%s"}\n' \
             "$panel_url" "$(json_string "$install_dir")" "$(json_string "$ca_file")" > "$config_path"
     fi
-    printf '[安装中] 正在校验 Agent 配置…\n'
-    "$candidate" config-check --config "$config_path" >/dev/null
-    migrate_openrc_service
+    "$candidate" config-check --config "$config_path" >/dev/null || fail '配置校验失败，请根据上方诊断检查配置后重试。' "$?"
+    end_step
+    if [ "${legacy_openrc:-0}" = 1 ]; then
+        begin_step "更新旧版 OpenRC 服务模板"
+        migrate_openrc_service
+        end_step
+    fi
     if [ "$reinstall" -eq 1 ]; then
+        begin_step "隔离并备份旧节点配置和状态"
         command -v flock >/dev/null || fail '覆盖安装需要 flock，以确认旧状态未被 Agent 使用。'
         if [ "${existing_service:-0}" -eq 1 ]; then
             if [ "$service_manager" = systemd ]; then
@@ -792,46 +951,51 @@ RC
         registered=0
         running=0
         printf '旧节点配置和状态已备份至：%s\n' "$retired"
+        end_step
     fi
     mkdir -p state
     if [ "$config_path" != agent.json ]; then
         mv "$config_path" agent.json
     fi
     if [ "$candidate" != ./viorka-agent ]; then
-        printf '[安装中] 正在写入 Agent 程序…\n'
+        begin_step "写入 Agent 程序"
         if [ -f viorka-agent ]; then
             cp viorka-agent "$staging/previous"
             mv -f "$staging/previous" viorka-agent.previous
         fi
         swapped=1
         mv -f "$staging/viorka-agent" viorka-agent
+        if [ -n "$current_display" ]; then end_step "完成（旧程序已备份）"; else end_step; fi
     fi
     recover_service=${existing_service:-0}
     if [ -n "$reenroll_node" ] && [ "${existing_service:-0}" -eq 1 ]; then
+        begin_step "换钥前停止 $service_manager 服务"
         if [ "$service_manager" = systemd ]; then
             timeout 45 systemctl stop viorka-agent.service || fail '停止 Agent 管理服务失败。'
         else
             timeout 45 rc-service viorka-agent stop || fail '停止 Agent 管理服务失败。'
         fi
+        end_step
     fi
-    if [ "$registered" -eq 0 ] || [ -n "$reenroll_node" ]; then
+    if [ "$needs_registration" -eq 1 ]; then
         if [ "$token_supplied" -eq 0 ]; then
             command -v stty >/dev/null || fail '请先安装 stty。'
             exec 3<>/dev/tty
             tty_state=$(stty -g <&3) || fail '需要交互终端以隐藏输入令牌。'
             stty -echo <&3
-            printf '粘贴注册令牌后按 Enter（输入隐藏）：' >&3
+            printf '粘贴注册令牌后按 Enter（输入已隐藏）：' >&3
             IFS= read -r enrollment_token <&3
             stty "$tty_state" <&3
             printf '\n' >&3
         fi
         validate_token
-        printf '[安装中] 正在向 Panel 提交 Agent 注册请求…\n'
+        begin_step "向 Panel 提交节点注册"
         if [ -n "$reenroll_node" ]; then
             printf '%s' "$enrollment_token" | ./viorka-agent register --config agent.json --token-stdin --replace-node="$reenroll_node"
         else
             printf '%s' "$enrollment_token" | ./viorka-agent register --config agent.json --token-stdin
-        fi
+        fi || fail '注册未完成，请核对 Panel 节点状态和上方诊断后再决定是否重试。' "$?"
+        end_step
         unset enrollment_token
         if [ "$token_supplied" -eq 0 ]; then tty_state=; exec 3>&-; fi
     fi
@@ -840,7 +1004,13 @@ RC
         install_service
     fi
     committed=1
-    printf '已安装 Agent 版本：%s\n' "${target_version#viorka-agent }"
+    result_title="${operation}完成"
+    if [ "$operation" = 更新 ] && [ "$swapped" -eq 0 ]; then result_title=已是目标版本; fi
+    versions=$release_tag
+    if [ "$operation" = 更新 ] && [ "$swapped" -eq 1 ] && [ -n "$current_version" ]; then
+        versions="${current_display%% *} -> $release_tag"
+    fi
+    heading "$result_title ($versions)"
     if [ "$foreground" -eq 0 ]; then
         print_commands
         return

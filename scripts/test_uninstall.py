@@ -180,12 +180,16 @@ fi
                 self.assertFalse(agent.exists())
                 self.assertFalse(previous.exists())
                 self.assertFalse(list((root / 'etc/runlevels').glob('*/viorka-agent')))
+                steps = re.findall(rb'\[(\d+/\d+)\]', result.stdout)
+                self.assertEqual(steps, [b'1/1'] if foreground else [b'1/3', b'2/3', b'3/3'])
                 self.assertIn('Agent 卸载完成'.encode(), result.stdout)
                 # Repeat uninstall, including a missing binary, must be harmless.
                 result = run(*args)
                 self.assertEqual(result.returncode, 0, result.stderr.decode())
                 if foreground:
                     self.assertEqual(calls.read_text(), '')
+                else:
+                    self.assertIn('跳过（无服务文件）'.encode(), result.stdout)
             else:
                 self.assertNotIn('Agent 卸载完成'.encode(), result.stdout)
                 self.assertTrue(previous.exists())

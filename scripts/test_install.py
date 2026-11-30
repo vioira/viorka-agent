@@ -9,6 +9,7 @@ import json
 import os
 import pathlib
 import pty
+import re
 import select
 import shutil
 import signal
@@ -24,7 +25,7 @@ TOKEN = "a" * 64
 
 
 class InstallerTests(unittest.TestCase):
-    def run_install(self, failure="", extra=(), arch="x86_64", pinned=False, token_arg=False, retry=False, running=False, retry_failure="", reenroll=False, replacement=False, choice=None, locked_state=False, omit_url=False, retry_omit_url=False, registration=False, token_stdin=False, retry_latest=False, current_probe="", github_proxy="", expected_downloads=None):
+    def run_install(self, failure="", extra=(), arch="x86_64", pinned=False, token_arg=False, retry=False, running=False, retry_failure="", reenroll=False, replacement=False, choice=None, locked_state=False, omit_url=False, retry_omit_url=False, registration=False, token_stdin=False, retry_latest=False, current_probe="", github_proxy="", expected_downloads=None, retry_ca=False):
         with tempfile.TemporaryDirectory(prefix="viorka-install-") as tmp:
             home = pathlib.Path(tmp) / 'home "quote" \\ slash'
             home.mkdir()
@@ -176,7 +177,7 @@ else:
                                         start_new_session=True, timeout=15)
                 output = result.stdout
                 status = result.returncode << 8
-                self.assertNotIn('输入隐藏'.encode(), output)
+                self.assertNotIn('输入已隐藏'.encode(), output)
             else:
                 pid, fd = pty.fork()
                 if pid == 0:
@@ -200,7 +201,7 @@ else:
                             except OSError:
                                 chunk = b""
                             output += chunk
-                            if not sent and '（输入隐藏）：'.encode() in output:
+                            if not sent and '（输入已隐藏）：'.encode() in output:
                                 os.write(fd, (TOKEN + "\n").encode())
                                 sent = True
                         done, status_value = os.waitpid(pid, os.WNOHANG)
@@ -224,32 +225,26 @@ else:
             code = os.waitstatus_to_exitcode(status)
             calls = (install / "calls").read_text().splitlines() if (install / "calls").exists() else []
             platform = "linux/arm64" if arch == "aarch64" else "linux/amd64"
-            current_label = '当前 Agent 版本（磁盘）：'
-            installed_label = '已安装 Agent 版本：'
-            release_progress = '[安装中] 正在查询 GitHub 上的最新正式版…'
-            download_progress = '[安装中] 正在下载 Agent 安装包…'
-            skip_progress = '[安装中] 本地 Agent 版本和架构与目标一致，跳过下载。'
+            current_label = '当前版本（磁盘）  '
+            release_progress = '正在查询 GitHub 上的最新正式版'
+            download_progress = '下载安装包与 SHA-256 校验文件'
+            skip_progress = '已是目标版本，跳过下载'
             self.assertEqual(current_label.encode() in output, failure == "preinstalled")
+            if token_stdin or token_arg:
+                self.assertNotIn(b'\x1b', output)
             if failure in ("", "existing", "preinstalled") and not extra and arch != "riscv64":
                 self.assertEqual(code, 0, output.decode())
-                self.assertIn(f'目标 Agent 版本：v0.1.0 ({platform})'.encode(), output)
-                progress = [line for line in output.decode().splitlines() if line.startswith('[安装中]')]
-                self.assertEqual(progress, [
-                    *([] if pinned else [release_progress]),
-                    *([skip_progress] if failure == "preinstalled" else [
-                        download_progress,
-                        '[安装中] 正在下载 SHA-256 校验文件…',
-                        '[安装中] 正在校验安装包的 SHA-256、版本和架构…',
-                    ]),
-                    '[安装中] 正在校验 Agent 配置…',
-                    *([] if failure == "preinstalled" else ['[安装中] 正在写入 Agent 程序…']),
-                    '[安装中] 正在向 Panel 提交 Agent 注册请求…',
-                ])
-                self.assertLess(output.index('安装目录：'.encode()), output.index((skip_progress if failure == 'preinstalled' else download_progress).encode()))
-                self.assertIn(f'{installed_label}0.1.0 ({platform})'.encode(), output)
+                self.assertIn(f'目标版本          v0.1.0 ({platform})'.encode(), output)
+                total = 2 if failure == "preinstalled" else 5
+                self.assertEqual(re.findall(rb'\[(\d+)/(\d+)\]', output),
+                                 [(str(i).encode(), str(total).encode()) for i in range(1, total + 1)])
+                self.assertEqual(release_progress.encode() in output, not pinned)
+                self.assertEqual(skip_progress.encode() in output, failure == "preinstalled")
+                self.assertLess(output.index('安装目录'.encode()), output.index(b'[1/'))
+                self.assertIn('==> 安装完成 (v0.1.0)'.encode(), output)
                 self.assertNotIn(b'configuration format OK', output)
-                self.assertIn('安装前检查：未检测到正在运行的 Agent 进程。'.encode(), output)
-                self.assertIn('运行方式：前台'.encode(), output)
+                self.assertIn('未检测到正在运行的 Agent 进程'.encode(), output)
+                self.assertIn('运行方式          前台'.encode(), output)
                 self.assertIn(b'Ctrl+C', output)
                 proxy_arg = f" --github-proxy='{github_proxy.rstrip('/')}'" if github_proxy else ""
                 self.assertIn(f"| sh -s -- install{proxy_arg} --foreground".encode(), output)
@@ -266,7 +261,7 @@ else:
                 self.assertEqual((install / "state").stat().st_mode & 0o777, 0o700)
             else:
                 self.assertNotEqual(code, 0, output.decode())
-                self.assertNotIn(installed_label.encode(), output)
+                self.assertNotIn('==> 安装完成'.encode(), output)
                 self.assertNotIn("run", calls)
                 if failure not in ("config", "enroll"):
                     self.assertEqual(calls, [])
@@ -274,7 +269,7 @@ else:
                     self.assertFalse(install.exists(), "release lookup must not leave an installation directory")
                 if failure == "download":
                     self.assertIn((download_progress if pinned else release_progress).encode(), output)
-                    self.assertNotIn('[安装中] 正在下载 SHA-256 校验文件…'.encode(), output)
+                    self.assertNotIn('校验安装包完整性、版本与架构'.encode(), output)
                 if failure == "legacy":
                     self.assertFalse(install.exists())
                     self.assertEqual((legacy / "agent.json").read_text(), "preserve")
@@ -320,6 +315,8 @@ else:
                 retry_args = ["sh", str(retry_script), "install", "--foreground", "--url=https://localhost:8143", "--version=v0.1.0", *((["--token=" + TOKEN, "--reenroll-node=node-1"] if reenroll else (["--token=" + TOKEN] if replacement else [])) if before and failure != "enroll" else ["--token=" + TOKEN])]
                 if retry_omit_url:
                     retry_args.remove("--url=https://localhost:8143")
+                if retry_ca:
+                    retry_args.append(f"--ca-file={payload}")
                 if retry_latest:
                     retry_args.remove("--version=v0.1.0")
                 if choice is None:
@@ -361,17 +358,39 @@ else:
                     held_lock.close()
                 replaced = replacement and choice == "1" and not retry_failure and not running and not locked_state
                 self.assertEqual(result.returncode == 0, replaced or not (retry_failure or replacement), result.stderr.decode())
-                if old_binary is not None and retry_failure != "missing_url":
+                if old_binary is not None and retry_failure != "missing_url" and (not replacement or choice == "1"):
                     current = {
-                        "": f'0.1.0 ({platform})',
-                        "older": '0.0.9 (linux/amd64)',
-                        "other_arch": '0.1.0 (linux/arm64)',
-                    }.get(current_probe, '无法读取，将继续安装。')
-                    self.assertIn(f'{current_label}{current}'.encode(), result.stdout)
+                        "": f'v0.1.0 ({platform})',
+                        "older": 'v0.0.9 (linux/amd64)',
+                        "other_arch": 'v0.1.0 (linux/arm64)',
+                    }.get(current_probe, '无法读取，将重新下载')
+                    self.assertIn(f'{current_label}{current}'.encode(), result.stdout + result.stderr)
                 if result.returncode == 0:
-                    self.assertIn(f'{installed_label}0.1.0 ({platform})'.encode(), result.stdout)
+                    if reenroll:
+                        title = '原节点换钥完成'
+                    elif replaced:
+                        title = '覆盖重装完成'
+                    elif before and failure == "enroll":
+                        title = '继续注册完成'
+                    elif before:
+                        title = '更新完成' if current_probe else '已是目标版本'
+                    else:
+                        title = '安装完成'
+                    self.assertIn(f'==> {title} ('.encode(), result.stdout)
+                    if before and not replacement:
+                        ignored = [] if retry_omit_url else ['--url']
+                        if retry_ca:
+                            ignored.append('--ca-file')
+                        if ignored:
+                            warning = '忽略本次 ' + ' 和 '.join(ignored) + '。'
+                            self.assertIn(warning.encode(), result.stdout)
+                        else:
+                            self.assertNotIn('忽略本次'.encode(), result.stdout)
+                    if replaced:
+                        self.assertNotIn('忽略本次'.encode(), result.stdout)
+                    self.assertNotIn(TOKEN.encode(), result.stdout + result.stderr)
                 else:
-                    self.assertNotIn(installed_label.encode(), result.stdout)
+                    self.assertNotRegex(result.stdout.decode(), r'==> .*完成 \(')
                 if result.returncode == 0 and old_inode is not None:
                     urls = log.read_text().splitlines()
                     if current_probe:
@@ -382,7 +401,7 @@ else:
                         self.assertEqual(agent.stat().st_ino, old_inode)
                         self.assertFalse((install / "viorka-agent.previous").exists())
                 if running and not retry_failure and not replacement:
-                    self.assertIn('安装前检查：检测到 Agent 进程正在运行。'.encode(), result.stdout)
+                    self.assertIn('进程检查          检测到正在运行的 Agent 进程'.encode(), result.stdout)
                     self.assertIn('常用命令'.encode(), result.stdout)
                 after_calls = (install / "calls").read_text().splitlines()[len(calls):]
                 expected = ["config-check"] if running else (["config-check", "run"] if before and failure != "enroll" and not reenroll else ["config-check", "register", "run"])
@@ -475,6 +494,36 @@ else:
             with self.subTest(proxy=proxy):
                 self.run_install(extra=(f"--github-proxy={proxy}",), token_stdin=True,
                                  expected_downloads=[])
+
+    def test_ignored_ca_is_named_only_when_supplied(self):
+        for omit_url in (False, True):
+            self.run_install(token_stdin=True, retry=True, retry_omit_url=omit_url, retry_ca=True)
+
+    def test_colors_follow_each_output_stream(self):
+        # A non-root HOME makes service preflight fail before any service changes.
+        with tempfile.TemporaryDirectory() as tmp:
+            for stdout_tty in (True, False):
+                for term, no_color in (("xterm", False), ("xterm", True), ("dumb", False)):
+                    with self.subTest(stdout_tty=stdout_tty, term=term, no_color=no_color):
+                        env = dict(os.environ, TERM=term, HOME=tmp)
+                        env.pop("NO_COLOR", None)
+                        if no_color:
+                            env["NO_COLOR"] = ""
+                        master, slave = pty.openpty()
+                        try:
+                            result = subprocess.run(
+                                ["sh", str(ROOT / "install.sh"), "service"], env=env,
+                                stdout=slave if stdout_tty else subprocess.PIPE,
+                                stderr=subprocess.PIPE if stdout_tty else slave, timeout=5)
+                            self.assertNotEqual(result.returncode, 0)
+                            piped = result.stderr if stdout_tty else result.stdout
+                            self.assertNotIn(b'\x1b', piped)
+                            self.assertTrue(select.select([master], [], [], 1)[0])
+                            terminal = os.read(master, 4096)
+                            self.assertEqual(b'\x1b[' in terminal, term == "xterm" and not no_color)
+                        finally:
+                            os.close(master)
+                            os.close(slave)
 
     def test_missing_url_requires_registered_install(self):
         self.run_install(failure="missing_url", token_arg=True, omit_url=True)
