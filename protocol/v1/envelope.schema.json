@@ -1545,7 +1545,9 @@
         "protocol": {
           "type": "string",
           "enum": [
-            "shadowsocks"
+            "shadowsocks",
+            "hysteria2",
+            "tuic"
           ]
         },
         "method": {
@@ -1556,70 +1558,146 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 1024
-        }
-      },
-      "if": {
-        "required": [
-          "protocol"
-        ]
-      },
-      "then": {
-        "required": [
-          "method",
-          "password"
-        ],
-        "properties": {
-          "target_host": {
-            "const": ""
-          },
-          "server_name": {
-            "const": ""
-          },
-          "private_key": {
-            "const": ""
-          },
-          "uuid": {
-            "const": ""
-          },
-          "target_port": {
-            "const": 0
-          },
-          "short_ids": {
-            "maxItems": 0
-          },
-          "method": {
-            "enum": [
-              "aes-128-gcm",
-              "aes-256-gcm",
-              "chacha20-ietf-poly1305",
-              "2022-blake3-aes-128-gcm",
-              "2022-blake3-aes-256-gcm",
-              "2022-blake3-chacha20-poly1305"
-            ]
-          }
-        }
-      },
-      "else": {
-        "properties": {
-          "target_port": {
-            "minimum": 1
-          }
         },
-        "not": {
-          "anyOf": [
-            {
-              "required": [
-                "method"
-              ]
+        "certificate_id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,64}$"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "protocol"
+            ]
+          },
+          "then": {
+            "if": {
+              "properties": {
+                "protocol": {
+                  "const": "shadowsocks"
+                }
+              }
             },
-            {
+            "then": {
               "required": [
+                "method",
                 "password"
+              ],
+              "properties": {
+                "target_host": {
+                  "const": ""
+                },
+                "server_name": {
+                  "const": ""
+                },
+                "private_key": {
+                  "const": ""
+                },
+                "uuid": {
+                  "const": ""
+                },
+                "target_port": {
+                  "const": 0
+                },
+                "short_ids": {
+                  "maxItems": 0
+                },
+                "method": {
+                  "enum": [
+                    "aes-128-gcm",
+                    "aes-256-gcm",
+                    "chacha20-ietf-poly1305",
+                    "2022-blake3-aes-128-gcm",
+                    "2022-blake3-aes-256-gcm",
+                    "2022-blake3-chacha20-poly1305"
+                  ]
+                }
+              },
+              "not": {
+                "required": [
+                  "certificate_id"
+                ]
+              }
+            },
+            "else": {
+              "required": [
+                "certificate_id",
+                "password"
+              ],
+              "not": {
+                "required": [
+                  "method"
+                ]
+              },
+              "properties": {
+                "target_host": {
+                  "const": ""
+                },
+                "target_port": {
+                  "const": 0
+                },
+                "short_ids": {
+                  "maxItems": 0
+                },
+                "private_key": {
+                  "const": ""
+                },
+                "server_name": {
+                  "minLength": 1
+                }
+              },
+              "if": {
+                "properties": {
+                  "protocol": {
+                    "const": "tuic"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "uuid": {
+                    "format": "uuid"
+                  }
+                }
+              },
+              "else": {
+                "properties": {
+                  "uuid": {
+                    "const": ""
+                  }
+                }
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "target_port": {
+                "minimum": 1
+              }
+            },
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "method"
+                  ]
+                },
+                {
+                  "required": [
+                    "password"
+                  ]
+                },
+                {
+                  "required": [
+                    "certificate_id"
+                  ]
+                }
               ]
             }
-          ]
+          }
         }
-      }
+      ]
     },
     "EngineCommand": {
       "type": "object",

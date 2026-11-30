@@ -30,7 +30,9 @@ func Render(c v1.EngineCommand) ([]byte, error) {
 		if !s.Enabled {
 			continue
 		}
-		if s.Protocol == "shadowsocks" {
+		if v1.IsQUICInbound(s.Protocol) {
+			inbounds = append(inbounds, quicInbound(c.Name, s))
+		} else if s.Protocol == "shadowsocks" {
 			if c.Name == "sing-box" {
 				inbounds = append(inbounds, map[string]any{"type": s.Protocol, "tag": s.ID, "listen": s.ListenHost, "listen_port": s.ListenPort, "network": "tcp", "method": s.Method, "password": s.Password})
 			} else {

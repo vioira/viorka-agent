@@ -89,3 +89,9 @@ Agent 在受支持的 Linux 节点上通过 `internal/runtime`（`Managed` 实�
 
 - **未实现**：引擎业务流量统计采集（`Engine.Stats` 仅为未实现接口）、被动持续发现第三方代理实例、同引擎多实例托管、非 root/foreground 引擎监管、在线查看代理业务日志，以及同引擎多版本并存切换（目前每引擎固定一个清单版本）。
 - **验收边界**：CI 已包含 Alpine 3.21 `amd64`/`arm64` 真实 OpenRC 进程生命周期测试（使用本地进程夹具），且支持设置 `VIORKA_TEST_SINGBOX` 运行原生 `sing-box` 配置校验与本地转发夹具测试；但尚不能替代真实公网 Linux 主机上外部客户端对 VLESS REALITY、Shadowsocks 与 Realm 的端到端业务验收。
+
+## QUIC 入站证书
+
+默认目录为 `/etc/viorka-agent/certificates`，可在 Agent 进程本地通过 `VIORKA_ENGINE_TLS_DIR` 指定其他绝对目录。每个证书标识对应一个子目录，例如 `edge`。将可信证书链保存为 `edge/fullchain.pem`，配对私钥保存为 `edge/privkey.pem`（0600）。目录由管理员管理，禁止组或其他用户写入，证书与私钥使用常规文件。首次配置后重新连接 Agent，使 Panel 取得 UDP 入站能力。签发与续期由节点管理员负责。
+
+Agent 在系统支持托管引擎、存在上述目录且能绑定本机 UDP 时声明 `engine.inbound.hysteria2.v1` 和 `engine.inbound.tuic.v1`。应用前核验监听、证书链、SNI 和私钥配对，启动后验证本地 QUIC 握手。Hysteria2 支持 sing-box 和 Xray，TUIC v5 支持 sing-box。防火墙及 NAT 的公网 UDP 映射须单独验证。

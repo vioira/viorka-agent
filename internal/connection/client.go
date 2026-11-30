@@ -341,6 +341,10 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 	if canUpdate {
 		capabilities = append(capabilities, v1.AgentUpdateCapability)
 	}
+	quicEnabled := managed.Supported() && managed.SupportsQUIC()
+	if quicEnabled {
+		capabilities = append(capabilities, v1.Hysteria2Capability, v1.TUICCapability)
+	}
 	if managed.Supported() {
 		capabilities = append(capabilities, v1.EngineCapability, v1.EngineEndpointsCapability, v1.EngineRecoveryCapability, v1.ShadowsocksOutboundCapability, v1.ShadowsocksInboundCapability, v1.RelayProbeCapability)
 	}
@@ -716,6 +720,13 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 			if v1.EngineOperation(d.Operation) {
 				if engineBusy {
 					continue
+				}
+				if d.Engine != nil && !quicEnabled {
+					for _, svc := range d.Engine.Services {
+						if svc != nil && v1.IsQUICInbound(svc.Protocol) {
+							return connectionError("task", "quic_inbound_unavailable", nil)
+						}
+					}
 				}
 				if d.Engine == nil || d.Engine.Validate(d.Operation) != nil || d.Attempt == nil || d.Operation == v1.EngineRecoverOperation && d.ResourceID != id.NodeID {
 					return connectionError("task", "invalid_engine_task", nil)

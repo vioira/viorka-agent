@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
+	"io"
 	"net"
 	"net/netip"
 	"strconv"
@@ -12,7 +13,7 @@ import (
 )
 
 func preflight(ctx context.Context, c, old v1.EngineCommand, running bool) error {
-	listeners := []net.Listener{}
+	listeners := []io.Closer{}
 	defer func() {
 		for _, l := range listeners {
 			l.Close()
@@ -25,18 +26,32 @@ func preflight(ctx context.Context, c, old v1.EngineCommand, running bool) error
 		reused := false
 		if running {
 			for _, previous := range old.Services {
-				if previous.Enabled && s.ListenHost == previous.ListenHost && s.ListenPort == previous.ListenPort {
+				if previous.Enabled && v1.InboundNetwork(s.Protocol) == v1.InboundNetwork(previous.Protocol) && s.ListenHost == previous.ListenHost && s.ListenPort == previous.ListenPort {
 					reused = true
 				}
 			}
 		}
 		if !reused {
 			lc := net.ListenConfig{}
-			l, err := lc.Listen(ctx, "tcp", net.JoinHostPort(s.ListenHost, strconv.FormatUint(s.ListenPort, 10)))
+			var l io.Closer
+			var err error
+			addr := net.JoinHostPort(s.ListenHost, strconv.FormatUint(s.ListenPort, 10))
+			if v1.IsQUICInbound(s.Protocol) {
+				l, err = lc.ListenPacket(ctx, "udp", addr)
+			} else {
+				l, err = lc.Listen(ctx, "tcp", addr)
+			}
 			if err != nil {
 				return errors.New("engine_port_conflict")
 			}
 			listeners = append(listeners, l)
+		}
+		if v1.IsQUICInbound(s.Protocol) {
+			if err := validateCertificate(s); err != nil {
+				reportReason(ctx, "节点证书不可用，请检查证书标识、文件权限、证书链和 SNI", nil)
+				return errors.New("engine_invalid_config")
+			}
+			continue
 		}
 		if s.Protocol == "shadowsocks" {
 			continue

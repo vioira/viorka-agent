@@ -32,6 +32,20 @@ func ValidRelayProbeResult(request *RelayProbe, result *RelayProbeResult) bool {
 	return false
 }
 
+const Hysteria2Capability = "engine.inbound.hysteria2.v1"
+const TUICCapability = "engine.inbound.tuic.v1"
+
+func IsQUICInbound(protocol string) bool { return protocol == "hysteria2" || protocol == "tuic" }
+
+func InboundNetwork(protocol string) string {
+	if IsQUICInbound(protocol) {
+		return "udp"
+	}
+	return "tcp"
+}
+
+var tuicUUID = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
 const ShadowsocksInboundCapability = "engine.inbound.shadowsocks.v1"
 
 const ShadowsocksOutboundCapability = "engine.outbound.shadowsocks.v1"
@@ -89,12 +103,24 @@ func (c EngineCommand) Validate(operation string) error {
 			if other == nil {
 				return bad
 			}
-			if s.ListenPort == other.ListenPort {
+			if InboundNetwork(s.Protocol) == InboundNetwork(other.Protocol) && s.ListenPort == other.ListenPort {
 				b, _ := netip.ParseAddr(other.ListenHost)
 				if a == b || a == netip.IPv6Unspecified() || b == netip.IPv6Unspecified() || a.Is4() == b.Is4() && (a.IsUnspecified() || b.IsUnspecified()) {
 					return bad
 				}
 			}
+		}
+		if IsQUICInbound(s.Protocol) {
+			if c.Name == "realm" || s.Protocol == "tuic" && c.Name != "sing-box" || !relayRuleID.MatchString(s.CertificateID) || !engineHost(s.ServerName) || s.Method != "" || s.TargetHost != "" || s.TargetPort != 0 || s.PrivateKey != "" || len(s.ShortIds) != 0 || len(s.Password) == 0 || len(s.Password) > 1024 || s.Protocol == "tuic" && !tuicUUID.MatchString(s.Uuid) || s.Protocol == "hysteria2" && s.Uuid != "" {
+				return bad
+			}
+			if _, err := netip.ParseAddr(s.ServerName); err == nil {
+				return bad
+			}
+			continue
+		}
+		if s.CertificateID != "" {
+			return bad
 		}
 		if s.Protocol == "shadowsocks" {
 			if c.Name == "realm" || !ValidShadowsocksPassword(s.Method, s.Password) || s.TargetHost != "" || s.TargetPort != 0 || s.ServerName != "" || s.PrivateKey != "" || s.Uuid != "" || len(s.ShortIds) != 0 {

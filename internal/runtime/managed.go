@@ -643,6 +643,12 @@ func (m *Managed) healthy(ctx context.Context, c v1.EngineCommand) error {
 			if host == "::" {
 				host = "::1"
 			}
+			if v1.IsQUICInbound(s.Protocol) {
+				if err := checkQUIC(ctx, host, s); err != nil {
+					good = false
+				}
+				continue
+			}
 			d := net.Dialer{Timeout: 300 * time.Millisecond}
 			conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.FormatUint(s.ListenPort, 10)))
 			if err != nil {
