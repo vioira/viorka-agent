@@ -30,7 +30,13 @@ func Render(c v1.EngineCommand) ([]byte, error) {
 		if !s.Enabled {
 			continue
 		}
-		if c.Name == "sing-box" {
+		if s.Protocol == "shadowsocks" {
+			if c.Name == "sing-box" {
+				inbounds = append(inbounds, map[string]any{"type": s.Protocol, "tag": s.ID, "listen": s.ListenHost, "listen_port": s.ListenPort, "network": "tcp", "method": s.Method, "password": s.Password})
+			} else {
+				inbounds = append(inbounds, map[string]any{"protocol": s.Protocol, "tag": s.ID, "listen": s.ListenHost, "port": s.ListenPort, "settings": map[string]any{"network": "tcp", "method": s.Method, "password": s.Password}})
+			}
+		} else if c.Name == "sing-box" {
 			inbounds = append(inbounds, map[string]any{"type": "vless", "tag": s.ID, "listen": s.ListenHost, "listen_port": s.ListenPort, "users": []any{map[string]any{"uuid": s.Uuid, "flow": "xtls-rprx-vision"}}, "tls": map[string]any{"enabled": true, "server_name": s.ServerName, "reality": map[string]any{"enabled": true, "private_key": s.PrivateKey, "short_id": s.ShortIds, "handshake": map[string]any{"server": s.TargetHost, "server_port": s.TargetPort}}}})
 		} else {
 			inbounds = append(inbounds, map[string]any{"tag": s.ID, "listen": s.ListenHost, "port": s.ListenPort, "protocol": "vless", "settings": map[string]any{"decryption": "none", "clients": []any{map[string]any{"id": s.Uuid, "flow": "xtls-rprx-vision"}}}, "streamSettings": map[string]any{"network": "raw", "security": "reality", "realitySettings": map[string]any{"show": false, "target": net.JoinHostPort(s.TargetHost, strconv.FormatUint(s.TargetPort, 10)), "serverNames": []string{s.ServerName}, "privateKey": s.PrivateKey, "shortIds": s.ShortIds}}})

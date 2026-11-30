@@ -32,6 +32,8 @@ func ValidRelayProbeResult(request *RelayProbe, result *RelayProbeResult) bool {
 	return false
 }
 
+const ShadowsocksInboundCapability = "engine.inbound.shadowsocks.v1"
+
 const ShadowsocksOutboundCapability = "engine.outbound.shadowsocks.v1"
 
 const EngineCapability = "engine.manage.v8"
@@ -80,7 +82,7 @@ func (c EngineCommand) Validate(operation string) error {
 			}
 		}
 		a, e := netip.ParseAddr(s.ListenHost)
-		if e != nil || a.Zone() != "" || a.Is4In6() || a.IsMulticast() || s.ListenPort < 1 || s.ListenPort > 65535 || s.TargetPort < 1 || s.TargetPort > 65535 || !engineHost(s.TargetHost) {
+		if e != nil || a.Zone() != "" || a.Is4In6() || a.IsMulticast() || s.ListenPort < 1 || s.ListenPort > 65535 {
 			return bad
 		}
 		for _, other := range c.Services[:index] {
@@ -93,6 +95,15 @@ func (c EngineCommand) Validate(operation string) error {
 					return bad
 				}
 			}
+		}
+		if s.Protocol == "shadowsocks" {
+			if c.Name == "realm" || !ValidShadowsocksPassword(s.Method, s.Password) || s.TargetHost != "" || s.TargetPort != 0 || s.ServerName != "" || s.PrivateKey != "" || s.Uuid != "" || len(s.ShortIds) != 0 {
+				return bad
+			}
+			continue
+		}
+		if s.Protocol != "" || s.Method != "" || s.Password != "" || s.TargetPort < 1 || s.TargetPort > 65535 || !engineHost(s.TargetHost) {
+			return bad
 		}
 		if c.Name == "realm" {
 			if s.Uuid != "" || s.PrivateKey != "" || len(s.ShortIds) != 0 || s.ServerName != "" {

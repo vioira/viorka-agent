@@ -38,6 +38,9 @@ func preflight(ctx context.Context, c, old v1.EngineCommand, running bool) error
 			}
 			listeners = append(listeners, l)
 		}
+		if s.Protocol == "shadowsocks" {
+			continue
+		}
 		check, cancel := context.WithTimeout(ctx, 5*time.Second)
 		ips, err := net.DefaultResolver.LookupNetIP(check, "ip", s.TargetHost)
 		if err == nil {

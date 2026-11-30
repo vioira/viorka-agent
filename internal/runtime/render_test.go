@@ -104,3 +104,33 @@ func TestExtractRejectsLinksAndDuplicateBinaries(t *testing.T) {
 		}
 	}
 }
+
+func TestShadowsocksInboundRender(t *testing.T) {
+	for _, engine := range []string{"sing-box", "xray"} {
+		c := renderCommand(t, engine)
+		c.Services = append(c.Services, &v1.EngineService{ID: "ss", Name: "SS", Enabled: true, Protocol: "shadowsocks", Method: "2022-blake3-aes-128-gcm", Password: "AAAAAAAAAAAAAAAAAAAAAA==", ListenHost: "127.0.0.1", ListenPort: 8388})
+		raw, err := Render(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var config struct {
+			Inbounds []map[string]any `json:"inbounds"`
+		}
+		if err = json.Unmarshal(raw, &config); err != nil || len(config.Inbounds) != 2 {
+			t.Fatalf("mixed inbound render: %v", err)
+		}
+		inbound := config.Inbounds[1]
+		settings := inbound
+		if engine == "xray" {
+			if inbound["protocol"] != "shadowsocks" {
+				t.Fatal("wrong Xray protocol")
+			}
+			settings = inbound["settings"].(map[string]any)
+		} else if inbound["type"] != "shadowsocks" {
+			t.Fatal("wrong sing-box protocol")
+		}
+		if settings["network"] != "tcp" || settings["method"] != c.Services[1].Method || settings["password"] != c.Services[1].Password {
+			t.Fatal("wrong SS settings")
+		}
+	}
+}
