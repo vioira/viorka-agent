@@ -1,0 +1,106 @@
+[
+  {
+    "domain": "addons.mozilla.org",
+    "category": "Firefox 扩展"
+  },
+  {
+    "domain": "dl-cdn.alpinelinux.org",
+    "category": "Linux 镜像"
+  },
+  {
+    "domain": "www.python.org",
+    "category": "Python 官网"
+  },
+  {
+    "domain": "pypi.org",
+    "category": "Python 包仓库"
+  },
+  {
+    "domain": "www.lovelive-anime.jp",
+    "category": "日本动漫"
+  },
+  {
+    "domain": "www.cathaypacific.com",
+    "category": "航空公司"
+  },
+  {
+    "domain": "www.u-tokyo.ac.jp",
+    "category": "日本高校"
+  },
+  {
+    "domain": "www.kyoto-u.ac.jp",
+    "category": "日本高校"
+  },
+  {
+    "domain": "www.nus.edu.sg",
+    "category": "新加坡高校"
+  },
+  {
+    "domain": "www.ntu.edu.sg",
+    "category": "新加坡高校"
+  },
+  {
+    "domain": "www.hku.hk",
+    "category": "香港高校"
+  },
+  {
+    "domain": "www.hkust.edu.hk",
+    "category": "香港高校"
+  },
+  {
+    "domain": "www.stanford.edu",
+    "category": "美国高校"
+  },
+  {
+    "domain": "www.mit.edu",
+    "category": "美国高校"
+  },
+  {
+    "domain": "www.harvard.edu",
+    "category": "美国高校"
+  },
+  {
+    "domain": "www.ox.ac.uk",
+    "category": "英国高校"
+  },
+  {
+    "domain": "www.cam.ac.uk",
+    "category": "英国高校"
+  },
+  {
+    "domain": "www.ethz.ch",
+    "category": "瑞士高校"
+  },
+  {
+    "domain": "www.unimelb.edu.au",
+    "category": "澳洲高校"
+  },
+  {
+    "domain": "deb.debian.org",
+    "category": "Linux 镜像"
+  },
+  {
+    "domain": "crates.io",
+    "category": "Rust 包仓库"
+  },
+  {
+    "domain": "static.rust-lang.org",
+    "category": "Rust 软件分发"
+  },
+  {
+    "domain": "rubygems.org",
+    "category": "Ruby 包仓库"
+  },
+  {
+    "domain": "www.cpan.org",
+    "category": "Perl 包仓库"
+  },
+  {
+    "domain": "cpan.org",
+    "category": "Perl 包仓库"
+  },
+  {
+    "domain": "formulae.brew.sh",
+    "category": "Homebrew 元数据"
+  }
+]

@@ -114,6 +114,9 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 128
+        },
+        "reality_probe": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -2617,6 +2620,61 @@
       "required": [
         "stage",
         "reason"
+      ]
+    },
+    "RealityProbeRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "target": {
+          "type": "string",
+          "maxLength": 260
+        },
+        "server_name": {
+          "type": "string",
+          "maxLength": 253
+        },
+        "catalog": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "target",
+        "catalog"
+      ]
+    },
+    "RealityProbeResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "successes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3
+        },
+        "average_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2000
+        },
+        "names": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "maxLength": 253
+          }
+        },
+        "failure": {
+          "type": "string",
+          "maxLength": 32
+        }
+      },
+      "required": [
+        "successes",
+        "average_ms",
+        "names",
+        "failure"
       ]
     }
   }

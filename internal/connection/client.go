@@ -17,6 +17,7 @@ import (
 	"github.com/vioira/viorka-agent/internal/config"
 	"github.com/vioira/viorka-agent/internal/executor"
 	"github.com/vioira/viorka-agent/internal/network"
+	"github.com/vioira/viorka-agent/internal/realityprobe"
 	managed "github.com/vioira/viorka-agent/internal/runtime"
 	"github.com/vioira/viorka-agent/internal/state"
 	"github.com/vioira/viorka-agent/internal/updater"
@@ -30,6 +31,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -329,7 +331,7 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		}
 		return nil
 	}
-	capabilities := []string{"node.inspect", "node.inventory.v1", v1.OriginMigrationCapability}
+	capabilities := []string{"node.inspect", "node.inventory.v1", v1.OriginMigrationCapability, v1.RealityProbeCapability}
 	if runtime.GOOS == "linux" {
 		capabilities = append(capabilities, "node.cpu_cores.v1")
 	}
@@ -531,6 +533,13 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		err   error
 	}
 	engineResults := make(chan engineCompletion, 1)
+	// Probe workers never write the socket or outlive this session.
+	probeCtx, stopProbes := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	defer func() { stopProbes(); workers.Wait() }()
+	probeResults := make(chan v1.Envelope, 4)
+	activeProbes := 0
+
 	var updateTick <-chan time.Time
 	var updateTicker *time.Ticker
 	var activeUpdate string
@@ -622,6 +631,11 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 			pendingFrame = frame
 		case <-credential.Changed:
 			return errSessionChanged
+		case response := <-probeResults:
+			activeProbes--
+			if err = send(response); err != nil {
+				return err
+			}
 		case completed := <-engineResults:
 			engineBusy = false
 			if completed.err != nil {
@@ -663,6 +677,39 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 				if handleErr != nil {
 					return connectionError("telemetry_control", "invalid_control", handleErr)
 				}
+				continue
+			}
+			if e.Type == "engine.reality_probe" {
+				var request v1.RealityProbeRequest
+				if !ack.RealityProbe || e.Revision != nil || e.CorrelationID != "" || v1.Decode(e.Payload, &request) != nil || !request.Valid() {
+					return connectionError("reality_probe", "invalid_request", nil)
+				}
+				reply := func(result v1.RealityProbeResult) v1.Envelope {
+					message := v1.Message("engine.reality_probe_result", id.NodeID, ID(), result)
+					message.CorrelationID = e.MessageID
+					return message
+				}
+				// Freshness limits probe work. A late request must not interrupt the management session.
+				failure := ""
+				if age := time.Since(e.SentAt); age > time.Minute || age < -time.Minute {
+					failure = "timeout"
+				} else if activeProbes >= 4 {
+					failure = "busy"
+				}
+				if failure != "" {
+					if err = send(reply(v1.RealityProbeResult{Names: []string{}, Failure: failure})); err != nil {
+						return err
+					}
+					continue
+				}
+				activeProbes++
+				workers.Go(func() {
+					message := reply(realityprobe.Measure(probeCtx, request))
+					select {
+					case probeResults <- message:
+					case <-probeCtx.Done():
+					}
+				})
 				continue
 			}
 			if e.Type == "engine.endpoints" {
