@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
@@ -21,10 +22,11 @@ func (c *Client) telemetryTransport(node, run string, delivery func() telemetryF
 		// Buffered observations can survive a reconnect to an older Panel. Strip
 		// only the optional extension from a private copy, preserving sample identity.
 		slow, tcp := c.slowUptimeSupported.Load(), c.tcpProbeSupported.Load()
-		if !tcp || !slow {
+		icmp := c.icmpProbeSupported.Load()
+		if !tcp || !slow || !icmp {
 			flight = &telemetryFlight{samples: slices.Clone(flight.samples)}
 			for i := range flight.samples {
-				if err := flight.samples[i].adaptCapabilities(slow, tcp); err != nil {
+				if err := flight.samples[i].adaptCapabilities(slow, tcp, icmp); err != nil {
 					return err
 				}
 			}
@@ -90,7 +92,7 @@ func (c *Client) telemetryTransport(node, run string, delivery func() telemetryF
 }
 
 // Adapt buffered observations on downgrade without changing the original cache.
-func (sample *telemetrySample) adaptCapabilities(slowUptime, tcpProbe bool) error {
+func (sample *telemetrySample) adaptCapabilities(slowUptime, tcpProbe, icmpProbe bool) error {
 	var value any
 	switch {
 	case sample.kind == 0 && sample.slowUptime && !slowUptime:
@@ -107,12 +109,20 @@ func (sample *telemetrySample) adaptCapabilities(slowUptime, tcpProbe bool) erro
 		}
 		ip.Uptime = nil
 		value = &ip
-	case sample.kind == 1 && !tcpProbe:
+	case sample.kind == 1 && (!tcpProbe || !icmpProbe):
 		var f v1.TelemetryFull
 		if err := json.Unmarshal(sample.raw, &f); err != nil {
 			return err
 		}
-		f.TcpProbes = nil
+		if f.TcpProbes == nil {
+			return nil
+		}
+		if tcpProbe {
+			f.TcpProbes.Targets = slices.DeleteFunc(f.TcpProbes.Targets, func(p *v1.TelemetryTCPProbe) bool { return strings.HasPrefix(p.Target, v1.ICMPPrefix) })
+		}
+		if !tcpProbe || len(f.TcpProbes.Targets) == 0 {
+			f.TcpProbes = nil
+		}
 		value = &f
 	default:
 		return nil

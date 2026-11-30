@@ -13,6 +13,24 @@ import (
 const MaxTCPProbeTargets = 30
 const ExpandedTCPProbeCapability = "node.tcp_probe.expanded.v1"
 
+const ICMPProbeCapability = "node.icmp_probe.v1"
+const ICMPPrefix = "icmp:"
+
+// TCPOnly projects settings onto the methods understood by older Agents.
+func (p TelemetryTCPProbeSettings) TCPOnly() TelemetryTCPProbeSettings {
+	out := TelemetryTCPProbeSettings{UseGlobal: p.UseGlobal, Targets: []string{}}
+	for i, target := range p.Targets {
+		if strings.HasPrefix(target, ICMPPrefix) {
+			continue
+		}
+		out.Targets = append(out.Targets, target)
+		if len(p.Names) > 0 {
+			out.Names = append(out.Names, p.Names[i])
+		}
+	}
+	return out
+}
+
 // ValidateTCPProbeTargets validates both local bootstrap and Panel settings.
 func ValidateTCPProbeTargets(targets []string) error {
 	if len(targets) > MaxTCPProbeTargets {
@@ -21,8 +39,12 @@ func ValidateTCPProbeTargets(targets []string) error {
 	seen := map[string]bool{}
 	for _, target := range targets {
 		host, port, err := net.SplitHostPort(target)
+		icmp := strings.HasPrefix(target, ICMPPrefix)
+		if icmp {
+			host, port, err = strings.TrimPrefix(target, ICMPPrefix), "0", nil
+		}
 		n, e := strconv.Atoi(port)
-		if err != nil || e != nil || n < 1 || n > 65535 || len(target) > 259 || host == "" || strings.ContainsAny(host, "/%@\\ \t\r\n") {
+		if err != nil || e != nil || (!icmp && n < 1) || n < 0 || n > 65535 || len(target) > 259 || host == "" || strings.ContainsAny(host, "/%@\\ \t\r\n") {
 			return fmt.Errorf("tcp_probe target must be host:port")
 		}
 		if ip, err := netip.ParseAddr(host); err == nil {

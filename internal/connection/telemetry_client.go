@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/vioira/viorka-agent/internal/state"
@@ -120,6 +121,10 @@ func (t *telemetryClientSession) handle(e v1.Envelope, send func(v1.Envelope) er
 		}
 		t.client.slowUptimeSupported.Store(ready.SlowUptime)
 		t.client.dailyTrafficSupported.Store(ready.DailyTraffic)
+		if !validProbeNegotiation(ready.Settings, ready.IcmpProbe && ready.TcpProbe) || ready.IcmpProbe && !ready.TcpProbe {
+			return true, fmt.Errorf("ICMP probes not negotiated")
+		}
+		t.client.icmpProbeSupported.Store(ready.IcmpProbe)
 		t.client.tcpProbeSupported.Store(ready.TcpProbe)
 		t.generation = ready.SessionGeneration
 		t.readyID = e.MessageID
@@ -142,6 +147,9 @@ func (t *telemetryClientSession) handle(e v1.Envelope, send func(v1.Envelope) er
 		if v1.ValidateTelemetryJSON(e.Payload, "TelemetrySettings", false) != nil || v1.DecodeTelemetry(e.Payload, &settings, false) != nil {
 			return true, fmt.Errorf("invalid telemetry settings")
 		}
+		if !validProbeNegotiation(&settings, t.client.icmpProbeSupported.Load()) {
+			return true, fmt.Errorf("ICMP probes not negotiated")
+		}
 		if !t.applied || t.awaitingActivation {
 			t.readyID = e.MessageID
 			if t.client.telemetry == nil {
@@ -162,6 +170,18 @@ func (t *telemetryClientSession) handle(e v1.Envelope, send func(v1.Envelope) er
 	}
 	return true, nil
 }
+func validProbeNegotiation(settings *v1.TelemetrySettings, icmp bool) bool {
+	if icmp || settings.TcpProbe == nil {
+		return true
+	}
+	for _, target := range settings.TcpProbe.Targets {
+		if strings.HasPrefix(target, v1.ICMPPrefix) {
+			return false
+		}
+	}
+	return true
+}
+
 func (t *telemetryClientSession) start(ready v1.TelemetryReady, send func(v1.Envelope) error) error {
 	c := t.client
 	settings, err := loadTelemetrySettings(c.store, t.identity)

@@ -260,3 +260,21 @@ func TestExpandedTCPProbeRevisionAfterUpgrade(t *testing.T) {
 		t.Fatal(result)
 	}
 }
+
+func TestICMPSettingsCapabilityUpgrade(t *testing.T) {
+	next := v1.DefaultTelemetrySettings()
+	next.TcpProbe = &v1.TelemetryTCPProbeSettings{Targets: []string{"icmp:example.com", "example.net:443"}, Names: []string{"Echo", "TCP"}, UseGlobal: true}
+	previous := next
+	projected := next.TcpProbe.TCPOnly()
+	previous.TcpProbe = &projected
+	s := telemetrySettings{current: &previous, legacyICMPSettings: true, write: func(string, any) error { return nil }}
+	if !s.matchesSaved(next) || validProbeNegotiation(&next, false) || !validProbeNegotiation(&next, true) {
+		t.Fatal("invalid ICMP capability upgrade")
+	}
+	if r := s.apply(next); r.State != "applied" {
+		t.Fatal(r)
+	}
+	if r := s.apply(previous); r.ErrorCode != "revision_conflict" {
+		t.Fatal("accepted conflicting same-revision projection", r)
+	}
+}

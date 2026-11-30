@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"net/netip"
+	"strings"
 
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
@@ -19,6 +20,11 @@ type TCPProbe struct {
 func (p TCPProbe) Validate() error {
 	if p.TimeoutMS < 100 || p.TimeoutMS > 1000 {
 		return fmt.Errorf("tcp_probe requires timeout 100–1000ms")
+	}
+	for _, target := range p.Targets {
+		if strings.HasPrefix(target, v1.ICMPPrefix) {
+			return fmt.Errorf("ICMP targets require Panel negotiation")
+		}
 	}
 	return v1.ValidateTCPProbeTargets(p.Targets)
 }

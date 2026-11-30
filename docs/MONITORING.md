@@ -6,7 +6,7 @@ Agent 仅实现 **Telemetry v3**（`node.telemetry.v3`），已移除旧版 v1/v
 
 ## 1. 协商与启动激活
 
-1. 管理 WSS 握手（`system.hello`）声明 `node.telemetry.v3` 及可选扩展能力：`node.telemetry.activation.v1`、`node.traffic.v1`、`node.traffic.daily.v1`、`node.uptime.slow.v1`、`node.tcp_probe.v2`、`node.tcp_probe.settings.v2`、`node.tcp_probe.expanded.v1`。
+1. 管理 WSS 握手（`system.hello`）声明 `node.telemetry.v3` 及可选扩展能力：`node.telemetry.activation.v1`、`node.traffic.v1`、`node.traffic.daily.v1`、`node.uptime.slow.v1`、`node.tcp_probe.v2`、`node.tcp_probe.settings.v2`、`node.tcp_probe.expanded.v1`、`node.icmp_probe.v1`。
 2. 握手完成后，Agent 在 10 秒内等待 Panel 发送 `node.telemetry.ready`（携带初始 `TelemetrySettings` 与本会话启用的扩展标志）；超时会断开重连（`ready_timeout`），不回退旧协议。
 3. Agent 校验设置并原子持久化至 `<state_dir>/node-telemetry-settings.json`（`0600`），成功后回传 `node.settings.v3_result`（`state: "applied"`）。若双方启用 `activation_ack`，须再收到关联该消息的 `node.telemetry.activated` 后才开始发送指标。
 4. `telemetryRunner` 在整个 `run` 进程生命周期内复用同一 `run_id` 与计数基线，普通管理连接重连不会重建 CPU、网卡或磁盘基线。
@@ -20,7 +20,7 @@ Agent 仅实现 **Telemetry v3**（`node.telemetry.v3`），已移除旧版 v1/v
 | `fast` | CPU 占用率（`/proc/stat`）、内存/Swap（`/proc/meminfo`）、TCP/UDP `inuse`（`/proc/net/sockstat{,6}`）、网卡速率与计数（`/proc/net/dev`）、月/日流量视图；未协商慢速时长时附带 `/proc/uptime` | HTTP 模式按 `C`（1–60s，默认 30s）；实时模式按 `W`（1–5s，默认 2s）；单次超时 5s | 冷启动首次拿到有效网卡基线后 1 秒加采一次 fast，以尽快计算初始速率；速率差值窗口上限 600s |
 | `full` | 系统负载（`/proc/loadavg`）、当前命名空间进程数（`/proc` 枚举上限 65536）、去重本地文件系统容量、底层整盘磁盘 I/O 汇总、OS Release；启用探测时附带最新 `tcp_probes` 快照 | 始终按 `R`（30–180s，默认 60s）；单次超时 5s | 仅统计本地白名单文件系统（`ext2/3/4`、`xfs`、`btrfs`、`f2fs`、`jfs`、`reiserfs`、`nilfs2`、`bcachefs`、`vfat`、`exfat`、`ntfs3`，以及挂载在 `/` 的 `overlay`/`zfs`），最多 32 个去重文件系统，使用 `O_DIRECTORY\|O_NOFOLLOW` + `fstatfs`；磁盘 I/O 排除 `loop*`/`ram*`/`zram*`/`sr*`、分区及有 `slaves` 的堆叠设备（最多 64 设备），汇总字节速率、IOPS、IOPS 加权 await 与最高 util |
 | `public_ip` | 固定来源公网 IPv4/IPv6；协商 `node.uptime.slow.v1` 后附带主机运行时长 | 每 600s 刷新一次，缓存复用保持原 `sampled_at` 与序号；单次总超时 22s（worker 24s） | 直连出站、不走代理、不跟重定向、校验公网地址；IPv4 顺序为 `visa.cn/cdn-cgi/trace` → `qualcomm.cn/cdn-cgi/trace` → `api.ipify.org`，IPv6 顺序为 `api6.ipify.org` → `ipv6.icanhazip.com` → `cloudflare.com/cdn-cgi/trace` |
-| `tcp_probe` | 最多 30 个公网 `host:port` 的 TCP 连通性与往返延迟 | 独立 worker 固定每 20s 一轮，统计窗口固定 120s（每目标最多 6 个样本）。单目标超时由本地配置设为 100–1000ms，默认 1000ms | `node.telemetry.ready` 确认 `tcp_probe: true` 后才探测。DNS 解析后复核全部 IP 均为公网地址再直连首个 IP；RTT 不含 DNS；上报中位数 `ping`（全败为 `-1`）与整数商 `loss`；不发 TLS/HTTP 业务载荷 |
+| `tcp_probe` | 最多 30 个公网目标，三网默认 ICMP Echo（`icmp:主机`），可选 TCP 建连（`主机:端口`） | 独立 worker 固定每 20s 一轮，统计窗口固定 120s（每目标最多 6 个样本）。单目标超时由本地配置设为 100–1000ms，默认 1000ms | `node.telemetry.ready` 确认 `tcp_probe: true` 后才探测。ICMP 另需协商 `node.icmp_probe.v1`，优先使用非特权 ping socket，系统禁止时尝试原始套接字。DNS 解析后复核全部 IP 均为公网地址再直连首个 IP；RTT 不含 DNS；上报中位数 `ping`（全败为 `-1`）与整数商 `loss`；不发 TLS/HTTP 业务载荷 |
 
 另有两个独立于 Telemetry v3 的轻量资产机制：
 

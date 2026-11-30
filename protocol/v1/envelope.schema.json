@@ -1375,6 +1375,10 @@
         "slow_uptime": {
           "type": "boolean",
           "description": "Enables node.uptime.slow.v1 for this telemetry session."
+        },
+        "icmp_probe": {
+          "type": "boolean",
+          "description": "Enables node.icmp_probe.v1 for managed Echo targets."
         }
       },
       "required": [
@@ -2147,7 +2151,8 @@
         "target": {
           "type": "string",
           "minLength": 3,
-          "maxLength": 259
+          "maxLength": 259,
+          "description": "host:port for TCP, or icmp:host for ICMP Echo with node.icmp_probe.v1."
         },
         "loss": {
           "type": "integer",
@@ -2177,7 +2182,8 @@
           "items": {
             "type": "string",
             "minLength": 3,
-            "maxLength": 259
+            "maxLength": 259,
+            "description": "host:port for TCP, or icmp:host for ICMP Echo with node.icmp_probe.v1."
           }
         },
         "use_global": {

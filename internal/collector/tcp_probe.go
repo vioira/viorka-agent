@@ -2,11 +2,13 @@ package collector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -100,13 +102,15 @@ func (p *TCPProbes) Sample(ctx context.Context, at time.Time) (*v1.TelemetryTCPP
 	}
 	targets := p.settings.Targets
 	observations := make([]tcpObservation, len(targets))
+	localErrors := make([]error, len(targets))
 	// Keep short rounds serial. Four workers can finish 30 one-second attempts within the round deadline.
 	workers := min(4, (len(targets)+2)/3)
 	var wg sync.WaitGroup
 	for worker := range workers {
 		wg.Go(func() {
 			for i := worker; i < len(targets) && ctx.Err() == nil; i += workers {
-				ms, ok := p.measure(ctx, targets[i])
+				ms, ok, err := p.measure(ctx, targets[i])
+				localErrors[i] = err
 				observations[i] = tcpObservation{p.now(), ms, !ok}
 			}
 		})
@@ -119,6 +123,9 @@ func (p *TCPProbes) Sample(ctx context.Context, at time.Time) (*v1.TelemetryTCPP
 	completed := p.now()
 	batch := &v1.TelemetryTCPProbeBatch{SampledAt: completed.UTC(), Targets: make([]*v1.TelemetryTCPProbe, 0, len(p.settings.Targets))}
 	for i, target := range targets {
+		if localErrors[i] != nil {
+			continue
+		}
 		h := p.histories[target]
 		if h == nil {
 			h = &rollingProbeHistory{}
@@ -148,16 +155,20 @@ func (p *TCPProbes) Sample(ctx context.Context, at time.Time) (*v1.TelemetryTCPP
 		batch.Targets = append(batch.Targets, result)
 	}
 	p.histories = histories
+	if len(batch.Targets) == 0 {
+		batch = nil
+	}
 	p.snapshot.Store(batch)
 	p.next = at.Add(TCPProbeInterval)
-	return batch, nil
+	return batch, errors.Join(localErrors...)
 }
-func (p *TCPProbes) measure(parent context.Context, target string) (ms float64, ok bool) {
+func (p *TCPProbes) measure(parent context.Context, target string) (ms float64, ok bool, localErr error) {
 	started := p.now()
 	stage := "dns"
 	var probeErr error
 	var addresses []net.IPAddr
 	var selectedIP string
+	icmpHost, isICMP := strings.CutPrefix(target, v1.ICMPPrefix)
 	var dnsMS, connectMS float64
 	defer func() {
 		if p.logger == nil || !p.logger.Enabled(parent, slog.LevelDebug) {
@@ -174,15 +185,22 @@ func (p *TCPProbes) measure(parent context.Context, target string) (ms float64, 
 		if parent.Err() != nil {
 			outcome = "canceled"
 		}
+		message, metric := "TCP probe", "connect_ms"
+		if isICMP {
+			message, metric = "ICMP probe", "echo_ms"
+		}
 		attrs := []any{"target", target, "resolved_ips", ips, "selected_ip", selectedIP,
 			"stage", stage, "outcome", outcome, "timeout_ms", p.settings.TimeoutMS,
-			"dns_ms", dnsMS, "connect_ms", connectMS, "total_ms", p.now().Sub(started).Seconds() * 1000}
+			"dns_ms", dnsMS, metric, connectMS, "total_ms", p.now().Sub(started).Seconds() * 1000}
 		if probeErr != nil {
 			attrs = append(attrs, "error", probeErr)
 		}
-		p.logger.DebugContext(parent, "TCP probe", attrs...)
+		p.logger.DebugContext(parent, message, attrs...)
 	}()
 	host, port, _ := net.SplitHostPort(target)
+	if isICMP {
+		host = icmpHost
+	}
 	ctx, cancel := context.WithTimeout(parent, time.Duration(p.settings.TimeoutMS)*time.Millisecond)
 	defer cancel()
 	addresses, probeErr = p.lookup(ctx, host)
@@ -191,7 +209,7 @@ func (p *TCPProbes) measure(parent context.Context, target string) (ms float64, 
 		if probeErr == nil {
 			probeErr = fmt.Errorf("DNS returned no addresses")
 		}
-		return 0, false
+		return 0, false, nil
 	}
 	stage = "address_validation"
 	// Reject mixed public/private answers too; never silently probe an internal IP.
@@ -199,24 +217,32 @@ func (p *TCPProbes) measure(parent context.Context, target string) (ms float64, 
 		ip, ok := netip.AddrFromSlice(address.IP)
 		if !ok || address.Zone != "" || !config.PublicProbeIP(ip) {
 			probeErr = fmt.Errorf("probe address rejected: %s", address.String())
-			return 0, false
+			return 0, false, nil
 		}
 	}
 	// One resolved address and one connection attempt per target per tick. DNS is
 	// outside the timer; no TLS/HTTP/application payload or retry biases the sample.
 	if ctx.Err() != nil {
 		probeErr = ctx.Err()
-		return 0, false
+		return 0, false, nil
 	}
 	stage = "connect"
 	selectedIP = addresses[0].IP.String()
+	if isICMP {
+		stage = "icmp_echo"
+		connectMS, probeErr = echoRTT(ctx, addresses[0].IP)
+		if errors.Is(probeErr, errICMPSocket) {
+			return 0, false, probeErr
+		}
+		return connectMS, probeErr == nil, nil
+	}
 	start := p.now()
 	conn, err := p.dial(ctx, "tcp", net.JoinHostPort(addresses[0].IP.String(), port))
 	connectMS = p.now().Sub(start).Seconds() * 1000
 	probeErr = err
 	if err != nil {
-		return 0, false
+		return 0, false, nil
 	}
 	conn.Close()
-	return connectMS, true
+	return connectMS, true, nil
 }

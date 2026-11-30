@@ -48,6 +48,7 @@ type Client struct {
 	dailyTrafficSupported atomic.Bool
 	dailyPending          func() ([]*v1.TelemetryDailyTraffic, error)
 	dailyAck              func([]*v1.TelemetryDailyTrafficAck)
+	icmpProbeSupported    atomic.Bool
 	tcpProbeSupported     atomic.Bool
 	trafficCalibrate      func(context.Context, string, v1.TrafficCalibration, time.Time) (*v1.TrafficCalibration, error)
 	lifecycleLogger       *slog.Logger
@@ -347,7 +348,7 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		capabilities = append(capabilities, v1.TrafficCapability, v1.DailyTrafficCapability)
 	}
 	if c.telemetryEnabled {
-		capabilities = append(capabilities, v1.TelemetryCapability, v1.TelemetryActivationCapability, v1.SlowUptimeCapability, v1.TCPProbeCapability, v1.TCPProbeSettingsCapability, v1.ExpandedTCPProbeCapability)
+		capabilities = append(capabilities, v1.TelemetryCapability, v1.TelemetryActivationCapability, v1.SlowUptimeCapability, v1.TCPProbeCapability, v1.TCPProbeSettingsCapability, v1.ExpandedTCPProbeCapability, v1.ICMPProbeCapability)
 	}
 	if err = send(v1.Message("system.hello", id.NodeID, ID(), v1.Hello{AgentVersion: version.Version, ProtocolVersions: []string{v1.Version}, Capabilities: capabilities, OS: runtime.GOOS, Arch: runtime.GOARCH})); err != nil {
 		return err

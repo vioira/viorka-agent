@@ -13,6 +13,7 @@ import (
 )
 
 type savedTelemetrySettings struct {
+	ICMPProbes        bool                 `json:"icmp_probes,omitempty"`
 	ExpandedTCPProbes bool                 `json:"expanded_tcp_probes,omitempty"`
 	PanelURL          string               `json:"panel_url"`
 	NodeID            string               `json:"node_id"`
@@ -22,6 +23,7 @@ type savedTelemetrySettings struct {
 // telemetrySettings is owned by the scheduler. Persistence is independent of
 // legacy settings and live lease state; a restart never restores a live lease.
 type telemetrySettings struct {
+	legacyICMPSettings  bool
 	legacyProbeSettings bool
 	configureProbe      func(*v1.TelemetryTCPProbeSettings)
 	validate            func(v1.TelemetryTrafficSettings) error
@@ -47,6 +49,7 @@ func loadTelemetrySettings(store *state.Store, id state.Identity) (*telemetrySet
 		return nil, fmt.Errorf("telemetry settings identity or values invalid")
 	}
 	settings.current = &saved.Settings
+	settings.legacyICMPSettings = !saved.ICMPProbes
 	settings.legacyProbeSettings = !saved.ExpandedTCPProbes
 	return settings, nil
 }
@@ -69,7 +72,7 @@ func (s *telemetrySettings) apply(next v1.TelemetrySettings) v1.TelemetrySetting
 				return result
 			}
 		}
-		if err := s.write("node-telemetry-settings.json", savedTelemetrySettings{ExpandedTCPProbes: true, PanelURL: s.panel, NodeID: s.node, Settings: next}); err != nil {
+		if err := s.write("node-telemetry-settings.json", savedTelemetrySettings{ICMPProbes: true, ExpandedTCPProbes: true, PanelURL: s.panel, NodeID: s.node, Settings: next}); err != nil {
 			result.ErrorCode = "persist_failed"
 			return result
 		}
@@ -83,6 +86,7 @@ func (s *telemetrySettings) apply(next v1.TelemetrySettings) v1.TelemetrySetting
 			s.configureProbe(next.TcpProbe)
 		}
 		s.current = &next
+		s.legacyICMPSettings = false
 		s.legacyProbeSettings = false
 		if s.setLogLevel != nil {
 			s.setLogLevel(next.LogLevel)
@@ -99,6 +103,15 @@ func (s *telemetrySettings) apply(next v1.TelemetrySettings) v1.TelemetrySetting
 // On the first connection after upgrade, the legacy Panel projection can be
 // expanded at the same revision only if its three saved rows match exactly.
 func (s *telemetrySettings) matchesSaved(next v1.TelemetrySettings) bool {
+	if sameTelemetrySettings(next, *s.current) {
+		return true
+	}
+	if s.legacyICMPSettings && next.TcpProbe != nil {
+		projected := next.TcpProbe.TCPOnly()
+		if len(projected.Targets) != len(next.TcpProbe.Targets) {
+			next.TcpProbe = &projected
+		}
+	}
 	if s.legacyProbeSettings && s.current.TcpProbe != nil && len(s.current.TcpProbe.Targets) == 3 && next.TcpProbe != nil && len(next.TcpProbe.Targets) > 3 {
 		prefix := *next.TcpProbe
 		prefix.Targets = prefix.Targets[:3]
