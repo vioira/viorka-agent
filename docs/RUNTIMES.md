@@ -92,6 +92,10 @@ Agent 在受支持的 Linux 节点上通过 `internal/runtime`（`Managed` 实�
 
 ## QUIC 入站证书
 
-默认目录为 `/etc/viorka-agent/certificates`，可在 Agent 进程本地通过 `VIORKA_ENGINE_TLS_DIR` 指定其他绝对目录。每个证书标识对应一个子目录，例如 `edge`。将可信证书链保存为 `edge/fullchain.pem`，配对私钥保存为 `edge/privkey.pem`（0600）。目录由管理员管理，禁止组或其他用户写入，证书与私钥使用常规文件。首次配置后重新连接 Agent，使 Panel 取得 UDP 入站能力。签发与续期由节点管理员负责。
+默认目录为 `/etc/viorka-agent/certificates`，可在 Agent 进程本地通过 `VIORKA_ENGINE_TLS_DIR` 指定其他绝对目录。每个证书标识对应一个子目录，例如 `edge`。将可信证书链保存为 `edge/fullchain.pem`，配对私钥保存为 `edge/privkey.pem`（0600）。目录由管理员管理，禁止组或其他用户写入，证书与私钥使用常规文件。本地证书的签发与续期由节点管理员负责。
 
-Agent 在系统支持托管引擎、存在上述目录且能绑定本机 UDP 时声明 `engine.inbound.hysteria2.v1` 和 `engine.inbound.tuic.v1`。应用前核验监听、证书链、SNI 和私钥配对，启动后验证本地 QUIC 握手。Hysteria2 支持 sing-box 和 Xray，TUIC v5 支持 sing-box。防火墙及 NAT 的公网 UDP 映射须单独验证。
+Agent 在系统支持托管引擎且能绑定本机 UDP 时声明 `engine.inbound.hysteria2.v1` 和 `engine.inbound.tuic.v1`。应用前核验监听、证书链、SNI 和私钥配对，启动后验证本地 QUIC 握手。Hysteria2 支持 sing-box 和 Xray，TUIC v5 支持 sing-box。防火墙及 NAT 的公网 UDP 映射须单独验证。
+
+Agent 同时声明 `engine.certificate.v1`。Panel 在握手确认 `certificate_management` 后可下发 `certificate.sync` 和 `certificate.inspect`。首次发布先暂存获授权的证书版本。Agent 验证证书链、叶证书指纹及配对私钥，将两份文件以 0600 权限原子发布到证书目录下的 `.panel/<证书 ID>/v<版本>/`。同一版本的文件不可改写。通常保留最近三个版本，仍被已发布配置引用的旧版本也会保留。
+
+轮换任务按本地已发布引擎 ID、修订、运行意愿和服务集合核对，只改变证书引用。运行中的同一引擎只重启一次，每个已启用 QUIC 服务都须通过 SNI、证书链及 SHA-256 指纹握手验证。已停止的引擎更新配置并保持停止。任一引擎失败时，按相反顺序恢复本次已切换的同节点引擎。回退仅使用仍有效且未撤销的旧证书，运行中的服务重新握手后才报告恢复。执行中断后的同一任务报告 `cert_result_unknown`，面板可以用只读检查区分落盘版本、配置版本和实际握手指纹。

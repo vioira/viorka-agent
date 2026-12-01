@@ -1,15 +1,20 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
@@ -26,10 +31,6 @@ func certificateDirectory() string {
 }
 
 func SupportsQUIC() bool {
-	info, err := os.Lstat(certificateDirectory())
-	if err != nil || !info.IsDir() || !recoveryOwned(info) || info.Mode().Perm()&0022 != 0 {
-		return false
-	}
 	for _, addr := range []string{"127.0.0.1:0", "[::1]:0"} {
 		conn, err := net.ListenPacket("udp", addr)
 		if err == nil {
@@ -58,6 +59,13 @@ func readCertificateFile(path string, private bool) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(info, opened) {
+		return nil, os.ErrPermission
+	}
 	const limit = 128 << 10
 	b, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if len(b) > limit {
@@ -66,12 +74,23 @@ func readCertificateFile(path string, private bool) ([]byte, error) {
 	return b, err
 }
 
+func serviceCertificatePaths(s *v1.EngineService) (string, string) {
+	if s.CertificateSource == "panel" {
+		dir := versionDirectory(s.CertificateID, *s.CertificateVersion)
+		return filepath.Join(dir, "fullchain.pem"), filepath.Join(dir, "privkey.pem")
+	}
+	return certificatePaths(s.CertificateID)
+}
+
 func validateCertificate(s *v1.EngineService) error {
-	cert, key := certificatePaths(s.CertificateID)
-	for _, dir := range []string{certificateDirectory(), filepath.Dir(cert)} {
-		info, err := os.Lstat(dir)
-		if err != nil || !info.IsDir() || !recoveryOwned(info) || info.Mode().Perm()&0022 != 0 {
-			return os.ErrPermission
+	cert, key := serviceCertificatePaths(s)
+	dirs := []string{certificateDirectory(), filepath.Dir(cert)}
+	if s.CertificateSource == "panel" {
+		dirs = append(dirs, filepath.Dir(filepath.Dir(cert)), panelCertificateDirectory())
+	}
+	for _, dir := range dirs {
+		if err := checkCertificateDirectory(dir); err != nil {
+			return err
 		}
 	}
 	chain, err := readCertificateFile(cert, false)
@@ -82,28 +101,82 @@ func validateCertificate(s *v1.EngineService) error {
 	if err != nil {
 		return err
 	}
+	return verifyCertificate(chain, secret, s.ServerName, s.CertificateSHA256)
+}
+
+func verifyCertificate(chain, secret []byte, sni, digest string) error {
 	pair, err := tls.X509KeyPair(chain, secret)
 	if err != nil {
 		return err
 	}
-	leaf, err := x509.ParseCertificate(pair.Certificate[0])
-	if err != nil {
-		return err
-	}
-	pool := x509.NewCertPool()
-	for _, raw := range pair.Certificate[1:] {
-		interm, err := x509.ParseCertificate(raw)
+	leaf := pair.Leaf
+	if leaf == nil {
+		leaf, err = x509.ParseCertificate(pair.Certificate[0])
 		if err != nil {
 			return err
 		}
-		pool.AddCert(interm)
 	}
-	_, err = leaf.Verify(x509.VerifyOptions{DNSName: s.ServerName, Intermediates: pool})
+	now := time.Now()
+	if digest != "" {
+		if leaf.IsCA || len(leaf.DNSNames) == 0 || now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) {
+			return errors.New("invalid managed server certificate")
+		}
+		if fingerprint(leaf) != digest || len(pair.Certificate) > 8 {
+			return errors.New("invalid managed certificate chain")
+		}
+		// Panel publishes canonical PEM. Reject surrounding text, extra keys and
+		// unordered chains instead of allowing the TLS parser to ignore them.
+		var canonical []byte
+		child := leaf
+		for i, raw := range pair.Certificate {
+			if i > 0 {
+				parent, err := x509.ParseCertificate(raw)
+				if err != nil || child.CheckSignatureFrom(parent) != nil {
+					return errors.New("invalid managed certificate chain")
+				}
+				child = parent
+			}
+			canonical = append(canonical, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: raw})...)
+		}
+		block, rest := pem.Decode(secret)
+		if !bytes.Equal(chain, canonical) || block == nil || len(rest) != 0 || len(block.Headers) != 0 || !bytes.Equal(secret, pem.EncodeToMemory(block)) {
+			return errors.New("invalid managed certificate PEM")
+		}
+		// Validate the declared key format as the generic TLS parser also accepts
+		// private keys wrapped in an unrelated PEM label.
+		switch block.Type {
+		case "PRIVATE KEY":
+			_, err = x509.ParsePKCS8PrivateKey(block.Bytes)
+		case "RSA PRIVATE KEY":
+			_, err = x509.ParsePKCS1PrivateKey(block.Bytes)
+		case "EC PRIVATE KEY":
+			_, err = x509.ParseECPrivateKey(block.Bytes)
+		default:
+			return errors.New("invalid managed private key label")
+		}
+		if err != nil {
+			return errors.New("invalid managed private key encoding")
+		}
+	}
+	pool := x509.NewCertPool()
+	for _, raw := range pair.Certificate[1:] {
+		cert, err := x509.ParseCertificate(raw)
+		if err != nil {
+			return err
+		}
+		pool.AddCert(cert)
+	}
+	_, err = leaf.Verify(x509.VerifyOptions{DNSName: sni, Intermediates: pool, CurrentTime: now, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}})
 	return err
 }
 
+func fingerprint(leaf *x509.Certificate) string {
+	sum := sha256.Sum256(leaf.Raw)
+	return hex.EncodeToString(sum[:])
+}
+
 func quicInbound(engine string, s *v1.EngineService) map[string]any {
-	cert, key := certificatePaths(s.CertificateID)
+	cert, key := serviceCertificatePaths(s)
 	if engine == "xray" {
 		return map[string]any{"tag": s.ID, "listen": s.ListenHost, "port": s.ListenPort, "protocol": "hysteria",
 			"settings":       map[string]any{"version": 2, "users": []any{map[string]any{"auth": s.Password}}},
@@ -117,7 +190,28 @@ func quicInbound(engine string, s *v1.EngineService) map[string]any {
 }
 
 func checkQUIC(ctx context.Context, host string, s *v1.EngineService) error {
-	return dialQUIC(ctx, host, s.ListenPort, &tls.Config{MinVersion: tls.VersionTLS13, ServerName: s.ServerName, NextProtos: []string{"h3"}})
+	_, err := probeCertificate(ctx, host, s)
+	return err
+}
+func probeCertificate(ctx context.Context, host string, s *v1.EngineService) (string, error) {
+	conf := &tls.Config{MinVersion: tls.VersionTLS13, ServerName: s.ServerName, NextProtos: []string{"h3"}}
+	var observed atomic.Pointer[string]
+	conf.VerifyConnection = func(state tls.ConnectionState) error {
+		if len(state.PeerCertificates) == 0 {
+			return errors.New("missing QUIC certificate")
+		}
+		digest := fingerprint(state.PeerCertificates[0])
+		observed.Store(&digest)
+		if s.CertificateSource == "panel" && digest != s.CertificateSHA256 {
+			return errors.New("QUIC certificate fingerprint mismatch")
+		}
+		return nil
+	}
+	err := dialQUIC(ctx, host, s.ListenPort, conf)
+	if value := observed.Load(); value != nil {
+		return *value, err
+	}
+	return "", err
 }
 
 func dialQUIC(ctx context.Context, host string, port uint64, config *tls.Config) error {

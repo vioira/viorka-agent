@@ -21,6 +21,9 @@ func preflight(ctx context.Context, c, old v1.EngineCommand, running bool) error
 	}()
 	for _, s := range c.Services {
 		if !s.Enabled {
+			if s.CertificateSource == "panel" && validateCertificate(s) != nil {
+				return errors.New("engine_invalid_config")
+			}
 			continue
 		}
 		reused := false

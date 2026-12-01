@@ -315,7 +315,7 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 	}
 
 	defer conn.CloseNow()
-	conn.SetReadLimit(65536)
+	conn.SetReadLimit(v1.MaxMessageBytes)
 	ctx, cancelCause := context.WithCancelCause(ctx)
 	cancel := func() { cancelCause(context.Canceled) }
 	defer cancel()
@@ -345,7 +345,7 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 	}
 	quicEnabled := managed.Supported() && managed.SupportsQUIC()
 	if quicEnabled {
-		capabilities = append(capabilities, v1.Hysteria2Capability, v1.TUICCapability)
+		capabilities = append(capabilities, v1.Hysteria2Capability, v1.TUICCapability, v1.CertificateCapability)
 	}
 	if managed.Supported() {
 		capabilities = append(capabilities, v1.EngineCapability, v1.EngineEndpointsCapability, v1.EngineRecoveryCapability, v1.ShadowsocksOutboundCapability, v1.ShadowsocksInboundCapability, v1.RelayProbeCapability)
@@ -375,6 +375,13 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 	var ack v1.HelloAck
 	if envelope.Type != "system.hello_ack" || v1.Decode(envelope.Payload, &ack) != nil || ack.ProtocolVersion != v1.Version || ack.HeartbeatSeconds < 5 || ack.HeartbeatSeconds > 60 {
 		return connectionError("handshake", "unsupported_hello", nil)
+	}
+	certificates := ack.CertificateManagement && quicEnabled
+	if ack.CertificateManagement && !quicEnabled {
+		return connectionError("handshake", "unexpected_certificate_capability", nil)
+	}
+	if certificates {
+		conn.SetReadLimit(v1.MaxCertificateDispatchBytes)
 	}
 	// A damaged local update journal must not prevent the management session
 	// from coming online. Re-delivery remains available for reconciliation.
@@ -477,7 +484,7 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 				cancelCause(connectionError("read", "unexpected_message_type", nil))
 				return
 			}
-			e, err := v1.Parse(b, id.NodeID)
+			e, err := v1.ParsePanelMessage(b, id.NodeID, certificates)
 			if err != nil {
 				cancelCause(connectionError("read", "invalid_envelope", err))
 				return
@@ -723,8 +730,14 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 				continue
 			}
 			var d v1.TaskDispatch
-			if e.Type != "task.dispatch" || e.Revision != nil || v1.Decode(e.Payload, &d) != nil || e.CorrelationID != d.TaskID {
+			if e.Type != "task.dispatch" || e.Revision != nil || v1.DecodeTaskDispatch(e.Payload, &d, certificates) != nil || e.CorrelationID != d.TaskID {
 				return connectionError("task", "invalid_dispatch", nil)
+			}
+			certTask := d.Operation == v1.CertificateSyncOperation || d.Operation == v1.CertificateInspectOperation
+			if certTask && (!certificates || d.ValidateCertificateDispatch(time.Now()) != nil) ||
+				!certTask && (d.CertificateSync != nil || d.CertificateInspect != nil) ||
+				!certificates && d.Engine != nil && d.Engine.UsesPanelCertificate() {
+				return connectionError("task", "invalid_certificate_dispatch", nil)
 			}
 			if d.Operation == v1.AgentUpdateOperation {
 				if !canUpdate || d.UpdateDelivery != nil && !delivery {
@@ -764,7 +777,7 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 			if d.AgentUpdate != nil || d.UpdateDelivery != nil {
 				return errors.New("unexpected update payload")
 			}
-			if v1.EngineOperation(d.Operation) {
+			if certTask || v1.EngineOperation(d.Operation) {
 				if engineBusy {
 					continue
 				}
@@ -775,7 +788,7 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 						}
 					}
 				}
-				if d.Engine == nil || d.Engine.Validate(d.Operation) != nil || d.Attempt == nil || d.Operation == v1.EngineRecoverOperation && d.ResourceID != id.NodeID {
+				if !certTask && (d.Engine == nil || d.Engine.Validate(d.Operation) != nil || d.Attempt == nil || d.Operation == v1.EngineRecoverOperation && d.ResourceID != id.NodeID) {
 					return connectionError("task", "invalid_engine_task", nil)
 				}
 				accept := v1.TaskReply{TaskID: d.TaskID, Attempt: *d.Attempt, ResourceID: d.ResourceID, State: "accepted"}
@@ -789,7 +802,11 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 				if workCtx == nil {
 					workCtx = ctx
 				}
-				go func() { reply, err := exec.ExecuteEngine(workCtx, d); engineResults <- engineCompletion{reply, err} }()
+				execute := exec.ExecuteEngine
+				if certTask {
+					execute = exec.ExecuteCertificate
+				}
+				go func() { reply, err := execute(workCtx, d); engineResults <- engineCompletion{reply, err} }()
 				continue
 			}
 			exec.Calibrate = c.trafficCalibrate

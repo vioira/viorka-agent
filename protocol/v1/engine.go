@@ -110,6 +110,9 @@ func (c EngineCommand) Validate(operation string) error {
 				}
 			}
 		}
+		if !s.validCertificateReference() {
+			return bad
+		}
 		if IsQUICInbound(s.Protocol) {
 			if c.Name == "realm" || s.Protocol == "tuic" && c.Name != "sing-box" || !relayRuleID.MatchString(s.CertificateID) || !engineHost(s.ServerName) || s.Method != "" || s.TargetHost != "" || s.TargetPort != 0 || s.PrivateKey != "" || len(s.ShortIds) != 0 || len(s.Password) == 0 || len(s.Password) > 1024 || s.Protocol == "tuic" && !tuicUUID.MatchString(s.Uuid) || s.Protocol == "hysteria2" && s.Uuid != "" {
 				return bad

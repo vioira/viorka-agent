@@ -9,6 +9,7 @@ import (
 )
 
 const MaxMessageBytes = 64 << 10
+const MaxCertificateDispatchBytes = 128 << 10
 const MaxEngineRecoveryReplyBytes = 128 << 10
 
 // Decode rejects unknown fields, excessive nesting, trailing JSON and oversized frames.
@@ -89,4 +90,35 @@ func parseLimit(data []byte, node string, limit int) (Envelope, error) {
 func Message(kind, node, id string, payload any) Envelope {
 	b, _ := json.Marshal(payload)
 	return Envelope{Version: Version, MessageID: id, Type: kind, NodeID: node, SentAt: time.Now().UTC(), Payload: b}
+}
+
+// ParsePanelMessage grants the larger frame budget only to a negotiated
+// certificate.sync dispatch carrying the matching certificate and task.
+func ParsePanelMessage(data []byte, node string, certificates bool) (Envelope, error) {
+	if !certificates || len(data) <= MaxMessageBytes {
+		return Parse(data, node)
+	}
+	e, err := parseLimit(data, node, MaxCertificateDispatchBytes)
+	if err != nil {
+		return Envelope{}, err
+	}
+	var d TaskDispatch
+	if e.Type != "task.dispatch" || e.Revision != nil || DecodeTaskDispatch(e.Payload, &d, true) != nil || d.Operation != CertificateSyncOperation || e.CorrelationID != d.TaskID ||
+		d.ValidateCertificateDispatch(time.Now()) != nil {
+		return Envelope{}, errors.New("invalid large certificate dispatch")
+	}
+	return e, nil
+}
+
+func DecodeTaskDispatch(data []byte, d *TaskDispatch, certificates bool) error {
+	if !certificates || len(data) <= MaxMessageBytes {
+		return Decode(data, d)
+	}
+	if err := decodeLimit(data, d, MaxCertificateDispatchBytes); err != nil {
+		return err
+	}
+	if d.Operation != CertificateSyncOperation {
+		return errors.New("message too large")
+	}
+	return nil
 }

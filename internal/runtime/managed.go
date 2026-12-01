@@ -636,13 +636,7 @@ func (m *Managed) healthy(ctx context.Context, c v1.EngineCommand) error {
 			if !s.Enabled {
 				continue
 			}
-			host := s.ListenHost
-			if host == "0.0.0.0" {
-				host = "127.0.0.1"
-			}
-			if host == "::" {
-				host = "::1"
-			}
+			host := localProbeHost(s.ListenHost)
 			if v1.IsQUICInbound(s.Protocol) {
 				if err := checkQUIC(ctx, host, s); err != nil {
 					good = false

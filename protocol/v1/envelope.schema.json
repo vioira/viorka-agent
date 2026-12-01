@@ -68,7 +68,8 @@
           "items": {
             "type": "string"
           },
-          "maxItems": 32
+          "maxItems": 32,
+          "description": "engine.certificate.v1 declares support for certificate.sync, certificate.inspect and versioned panel certificates."
         },
         "os": {
           "type": "string"
@@ -116,6 +117,9 @@
           "maxLength": 128
         },
         "reality_probe": {
+          "type": "boolean"
+        },
+        "certificate_management": {
           "type": "boolean"
         }
       },
@@ -188,6 +192,12 @@
         },
         "update_delivery": {
           "$ref": "#/$defs/UpdateDelivery"
+        },
+        "certificate_sync": {
+          "$ref": "#/$defs/CertificateSyncCommand"
+        },
+        "certificate_inspect": {
+          "$ref": "#/$defs/CertificateInspectCommand"
         }
       },
       "required": [
@@ -291,6 +301,130 @@
               "agent_update"
             ]
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "operation": {
+                "const": "certificate.sync"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "certificate_sync",
+              "attempt"
+            ],
+            "properties": {
+              "attempt": {
+                "minimum": 1
+              },
+              "resource_kind": {
+                "const": "certificate"
+              },
+              "resource_id": {
+                "pattern": "^cert_[A-Za-z0-9_-]{1,59}$"
+              }
+            },
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "engine"
+                  ]
+                },
+                {
+                  "required": [
+                    "agent_update"
+                  ]
+                },
+                {
+                  "required": [
+                    "update_delivery"
+                  ]
+                },
+                {
+                  "required": [
+                    "traffic_calibration"
+                  ]
+                },
+                {
+                  "required": [
+                    "config_sha256"
+                  ]
+                }
+              ]
+            }
+          },
+          "else": {
+            "not": {
+              "required": [
+                "certificate_sync"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "operation": {
+                "const": "certificate.inspect"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "certificate_inspect",
+              "attempt"
+            ],
+            "properties": {
+              "attempt": {
+                "minimum": 1
+              },
+              "resource_kind": {
+                "const": "certificate"
+              },
+              "resource_id": {
+                "pattern": "^cert_[A-Za-z0-9_-]{1,59}$"
+              }
+            },
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "engine"
+                  ]
+                },
+                {
+                  "required": [
+                    "agent_update"
+                  ]
+                },
+                {
+                  "required": [
+                    "update_delivery"
+                  ]
+                },
+                {
+                  "required": [
+                    "traffic_calibration"
+                  ]
+                },
+                {
+                  "required": [
+                    "config_sha256"
+                  ]
+                }
+              ]
+            }
+          },
+          "else": {
+            "not": {
+              "required": [
+                "certificate_inspect"
+              ]
+            }
+          }
         }
       ]
     },
@@ -351,6 +485,12 @@
         },
         "update_diagnostic": {
           "$ref": "#/$defs/UpdateDiagnostic"
+        },
+        "certificate_sync_result": {
+          "$ref": "#/$defs/CertificateSyncResult"
+        },
+        "certificate_inspect_result": {
+          "$ref": "#/$defs/CertificateInspectResult"
         }
       },
       "required": [
@@ -416,6 +556,121 @@
               "state": {
                 "const": "failed"
               }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "certificate_sync_result"
+            ]
+          },
+          "then": {
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "succeeded",
+                  "failed",
+                  "rolled_back"
+                ]
+              }
+            },
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "certificate_inspect_result"
+                  ]
+                },
+                {
+                  "required": [
+                    "engine"
+                  ]
+                },
+                {
+                  "required": [
+                    "agent_update"
+                  ]
+                },
+                {
+                  "required": [
+                    "inspection"
+                  ]
+                },
+                {
+                  "required": [
+                    "traffic_before"
+                  ]
+                },
+                {
+                  "required": [
+                    "traffic_calibration"
+                  ]
+                },
+                {
+                  "required": [
+                    "update_diagnostic"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "certificate_inspect_result"
+            ]
+          },
+          "then": {
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "succeeded",
+                  "failed"
+                ]
+              }
+            },
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "certificate_sync_result"
+                  ]
+                },
+                {
+                  "required": [
+                    "engine"
+                  ]
+                },
+                {
+                  "required": [
+                    "agent_update"
+                  ]
+                },
+                {
+                  "required": [
+                    "inspection"
+                  ]
+                },
+                {
+                  "required": [
+                    "traffic_before"
+                  ]
+                },
+                {
+                  "required": [
+                    "traffic_calibration"
+                  ]
+                },
+                {
+                  "required": [
+                    "update_diagnostic"
+                  ]
+                }
+              ]
             }
           }
         }
@@ -1565,6 +1820,22 @@
         "certificate_id": {
           "type": "string",
           "pattern": "^[a-zA-Z0-9_-]{1,64}$"
+        },
+        "certificate_source": {
+          "type": "string",
+          "enum": [
+            "local",
+            "panel"
+          ]
+        },
+        "certificate_version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "certificate_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
         }
       },
       "allOf": [
@@ -1694,6 +1965,68 @@
                 {
                   "required": [
                     "certificate_id"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "certificate_source"
+            ]
+          },
+          "then": {
+            "required": [
+              "protocol",
+              "certificate_id"
+            ],
+            "properties": {
+              "protocol": {
+                "type": "string",
+                "enum": [
+                  "hysteria2",
+                  "tuic"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "certificate_source"
+            ],
+            "properties": {
+              "certificate_source": {
+                "const": "panel"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "certificate_version",
+              "certificate_sha256"
+            ],
+            "properties": {
+              "certificate_id": {
+                "type": "string",
+                "pattern": "^cert_[A-Za-z0-9_-]{1,59}$"
+              }
+            }
+          },
+          "else": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "certificate_version"
+                  ]
+                },
+                {
+                  "required": [
+                    "certificate_sha256"
                   ]
                 }
               ]
@@ -2675,6 +3008,464 @@
         "average_ms",
         "names",
         "failure"
+      ]
+    },
+    "CertificateEngineTarget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "enum": [
+            "sing-box",
+            "xray"
+          ]
+        },
+        "expected_revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "run_intent": {
+          "type": "string",
+          "enum": [
+            "running",
+            "stopped"
+          ]
+        },
+        "service_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$"
+          },
+          "minItems": 1,
+          "maxItems": 32,
+          "uniqueItems": true
+        },
+        "engine_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        }
+      },
+      "required": [
+        "name",
+        "expected_revision",
+        "run_intent",
+        "service_ids",
+        "engine_id"
+      ]
+    },
+    "CertificateSyncCommand": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "certificate_id": {
+          "type": "string",
+          "pattern": "^cert_[A-Za-z0-9_-]{1,59}$"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "leaf_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "fullchain_pem": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 65536
+        },
+        "privkey_pem": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16384
+        },
+        "revoked_versions": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "minItems": 0,
+          "maxItems": 1024,
+          "uniqueItems": true
+        },
+        "engines": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CertificateEngineTarget"
+          },
+          "minItems": 0,
+          "maxItems": 2,
+          "description": "An empty list stages material before its first engine publication."
+        }
+      },
+      "required": [
+        "certificate_id",
+        "version",
+        "leaf_sha256",
+        "fullchain_pem",
+        "privkey_pem",
+        "engines"
+      ]
+    },
+    "CertificateSyncServiceResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "service_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        },
+        "sni": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 253
+        },
+        "handshake_verified": {
+          "type": "boolean"
+        },
+        "observed_leaf_sha256": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{64})?$"
+        },
+        "error_code": {
+          "type": "string",
+          "enum": [
+            "",
+            "cert_invalid_payload",
+            "cert_io_failed",
+            "cert_revision_mismatch",
+            "cert_engine_busy",
+            "cert_apply_failed",
+            "cert_handshake_mismatch",
+            "cert_rollback_failed",
+            "cert_result_unknown"
+          ]
+        }
+      },
+      "required": [
+        "service_id",
+        "sni",
+        "handshake_verified",
+        "observed_leaf_sha256",
+        "error_code"
+      ]
+    },
+    "CertificateSyncEngineResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "enum": [
+            "sing-box",
+            "xray"
+          ]
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "running",
+            "stopped",
+            "degraded",
+            "unknown"
+          ]
+        },
+        "applied": {
+          "type": "boolean"
+        },
+        "rolled_back": {
+          "type": "boolean"
+        },
+        "error_code": {
+          "type": "string",
+          "enum": [
+            "",
+            "cert_invalid_payload",
+            "cert_io_failed",
+            "cert_revision_mismatch",
+            "cert_engine_busy",
+            "cert_apply_failed",
+            "cert_handshake_mismatch",
+            "cert_rollback_failed",
+            "cert_result_unknown"
+          ]
+        },
+        "services": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CertificateSyncServiceResult"
+          },
+          "minItems": 0,
+          "maxItems": 32
+        },
+        "engine_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        }
+      },
+      "required": [
+        "name",
+        "revision",
+        "status",
+        "applied",
+        "rolled_back",
+        "error_code",
+        "services",
+        "engine_id"
+      ]
+    },
+    "CertificateSyncResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "certificate_id": {
+          "type": "string",
+          "pattern": "^cert_[A-Za-z0-9_-]{1,59}$"
+        },
+        "staged_version": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "active_version": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "observed_leaf_sha256": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{64})?$"
+        },
+        "rolled_back": {
+          "type": "boolean"
+        },
+        "error_code": {
+          "type": "string",
+          "enum": [
+            "",
+            "cert_invalid_payload",
+            "cert_io_failed",
+            "cert_revision_mismatch",
+            "cert_engine_busy",
+            "cert_apply_failed",
+            "cert_handshake_mismatch",
+            "cert_rollback_failed",
+            "cert_result_unknown"
+          ]
+        },
+        "engines": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CertificateSyncEngineResult"
+          },
+          "minItems": 0,
+          "maxItems": 2
+        }
+      },
+      "required": [
+        "certificate_id",
+        "staged_version",
+        "active_version",
+        "observed_leaf_sha256",
+        "rolled_back",
+        "error_code",
+        "engines"
+      ]
+    },
+    "CertificateInspectCommand": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "certificate_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^cert_[A-Za-z0-9_-]{1,59}$"
+          },
+          "minItems": 1,
+          "maxItems": 1,
+          "uniqueItems": true
+        },
+        "probe_handshakes": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "certificate_ids",
+        "probe_handshakes"
+      ]
+    },
+    "CertificateInspectService": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "service_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        },
+        "configured_version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "sni": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 253
+        },
+        "observed_leaf_sha256": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-f]{64})?$"
+        },
+        "handshake_verified": {
+          "type": "boolean"
+        },
+        "configured_leaf_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "service_id",
+        "configured_version",
+        "sni",
+        "observed_leaf_sha256",
+        "handshake_verified"
+      ]
+    },
+    "CertificateInspectEngine": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "enum": [
+            "sing-box",
+            "xray"
+          ]
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "running",
+            "stopped",
+            "degraded",
+            "unknown"
+          ]
+        },
+        "services": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CertificateInspectService"
+          },
+          "minItems": 0,
+          "maxItems": 32
+        },
+        "engine_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        }
+      },
+      "required": [
+        "name",
+        "revision",
+        "status",
+        "services",
+        "engine_id"
+      ]
+    },
+    "CertificateInspection": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "certificate_id": {
+          "type": "string",
+          "pattern": "^cert_[A-Za-z0-9_-]{1,59}$"
+        },
+        "staged_versions": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "minItems": 0,
+          "maxItems": 64,
+          "uniqueItems": true
+        },
+        "engines": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CertificateInspectEngine"
+          },
+          "minItems": 0,
+          "maxItems": 2
+        },
+        "staged_materials": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/$defs/CertificateStagedMaterial"
+          }
+        }
+      },
+      "required": [
+        "certificate_id",
+        "staged_versions",
+        "engines",
+        "staged_materials"
+      ]
+    },
+    "CertificateInspectResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "certificates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CertificateInspection"
+          },
+          "minItems": 0,
+          "maxItems": 64
+        }
+      },
+      "required": [
+        "certificates"
+      ]
+    },
+    "CertificateStagedMaterial": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "leaf_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "version",
+        "leaf_sha256"
       ]
     }
   }

@@ -30,6 +30,11 @@ func (m *Managed) RecoverySnapshots(ctx context.Context) ([]*v1.EngineRecovery, 
 }
 
 func (m *Managed) recoverySnapshot(ctx context.Context, name string) (*v1.EngineRecovery, string) {
+	return m.observeManaged(ctx, name, true)
+}
+
+// Rotation verifies ownership and the published files even when the previous certificate has expired.
+func (m *Managed) observeManaged(ctx context.Context, name string, checkHealth bool) (*v1.EngineRecovery, string) {
 	if ctx.Err() != nil {
 		return nil, "deadline_exceeded"
 	}
@@ -128,7 +133,7 @@ func (m *Managed) recoverySnapshot(ctx context.Context, name string) (*v1.Engine
 				return nil, "engine_config_unavailable"
 			}
 		}
-		if snapshot.Status == "running" && m.healthy(ctx, command) != nil {
+		if checkHealth && snapshot.Status == "running" && m.healthy(ctx, command) != nil {
 			return nil, "engine_result_unknown"
 		}
 		if err := m.loadEndpointBackup(snapshot); err != nil {
