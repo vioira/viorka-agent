@@ -9,6 +9,7 @@ import (
 
 	"github.com/vioira/viorka-agent/internal/collector"
 	"github.com/vioira/viorka-agent/internal/config"
+	managed "github.com/vioira/viorka-agent/internal/runtime"
 	"github.com/vioira/viorka-agent/internal/state"
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
@@ -34,7 +35,7 @@ type telemetrySources struct {
 
 // Production sources are instantiated once per Agent run. Reconnecting or
 // changing cadence never reconstructs CPU/network/disk/traffic baselines.
-func newTelemetrySources(cfg config.Local, store *state.Store, id state.Identity, logger *slog.Logger, resources, probeEnabled, slowUptime func() bool, addresses *collector.PublicIPs) (telemetrySources, error) {
+func newTelemetrySources(cfg config.Local, store *state.Store, id state.Identity, logger *slog.Logger, serviceActivity, resources, probeEnabled, slowUptime func() bool, addresses *collector.PublicIPs) (telemetrySources, error) {
 	fast, err := collector.NewTelemetryFast(cfg.NetworkFilter)
 	if err != nil {
 		return telemetrySources{}, err
@@ -46,6 +47,7 @@ func newTelemetrySources(cfg config.Local, store *state.Store, id state.Identity
 		return telemetrySources{}, fmt.Errorf("open traffic ledger: %w", ledgerErr)
 	}
 	fast.SetTrafficLedger(ledger)
+	engines := managed.NewManaged(logger)
 	full, ip := collector.NewTelemetryFull(), collector.NewTelemetryPublicIP(addresses)
 	probes := collector.NewTCPProbes(cfg.TCPProbe, cfg.DNSFallbackServers, logger)
 	return telemetrySources{
@@ -86,6 +88,9 @@ func newTelemetrySources(cfg config.Local, store *state.Store, id state.Identity
 			value, err := full.SampleWithResources(ctx, at, resources())
 			if err == nil {
 				value.TcpProbes = snapshot
+				if serviceActivity() {
+					value.ServiceActivity = engines.ServiceActivity(ctx)
+				}
 			}
 			return value, err
 		},

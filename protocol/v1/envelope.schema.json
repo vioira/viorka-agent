@@ -1225,6 +1225,13 @@
         },
         "resources": {
           "$ref": "#/$defs/TelemetryResources"
+        },
+        "service_activity": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TelemetryEngineServiceActivity"
+          },
+          "maxItems": 96
         }
       },
       "required": [
@@ -1644,6 +1651,10 @@
         "resources": {
           "type": "boolean",
           "description": "Enables node.resources.v1 for this session."
+        },
+        "service_activity": {
+          "type": "boolean",
+          "description": "Enables engine.service.activity.v1 for this telemetry session."
         }
       },
       "required": [
@@ -3586,6 +3597,91 @@
       "required": [
         "scope",
         "current"
+      ]
+    },
+    "TelemetryEngineServiceActivity": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "engine_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$"
+        },
+        "service_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "peer_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1048576
+        },
+        "peers": {
+          "type": "array",
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 45
+          }
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        },
+        "counter_epoch": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{32}$"
+        }
+      },
+      "required": [
+        "engine_id",
+        "service_id",
+        "revision"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "bytes"
+            ]
+          },
+          "then": {
+            "required": [
+              "counter_epoch"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "counter_epoch"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "peers"
+            ]
+          },
+          "then": {
+            "required": [
+              "peer_count"
+            ]
+          }
+        }
       ]
     }
   }

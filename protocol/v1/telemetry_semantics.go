@@ -146,6 +146,9 @@ func validFast(f *TelemetryFast, slowUptime bool) bool {
 	return allCounters(t.RXBytes, t.TXBytes)
 }
 func validFull(f *TelemetryFull) bool {
+	if !validServiceActivity(f.ServiceActivity) {
+		return false
+	}
 	unsupported := slices.Contains(f.Errors, "unsupported_platform")
 	failed := func(code string) bool { return unsupported || slices.Contains(f.Errors, code) }
 	if failed("load_unavailable") {

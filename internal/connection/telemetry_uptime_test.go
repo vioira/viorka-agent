@@ -85,11 +85,22 @@ func TestSlowWorkerCadenceSurvivesRealtime(t *testing.T) {
 
 func TestResourceBudgetReplayDowngrade(t *testing.T) {
 	s := telemetrySample{kind: 1, resources: true, raw: []byte(`{"sequence":1,"resources":{"agent_rss_bytes":16}}`)}
-	if err := s.adaptCapabilities(true, true, true, false); err != nil {
+	if err := s.adaptCapabilities(true, true, true, false, false); err != nil {
 		t.Fatal(err)
 	}
 	var full v1.TelemetryFull
 	if err := json.Unmarshal(s.raw, &full); err != nil || full.Resources != nil || full.Sequence != 1 {
 		t.Fatal(string(s.raw), err)
+	}
+}
+
+func TestServiceActivityReplayDowngrade(t *testing.T) {
+	sample := telemetrySample{kind: 1, raw: []byte(`{"sequence":1,"service_activity":[{"engine_id":"engine","service_id":"svc","revision":1,"peer_count":1,"peers":["192.0.2.1"]}]}`)}
+	if err := sample.adaptCapabilities(true, true, true, true, false); err != nil {
+		t.Fatal(err)
+	}
+	var full v1.TelemetryFull
+	if err := json.Unmarshal(sample.raw, &full); err != nil || full.Sequence != 1 || len(full.ServiceActivity) != 0 {
+		t.Fatal("service activity remained after downgrade", err)
 	}
 }

@@ -75,3 +75,9 @@ Agent 仅实现 **Telemetry v3**（`node.telemetry.v3`），已移除旧版 v1/v
 ### Linux 资源额度
 
 协商 `node.resources.v1` 后，完整采样组附带本进程 RSS，以及 cgroup v2 可见层级的内存和 PID 额度。按控制器分别选择最小的有限上限，配对读取该组的 `current`；服务限额更严时同时保留可见节点额度。PID 用量包含线程。未委派、不可读及 cgroup v1 环境允许省略相应字段。系统内存仍来自 procfs。旧 Panel 收到的采样及缓冲重传均沿用原有格式。
+
+## 托管服务的连接与流量
+
+协商 `engine.service.activity.v1` 后，Agent 在 Telemetry v3 的 full 采样中上报托管服务的本地应用修订、服务 ID 和可用的观测值。TCP 连接按托管进程打开的 socket inode、监听地址和端口归属，仅统计采样时处于 ESTABLISHED 状态的连接。每个服务最多附带 16 个去重后的来源 IP，全节点每次最多 240 个 IP。NAT 或前置中转后的地址是节点直接看到的对端地址。QUIC/UDP 不提供 TCP 在线数。没有观测值时，字段留空。
+
+Agent 使用 Linux nftables 的 `inet viorka_service_accounting` 表对保留的监听地址、传输协议和端口计数。两条链分别统计入站和出站 IP 层字节，包括协议开销及探测流量。节点需要支持 nf_tables 并允许 Agent 使用 CAP_NET_ADMIN。规则经 netlink 原子下发，仅匹配和计数。计数跨 Agent 重启持续，服务端口变化、计数规则删除或节点重启将生成新的计数周期标识。缺少内核能力或计数表异常时，Agent 仍可发送已取得的 TCP 连接观测。

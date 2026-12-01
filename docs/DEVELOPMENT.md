@@ -55,6 +55,13 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o dist/viorka-agent-li
   ```bash
   VIORKA_TEST_SINGBOX=/path/to/sing-box go test ./internal/runtime -run TestSingboxNative -v
   ```
+- **在临时 Linux 网络命名空间验收托管端口计量及 TCP 对端识别**（需允许 user/network namespaces、提供 `ip` 命令）：
+  ```bash
+  meter_test_dir=$(mktemp -d)
+  mkdir "$meter_test_dir/realm"
+  go test -c -o "$meter_test_dir/realm/realm" ./internal/runtime
+  VIORKA_PARENT_NET_NS="$(readlink /proc/self/ns/net)" VIORKA_TEST_NETFILTER_NS=1 unshare -Urn sh -c 'ip link set lo up && exec "$1" -test.v -test.run TestServiceCountersInPrivateNetwork' sh "$meter_test_dir/realm/realm"
+  ```
 - **与 Panel 仓库联动真实进程测试**（先构建本仓库二进制，再在相邻 `../viorka` 仓库执行）：
   ```bash
   go build -o /tmp/viorka-agent ./cmd/viorka-agent
