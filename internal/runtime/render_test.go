@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 	"io"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -131,6 +132,60 @@ func TestShadowsocksInboundRender(t *testing.T) {
 		}
 		if settings["network"] != "tcp" || settings["method"] != c.Services[1].Method || settings["password"] != c.Services[1].Password {
 			t.Fatal("wrong SS settings")
+		}
+	}
+}
+
+func TestPlainProxyInboundRender(t *testing.T) {
+	for _, engine := range []string{"sing-box", "xray"} {
+		for _, protocol := range []string{"socks5", "http"} {
+			t.Run(engine+"/"+protocol, func(t *testing.T) {
+				c := renderCommand(t, engine)
+				s := &v1.EngineService{
+					ID: "in", Name: "Local proxy", Enabled: true, Protocol: protocol,
+					ListenHost: "127.0.0.1", ListenPort: 1080, Username: "app", Password: "local-pass",
+				}
+				c.Services = append(c.Services, s)
+				raw, err := Render(c)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var doc struct {
+					Inbounds []map[string]any
+					Route    struct{ Rules []map[string]any }
+				}
+				if err := json.Unmarshal(raw, &doc); err != nil || len(doc.Inbounds) != 2 {
+					t.Fatal("expected both services", err)
+				}
+				in := doc.Inbounds[1]
+				native := protocol
+				if protocol == "socks5" {
+					native = "socks"
+				}
+				if in["tag"] != s.ID || in["listen"] != s.ListenHost || in["tls"] != nil || in["streamSettings"] != nil {
+					t.Fatal("unexpected listener or TLS options")
+				}
+				if engine == "sing-box" {
+					users := []any{map[string]any{"username": s.Username, "password": s.Password}}
+					if in["type"] != native || in["listen_port"] != float64(s.ListenPort) || !reflect.DeepEqual(in["users"], users) {
+						t.Fatal("incorrect sing-box inbound")
+					}
+					if protocol == "socks5" {
+						reject := map[string]any{"action": "reject", "inbound": []any{s.ID}, "network": "udp"}
+						if len(doc.Route.Rules) == 0 || !reflect.DeepEqual(doc.Route.Rules[0], reject) {
+							t.Fatal("missing scoped UDP rejection before user routing")
+						}
+					}
+				} else {
+					settings := map[string]any{"accounts": []any{map[string]any{"user": s.Username, "pass": s.Password}}}
+					if protocol == "socks5" {
+						settings["auth"], settings["udp"] = "password", false
+					}
+					if in["protocol"] != native || in["port"] != float64(s.ListenPort) || !reflect.DeepEqual(in["settings"], settings) {
+						t.Fatal("incorrect Xray inbound")
+					}
+				}
+			})
 		}
 	}
 }

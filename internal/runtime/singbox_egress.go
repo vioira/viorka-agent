@@ -92,11 +92,20 @@ func singboxEgress(c v1.EngineCommand) map[string]any {
 	rules := []any{}
 	enabled := map[string]bool{}
 	tags := []string{}
+	var socksInbounds []string
 	for _, s := range c.Services {
 		if s.Enabled {
 			tags = append(tags, s.ID)
 			enabled[s.ID] = true
+			if s.Protocol == "socks5" {
+				socksInbounds = append(socksInbounds, s.ID)
+			}
 		}
+	}
+	// sing-box also accepts UDP ASSOCIATE on a SOCKS listener. Keep these
+	// TCP-only services from forwarding datagrams through user routing rules.
+	if len(socksInbounds) > 0 {
+		rules = append(rules, map[string]any{"inbound": socksInbounds, "network": "udp", "action": "reject"})
 	}
 	if len(tags) > 0 && (c.Routing == nil || c.Routing.Sniff) {
 		rules = append(rules, map[string]any{"inbound": tags, "action": "sniff", "timeout": "300ms"})

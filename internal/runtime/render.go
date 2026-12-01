@@ -32,6 +32,8 @@ func Render(c v1.EngineCommand) ([]byte, error) {
 		}
 		if v1.IsQUICInbound(s.Protocol) {
 			inbounds = append(inbounds, quicInbound(c.Name, s))
+		} else if v1.IsPlainProxyInbound(s.Protocol) {
+			inbounds = append(inbounds, plainProxyInbound(c.Name, s))
 		} else if s.Protocol == "shadowsocks" {
 			if c.Name == "sing-box" {
 				inbounds = append(inbounds, map[string]any{"type": s.Protocol, "tag": s.ID, "listen": s.ListenHost, "listen_port": s.ListenPort, "network": "tcp", "method": s.Method, "password": s.Password})
@@ -51,4 +53,25 @@ func Render(c v1.EngineCommand) ([]byte, error) {
 		return json.Marshal(config)
 	}
 	return json.Marshal(map[string]any{"log": map[string]any{"access": "none", "error": "none", "loglevel": "none"}, "inbounds": inbounds, "outbounds": []any{map[string]any{"protocol": "freedom", "tag": "direct"}}})
+}
+
+func plainProxyInbound(engine string, s *v1.EngineService) map[string]any {
+	protocol := s.Protocol
+	if protocol == "socks5" {
+		protocol = "socks"
+	}
+	if engine == "sing-box" {
+		return map[string]any{
+			"type": protocol, "tag": s.ID, "listen": s.ListenHost, "listen_port": s.ListenPort,
+			"users": []any{map[string]string{"username": s.Username, "password": s.Password}},
+		}
+	}
+	settings := map[string]any{"accounts": []any{map[string]string{"user": s.Username, "pass": s.Password}}}
+	if protocol == "socks" {
+		settings["auth"] = "password"
+		settings["udp"] = false
+	}
+	return map[string]any{
+		"protocol": protocol, "tag": s.ID, "listen": s.ListenHost, "port": s.ListenPort, "settings": settings,
+	}
 }

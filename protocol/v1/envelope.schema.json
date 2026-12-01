@@ -1823,7 +1823,9 @@
           "enum": [
             "shadowsocks",
             "hysteria2",
-            "tuic"
+            "tuic",
+            "socks5",
+            "http"
           ]
         },
         "method": {
@@ -1854,6 +1856,14 @@
         "certificate_sha256": {
           "type": "string",
           "pattern": "^[0-9a-f]{64}$"
+        },
+        "username": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "not": {
+            "pattern": "[^!-~]|:"
+          }
         }
       },
       "allOf": [
@@ -1861,7 +1871,16 @@
           "if": {
             "required": [
               "protocol"
-            ]
+            ],
+            "properties": {
+              "protocol": {
+                "enum": [
+                  "shadowsocks",
+                  "hysteria2",
+                  "tuic"
+                ]
+              }
+            }
           },
           "then": {
             "if": {
@@ -1961,8 +1980,17 @@
                 }
               }
             }
+          }
+        },
+        {
+          "if": {
+            "not": {
+              "required": [
+                "protocol"
+              ]
+            }
           },
-          "else": {
+          "then": {
             "properties": {
               "target_port": {
                 "minimum": 1
@@ -1986,6 +2014,60 @@
                   ]
                 }
               ]
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "protocol"
+            ],
+            "properties": {
+              "protocol": {
+                "enum": [
+                  "socks5",
+                  "http"
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "username",
+              "password"
+            ],
+            "properties": {
+              "target_host": {
+                "const": ""
+              },
+              "server_name": {
+                "const": ""
+              },
+              "private_key": {
+                "const": ""
+              },
+              "uuid": {
+                "const": ""
+              },
+              "target_port": {
+                "const": 0
+              },
+              "short_ids": {
+                "maxItems": 0
+              },
+              "password": {
+                "maxLength": 255,
+                "not": {
+                  "pattern": "[^!-~]"
+                }
+              },
+              "method": false,
+              "certificate_id": false
+            }
+          },
+          "else": {
+            "properties": {
+              "username": false
             }
           }
         },

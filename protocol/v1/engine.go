@@ -46,6 +46,19 @@ func InboundNetwork(protocol string) string {
 
 var tuicUUID = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
+const SOCKS5InboundCapability = "engine.inbound.socks5.v1"
+const HTTPInboundCapability = "engine.inbound.http.v1"
+
+func IsPlainProxyInbound(protocol string) bool { return protocol == "socks5" || protocol == "http" }
+
+// The SOCKS5 username/password subnegotiation uses one-octet lengths, and
+// HTTP Basic uses a colon to separate the username from the password.
+var plainProxyCredential = regexp.MustCompile(`^[!-~]{1,255}$`)
+
+func validPlainProxyCredentials(s *EngineService) bool {
+	return plainProxyCredential.MatchString(s.Username) && !strings.Contains(s.Username, ":") && plainProxyCredential.MatchString(s.Password)
+}
+
 const ShadowsocksInboundCapability = "engine.inbound.shadowsocks.v1"
 
 const ShadowsocksOutboundCapability = "engine.outbound.shadowsocks.v1"
@@ -111,6 +124,17 @@ func (c EngineCommand) Validate(operation string) error {
 			}
 		}
 		if !s.validCertificateReference() {
+			return bad
+		}
+		if IsPlainProxyInbound(s.Protocol) {
+			if c.Name == "realm" || !validPlainProxyCredentials(s) ||
+				s.Method != "" || s.CertificateID != "" || s.TargetHost != "" || s.TargetPort != 0 ||
+				s.ServerName != "" || s.PrivateKey != "" || s.Uuid != "" || len(s.ShortIds) != 0 {
+				return bad
+			}
+			continue
+		}
+		if s.Username != "" {
 			return bad
 		}
 		if IsQUICInbound(s.Protocol) {

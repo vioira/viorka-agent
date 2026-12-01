@@ -60,18 +60,20 @@ Agent 在受支持的 Linux 节点上通过 `internal/runtime`（`Managed` 实�
 - **`sing-box`（`conf.d` 分文件目录）**：
   - `00-base.json`：warn 级别日志、时间戳与 `direct` 出站。
   - `00-egress.json`：本地 DNS（`sb-egress-dns`）、默认直连出站（`sb-egress-direct`）、共享出口、300ms 域名嗅探（可关闭）与分流规则。
-  - `01-<service_id>.json`：每个启用服务一个 Shadowsocks TCP 或 VLESS（`xtls-rprx-vision`）+ REALITY（1–8 个偶数位十六进制 `short_ids`）入站。
+  - `01-<service_id>.json`：每个启用服务独立渲染入站，支持明文 SOCKS5 和 HTTP 代理、Hysteria2、TUIC v5、Shadowsocks TCP 或 VLESS（`xtls-rprx-vision`）+ REALITY（1–8 个偶数位十六进制 `short_ids`）入站。
   - 共享出口支持：`direct`、**Shadowsocks**（`aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305` 及 SS2022 `2022-blake3-*` Base64 PSK，需同时协商 `engine.outbound.shadowsocks.v1`）、**SOCKS5**（无 TLS）、**HTTP CONNECT**（可选 TLS，禁止作为 `final`，且规则须限定 `network: ["tcp"]`）、**VLESS**（普通 TCP 或 TLS+uTLS+REALITY）。
   - 分流规则：同字段多值为 OR，跨字段使用 `logical: and`；支持 `inbound`、`domain`、`domain_suffix`、`ip_cidr`、`port`、`port_range`、`network`、`geoip`、`geosite` 及 `reject` 动作。`geoip: "private"` 渲染原生 `ip_is_private`，其余 GeoIP/GeoSite 代码引用固定提交的 SagerNet 二进制 `.srs` rule-set（最多 128 个，经 `sb-egress-direct` 拉取）。
   - 通过受控相对符号链接 `conf.d -> .conf-*` 原子切换整组配置，先执行 `sing-box check -C <stage>` 通过后再切换。
 - **`xray`（单文件 `config.json`）**：
-  - 支持 Shadowsocks TCP 或 VLESS（`xtls-rprx-vision`、`network: "raw"`）+ REALITY 入站与固定 `freedom` 直连出站；使用 `xray run -test -c <staging>` 校验。
+  - 支持明文 SOCKS5 和 HTTP 代理、Hysteria2、Shadowsocks TCP 或 VLESS（`xtls-rprx-vision`、`network: "raw"`）+ REALITY 入站与固定 `freedom` 直连出站；使用 `xray run -test -c <staging>` 校验。
 - **`realm`（单文件 `config.toml`）**：
   - 仅 TCP 转发（`no_tcp = false`、`use_udp = false`、`[log] level = "off"`）；Realm 2.9.6 无原生配置检查参数，使用严格渲染一致性核对加启动后端口健康检查。
 
+SOCKS5 与 HTTP 入口分别要求协商 `engine.inbound.socks5.v1` 和 `engine.inbound.http.v1`。客户端用服务独立的用户名、密码认证。受信任内网的程序可用 SOCKS5 建立 TCP 连接，或用 HTTP 代理发送请求和建立 CONNECT 隧道。
+
 ### 4.2 预检、健康检查与回滚
 
-1. **应用前预检（`preflight.go`）**：检查启用服务 TCP 监听端口是否冲突（跳过当前运行中同引擎已占用的 `(host, port)`）；SS 入站完成端口检查后即可进入原生配置校验。对有握手或转发目标的服务，DNS 解析目标地址（5 秒）并拒绝指向本机相同端口的自循环；直连探测目标可达性（3 秒：Realm 执行 TCP 拨号，可通过 `allow_unreachable` 显式豁免；sing-box/Xray 执行 TLS 1.3 握手）。
+1. **应用前预检（`preflight.go`）**：检查启用服务 TCP 监听端口是否冲突（跳过当前运行中同引擎已占用的 `(host, port)`）；SOCKS5、HTTP 和 SS 入站完成端口检查后即可进入原生配置校验。对有握手或转发目标的服务，DNS 解析目标地址（5 秒）并拒绝指向本机相同端口的自循环；直连探测目标可达性（3 秒：Realm 执行 TCP 拨号，可通过 `allow_unreachable` 显式豁免；sing-box/Xray 执行 TLS 1.3 握手）。
 2. **服务模板**：
    - systemd：`/etc/systemd/system/viorka-engine-<name>.service`（`0644`），含 `# Managed exclusively by Viorka Agent` 标记、`NoNewPrivileges=true`、`UMask=0077`、`LimitNOFILE=65536`、`Restart=on-failure`（10s 间隔、120s 最多 3 次）、日志输出 `/dev/null`。
    - OpenRC：`/etc/init.d/viorka-engine-<name>`（`0755`），基于 `supervise-daemon`，同样配置 10s/3 次/120s 崩溃恢复、`umask=0077` 与 `/dev/null` 输出。

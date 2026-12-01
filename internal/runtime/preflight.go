@@ -56,7 +56,7 @@ func preflight(ctx context.Context, c, old v1.EngineCommand, running bool) error
 			}
 			continue
 		}
-		if s.Protocol == "shadowsocks" {
+		if s.Protocol == "shadowsocks" || v1.IsPlainProxyInbound(s.Protocol) {
 			continue
 		}
 		check, cancel := context.WithTimeout(ctx, 5*time.Second)

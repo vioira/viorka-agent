@@ -359,7 +359,11 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		if c.telemetryEnabled {
 			capabilities = append(capabilities, v1.EngineServiceActivityCapability)
 		}
-		capabilities = append(capabilities, v1.EngineCapability, v1.EngineEndpointsCapability, v1.EngineRecoveryCapability, v1.ShadowsocksOutboundCapability, v1.ShadowsocksInboundCapability, v1.RelayProbeCapability)
+		capabilities = append(capabilities,
+			v1.EngineCapability, v1.EngineEndpointsCapability, v1.EngineRecoveryCapability,
+			v1.ShadowsocksOutboundCapability, v1.ShadowsocksInboundCapability,
+			v1.SOCKS5InboundCapability, v1.HTTPInboundCapability, v1.RelayProbeCapability,
+		)
 	}
 	if c.telemetryEnabled {
 		capabilities = append(capabilities, v1.TrafficCapability, v1.DailyTrafficCapability)
