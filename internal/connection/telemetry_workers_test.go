@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"github.com/vioira/viorka-agent/internal/collector"
 	"github.com/vioira/viorka-agent/internal/config"
 	"github.com/vioira/viorka-agent/internal/state"
 	"os"
@@ -159,7 +160,7 @@ func TestTelemetrySourcesPreserveCorruptTraffic(t *testing.T) {
 	if err = os.WriteFile(path, original, 0600); err != nil {
 		t.Fatal(err)
 	}
-	sources, err := newTelemetrySources(config.Local{}, store, state.Identity{PanelURL: "https://panel.test", NodeID: "node-test"}, nil, func() bool { return false }, func() bool { return false })
+	sources, err := newTelemetrySources(config.Local{}, store, state.Identity{PanelURL: "https://panel.test", NodeID: "node-test"}, nil, func() bool { return false }, func() bool { return false }, func() bool { return false }, collector.NewPublicIPs())
 	if err != nil {
 		t.Fatal("corrupt traffic disabled all collection", err)
 	}

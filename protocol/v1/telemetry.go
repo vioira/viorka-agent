@@ -12,6 +12,7 @@ import (
 // Neither peer advertises it until storage, transport and scheduling are ready.
 const TelemetryCapability = "node.telemetry.v3"
 const TelemetryActivationCapability = "node.telemetry.activation.v1"
+const ResourceCapability = "node.resources.v1"
 const SlowUptimeCapability = "node.uptime.slow.v1"
 const TCPProbeCapability = "node.tcp_probe.v2"
 const TCPProbeSettingsCapability = "node.tcp_probe.settings.v2"

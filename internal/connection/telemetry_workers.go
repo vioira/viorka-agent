@@ -34,7 +34,7 @@ type telemetrySources struct {
 
 // Production sources are instantiated once per Agent run. Reconnecting or
 // changing cadence never reconstructs CPU/network/disk/traffic baselines.
-func newTelemetrySources(cfg config.Local, store *state.Store, id state.Identity, logger *slog.Logger, probeEnabled, slowUptime func() bool) (telemetrySources, error) {
+func newTelemetrySources(cfg config.Local, store *state.Store, id state.Identity, logger *slog.Logger, resources, probeEnabled, slowUptime func() bool, addresses *collector.PublicIPs) (telemetrySources, error) {
 	fast, err := collector.NewTelemetryFast(cfg.NetworkFilter)
 	if err != nil {
 		return telemetrySources{}, err
@@ -46,7 +46,7 @@ func newTelemetrySources(cfg config.Local, store *state.Store, id state.Identity
 		return telemetrySources{}, fmt.Errorf("open traffic ledger: %w", ledgerErr)
 	}
 	fast.SetTrafficLedger(ledger)
-	full, ip := collector.NewTelemetryFull(), collector.NewTelemetryPublicIP(cfg.DNSFallbackServers...)
+	full, ip := collector.NewTelemetryFull(), collector.NewTelemetryPublicIP(addresses)
 	probes := collector.NewTCPProbes(cfg.TCPProbe, cfg.DNSFallbackServers, logger)
 	return telemetrySources{
 		configureProbe: func(next *v1.TelemetryTCPProbeSettings) {
@@ -83,7 +83,7 @@ func newTelemetrySources(cfg config.Local, store *state.Store, id state.Identity
 			if probeEnabled() {
 				snapshot = probes.Snapshot(at)
 			}
-			value, err := full.Sample(ctx, at)
+			value, err := full.SampleWithResources(ctx, at, resources())
 			if err == nil {
 				value.TcpProbes = snapshot
 			}

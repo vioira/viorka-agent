@@ -22,6 +22,8 @@ Agent 仅实现 **Telemetry v3**（`node.telemetry.v3`），已移除旧版 v1/v
 | `public_ip` | 固定来源公网 IPv4/IPv6；协商 `node.uptime.slow.v1` 后附带主机运行时长 | 每 600s 刷新一次，缓存复用保持原 `sampled_at` 与序号；单次总超时 22s（worker 24s） | 直连出站、不走代理、不跟重定向、校验公网地址；IPv4 顺序为 `visa.cn/cdn-cgi/trace` → `qualcomm.cn/cdn-cgi/trace` → `api.ipify.org`，IPv6 顺序为 `api6.ipify.org` → `ipv6.icanhazip.com` → `cloudflare.com/cdn-cgi/trace` |
 | `tcp_probe` | 最多 30 个公网目标，三网默认 ICMP Echo（`icmp:主机`），可选 TCP 建连（`主机:端口`） | 独立 worker 固定每 20s 一轮，统计窗口固定 120s（每目标最多 6 个样本）。单目标超时由本地配置设为 100–1000ms，默认 1000ms | `node.telemetry.ready` 确认 `tcp_probe: true` 后才探测。ICMP 另需协商 `node.icmp_probe.v1`，优先使用非特权 ping socket，系统禁止时尝试原始套接字。DNS 解析后复核全部 IP 均为公网地址再直连首个 IP；RTT 不含 DNS；上报中位数 `ping`（全败为 `-1`）与整数商 `loss`；不发 TLS/HTTP 业务载荷 |
 
+资产清单和遥测共享 IPv4、IPv6 两个独立的观测缓存，同一地址族的并发查询共用一次探测。成功观测缓存 5 分钟，连续失败时分别等待 5 分钟、10 分钟，恢复后重置。一次上报只有一个地址采样时间，取已知地址中最早的观测时间；两族均失败时取最近一次失败的时间。运行时长仍保留单独的观测时间。
+
 另有两个独立于 Telemetry v3 的轻量资产机制：
 
 - **节点资产（`node.inventory.v1`）**：上线及每 5 分钟上报 OS 发行版与公网 IP 快照（24 秒探测超时）。
@@ -68,3 +70,8 @@ Agent 仅实现 **Telemetry v3**（`node.telemetry.v3`），已移除旧版 v1/v
 
 - 启用并协商完成后，调度器每分钟在 `info` 级别输出一条脱敏的 `Telemetry status`（包含当前模式、C/R/W、租约剩余、各 worker 最后完成/错误状态、待发/在途样本数与字节、淘汰/重排队/确认计数、拒绝次数与等待秒数）；退出时记录 `Telemetry shutdown`。
 - **验收边界**：Go 单元/并发竞争测试、procfs/sysfs 夹具测试及本地 TLS 进程测试覆盖上述状态机与采集逻辑；但 macOS 本地测试不覆盖真实 Linux 内核采集、cgroup 64/128 MiB 硬限额及多日 NAT 实机长稳，跨平台变更需结合真实 Linux 节点验证。
+
+
+### Linux 资源额度
+
+协商 `node.resources.v1` 后，完整采样组附带本进程 RSS，以及 cgroup v2 可见层级的内存和 PID 额度。按控制器分别选择最小的有限上限，配对读取该组的 `current`；服务限额更严时同时保留可见节点额度。PID 用量包含线程。未委派、不可读及 cgroup v1 环境允许省略相应字段。系统内存仍来自 procfs。旧 Panel 收到的采样及缓冲重传均沿用原有格式。

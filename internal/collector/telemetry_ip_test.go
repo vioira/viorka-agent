@@ -8,10 +8,10 @@ import (
 )
 
 func TestTelemetryPublicIPIndependentCache(t *testing.T) {
-	s := NewTelemetryPublicIP()
+	s := NewTelemetryPublicIP(NewPublicIPs())
 	calls := 0
 	fail := false
-	s.lookup = func(ctx context.Context, v4 bool) (string, error) {
+	s.addresses.lookup = func(ctx context.Context, v4 bool) (string, error) {
 		calls++
 		if _, ok := ctx.Deadline(); !ok {
 			t.Fatal("unbounded lookup")

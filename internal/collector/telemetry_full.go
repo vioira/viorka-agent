@@ -30,6 +30,9 @@ func NewTelemetryFull() *TelemetryFull {
 	return &TelemetryFull{source: source, disk: disk, stat: statTelemetryFilesystem, readRelease: readRelease}
 }
 func (t *TelemetryFull) Sample(ctx context.Context, at time.Time) (*v1.TelemetryFull, error) {
+	return t.SampleWithResources(ctx, at, false)
+}
+func (t *TelemetryFull) SampleWithResources(ctx context.Context, at time.Time, resources bool) (*v1.TelemetryFull, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -69,6 +72,9 @@ func (t *TelemetryFull) Sample(ctx context.Context, at time.Time) (*v1.Telemetry
 		f.Processes = &count
 	}
 	data, err = t.source.read(ctx, "self/mountinfo")
+	if resources {
+		f.Resources = sampleResources(ctx, t.source, data)
+	}
 	if err == nil {
 		var total, used, available uint64
 		total, used, available, err = collectTelemetryCapacity(ctx, data, t.stat)

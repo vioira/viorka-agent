@@ -15,7 +15,7 @@
 
 命令将安装脚本下载到临时文件，通过标准输入传入令牌，退出时清理脚本。单节点令牌绑定预建节点，有效期为 15 分钟。原节点重新注册时另带 `--reenroll-node=ID`。批量注册时另带 `--registration`，同一令牌可在有效期和剩余配额内注册多台新服务器。复制的完整命令包含令牌，可能留在剪贴板或 shell 历史中。手动安装时省略令牌及其输入选项，可按终端提示隐藏输入。单节点的 ID、名称和类型由 Panel 令牌绑定，无需传入 `-id` 或名称。`--url`（兼容 `-url`）仅接受 HTTPS Origin，不是 `/wss` 地址。未实现的 `-secret`、`-auto_update` 等参数明确拒绝。
 
-需要 Linux amd64/arm64、POSIX sh、curl、sha256sum，以及 stat、readlink、cmp、mktemp、timeout 等基础工具。默认后台安装要求 root、HOME=/root，以及运行中的 systemd 或 OpenRC（需 supervise-daemon、logger）。后台模式拒绝可由非 root 写入或含符号链接的安装路径。无 root 或无受支持服务管理器时，在安装器参数中添加 `--foreground`（放在复制命令末尾的右括号前）以前台运行。仅隐藏输入模式额外需要 stty 和交互终端。可选 `--version=vX.Y.Z` 固定安装版本；省略时查询最新正式 Release。首次安装、重新注册和更新都会检查安装目录内可执行的 Agent。若其报告的版本和平台与目标完全一致，直接复用本地程序，跳过安装包和 SHA-256 文件下载。配置校验、所选注册和服务启动流程照常执行。私有 CA 可追加 `--ca-file=/absolute/path/ca.pem`，仍验证主机名。
+需要 Linux amd64/arm64、POSIX sh、curl、sha256sum，以及 stat、readlink、cmp、mktemp、timeout 等基础工具。默认后台安装要求 root、HOME=/root，以及运行中的 systemd 或 OpenRC（需 supervise-daemon，旧版 Agent 还需 logger）。后台模式拒绝可由非 root 写入或含符号链接的安装路径。无 root 或无受支持服务管理器时，在安装器参数中添加 `--foreground`（放在复制命令末尾的右括号前）以前台运行。仅隐藏输入模式额外需要 stty 和交互终端。可选 `--version=vX.Y.Z` 固定安装版本；省略时查询最新正式 Release。首次安装、重新注册和更新都会检查安装目录内可执行的 Agent。若其报告的版本和平台与目标完全一致，直接复用本地程序，跳过安装包和 SHA-256 文件下载。配置校验、所选注册和服务启动流程照常执行。私有 CA 可追加 `--ca-file=/absolute/path/ca.pem`，仍验证主机名。
 
 入口脚本来自 GitHub main，通过 HTTPS 获取；运行前可先下载并审阅，或将 URL 中 main 替换为审核过且包含安装器的提交/tag。SHA-256 验证的是发行二进制，不是入口脚本的独立签名。必须先将 `install.sh` 发布到对应 Git 引用，并发布正式 Release 资产；本地有文件不代表线上命令已经可用。
 
@@ -65,7 +65,7 @@ rc-service viorka-agent restart
 rc-service viorka-agent status
 ```
 
-OpenRC 通过 `logger` 将 Agent 输出交给系统 syslog。当 `/dev/log` 是套接字时，安装器分别检查默认日志文件和内存缓冲区。两者都可读时会列出两组命令。切换日志配置后，旧文件可能仍可读，新日志去向以当前 syslog 配置为准。
+新安装的 OpenRC 服务由 Agent 直接写本地 syslog，省去常驻的 `logger` 进程。套接字不可用时，诊断暂写入 `/root/.viorka-agent/openrc-fallback.log`（0600，256 KiB 写满后从头记录），syslog 恢复后重新连接。固定到旧二进制或回滚时，服务自动使用外部 `logger`。已有部署可用安装器原地更新服务模板。当 `/dev/log` 是套接字时，安装器分别检查默认日志文件和内存缓冲区。两者都可读时会列出两组命令。切换日志配置后，旧文件可能仍可读，新日志去向以当前 syslog 配置为准。
 
 查看默认日志文件：
 

@@ -1222,6 +1222,9 @@
         },
         "tcp_probes": {
           "$ref": "#/$defs/TelemetryTCPProbeBatch"
+        },
+        "resources": {
+          "$ref": "#/$defs/TelemetryResources"
         }
       },
       "required": [
@@ -1637,6 +1640,10 @@
         "icmp_probe": {
           "type": "boolean",
           "description": "Enables node.icmp_probe.v1 for managed Echo targets."
+        },
+        "resources": {
+          "type": "boolean",
+          "description": "Enables node.resources.v1 for this session."
         }
       },
       "required": [
@@ -3466,6 +3473,119 @@
       "required": [
         "version",
         "leaf_sha256"
+      ]
+    },
+    "TelemetryResources": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "agent_rss_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        },
+        "memory": {
+          "$ref": "#/$defs/TelemetryCgroupBudget"
+        },
+        "pids": {
+          "$ref": "#/$defs/TelemetryCgroupBudget"
+        },
+        "node_memory": {
+          "$ref": "#/$defs/TelemetryCgroupBudget"
+        },
+        "node_pids": {
+          "$ref": "#/$defs/TelemetryCgroupBudget"
+        }
+      },
+      "required": [],
+      "anyOf": [
+        {
+          "required": [
+            "agent_rss_bytes"
+          ]
+        },
+        {
+          "required": [
+            "memory"
+          ]
+        },
+        {
+          "required": [
+            "pids"
+          ]
+        }
+      ],
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "node_memory"
+            ]
+          },
+          "then": {
+            "required": [
+              "memory"
+            ],
+            "properties": {
+              "node_memory": {
+                "properties": {
+                  "scope": {
+                    "const": "node"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "node_pids"
+            ]
+          },
+          "then": {
+            "required": [
+              "pids"
+            ],
+            "properties": {
+              "node_pids": {
+                "properties": {
+                  "scope": {
+                    "const": "node"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "TelemetryCgroupBudget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "scope": {
+          "type": "string",
+          "enum": [
+            "node",
+            "service",
+            "group"
+          ]
+        },
+        "current": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        },
+        "max": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        }
+      },
+      "required": [
+        "scope",
+        "current"
       ]
     }
   }

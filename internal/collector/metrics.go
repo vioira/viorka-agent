@@ -43,11 +43,12 @@ func number(s string) (float64, error) {
 func parseCPU(s string) ([]uint64, uint64, error) {
 	var values []uint64
 	var cores uint64
-	for _, line := range strings.Split(s, "\n") {
-		f := strings.Fields(line)
-		if len(f) == 0 {
+	for line := range strings.SplitSeq(s, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "cpu") {
 			continue
 		}
+		f := strings.Fields(line)
 		if f[0] == "cpu" {
 			if len(f) < 9 {
 				return nil, 0, fmt.Errorf("incomplete CPU counters")

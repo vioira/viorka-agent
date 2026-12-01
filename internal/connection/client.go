@@ -42,10 +42,12 @@ var ErrIdentityRejected = errors.New("agent identity rejected; contact administr
 const agentStopping = websocket.StatusCode(4001)
 
 type Client struct {
+	engineWork            *engineWork
 	cpuCores              cpuCoreSample
 	activeOrigin          atomic.Pointer[string]
 	activeSocket          atomic.Pointer[websocket.Conn]
 	dailyReadFailed       bool // owned by the telemetry sender
+	resourcesSupported    atomic.Bool
 	slowUptimeSupported   atomic.Bool
 	dailyTrafficSupported atomic.Bool
 	dailyPending          func() ([]*v1.TelemetryDailyTraffic, error)
@@ -67,6 +69,7 @@ type Client struct {
 	inventory             func(context.Context, time.Duration) v1.NodeInventory
 	runCtx                context.Context
 	assets                *assetSampling
+	addresses             *collector.PublicIPs
 }
 
 func New(cfg config.Local, s *state.Store) (*Client, error) {
@@ -100,7 +103,8 @@ func New(cfg config.Local, s *state.Store) (*Client, error) {
 	}
 	level := new(slog.LevelVar)
 	level.Set(parseLogLevel(cfg.LogLevel))
-	return &Client{logger: slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})), logLevel: level, cfg: cfg, telemetryEnabled: cfg.TelemetryV3, http: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, store: s, inventory: collector.NewInventory(cfg.DNSFallbackServers...).SampleEvery}, nil
+	addresses := collector.NewPublicIPs(cfg.DNSFallbackServers...)
+	return &Client{addresses: addresses, logger: slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})), logLevel: level, cfg: cfg, telemetryEnabled: cfg.TelemetryV3, http: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, store: s, inventory: collector.NewInventory(addresses).SampleEvery}, nil
 }
 func (c *Client) Close() { c.http.CloseIdleConnections() }
 func (c *Client) post(ctx context.Context, path string, v, out any) error {
@@ -334,6 +338,9 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 	capabilities := []string{"node.inspect", "node.inventory.v1", v1.OriginMigrationCapability, v1.RealityProbeCapability}
 	if runtime.GOOS == "linux" {
 		capabilities = append(capabilities, "node.cpu_cores.v1")
+		if c.telemetryEnabled {
+			capabilities = append(capabilities, v1.ResourceCapability)
+		}
 	}
 	canUpdate := updater.CanUpdate(ctx)
 	delivery := canUpdate && updater.SupportsDelivery(ctx)
@@ -535,11 +542,6 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		}
 		return send(v1.Message("node.heartbeat", id.NodeID, ID(), h))
 	}
-	type engineCompletion struct {
-		reply v1.TaskReply
-		err   error
-	}
-	engineResults := make(chan engineCompletion, 1)
 	// Probe workers never write the socket or outlive this session.
 	probeCtx, stopProbes := context.WithCancel(ctx)
 	var workers sync.WaitGroup
@@ -558,16 +560,45 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		}
 	}
 	defer stopUpdateWatch()
-	var engineBusy bool
-	defer func() {
-		if engineBusy {
-			<-engineResults
+	// Attempts and pending dispatches are local to this authenticated session.
+	// A reconnect can attach a newer attempt to work already in progress.
+	var observedAttempt uint64
+	var waiting *v1.TaskDispatch
+	acceptEngine := func(d v1.TaskDispatch) error {
+		reply := v1.TaskReply{TaskID: d.TaskID, Attempt: *d.Attempt, ResourceID: d.ResourceID, State: "accepted"}
+		msg := v1.Message("task.ack", id.NodeID, ID(), reply)
+		msg.CorrelationID = d.TaskID
+		if err := send(msg); err != nil {
+			return err
 		}
-	}()
+		observedAttempt = *d.Attempt
+		if c.engineWork == nil {
+			execute := exec.ExecuteEngine
+			if d.Operation == v1.CertificateSyncOperation || d.Operation == v1.CertificateInspectOperation {
+				execute = exec.ExecuteCertificate
+			}
+			c.engineWork = startEngineWork(c.runCtx, d, execute)
+		} else {
+			c.engineWork.dispatch.Attempt = d.Attempt
+		}
+		return nil
+	}
 	var pendingFrame *telemetryFrameRequest
 	window := time.Now()
 	count := 0
 	for {
+		var engineResults <-chan engineResult
+		if c.engineWork != nil {
+			engineResults = c.engineWork.result
+		} else if waiting != nil {
+			if time.Now().Before(waiting.DeadlineAt) {
+				if err := acceptEngine(*waiting); err != nil {
+					return err
+				}
+			}
+			waiting = nil
+			continue
+		}
 		var controls <-chan telemetryControl
 		var runnerDone <-chan struct{}
 		var frames <-chan *telemetryFrameRequest
@@ -644,10 +675,19 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 				return err
 			}
 		case completed := <-engineResults:
-			engineBusy = false
+			c.engineWork = nil
+			if observedAttempt == 0 {
+				// No re-delivery on this session. A later attempt reads the journal.
+				if completed.err != nil {
+					c.log().Error("Detached engine task failed before recording a result")
+				}
+				continue
+			}
 			if completed.err != nil {
 				return completed.err
 			}
+			completed.reply.Attempt = observedAttempt
+			observedAttempt = 0
 			msg := v1.Message("task.result", id.NodeID, ID(), completed.reply)
 			msg.CorrelationID = completed.reply.TaskID
 			if err = send(msg); err != nil {
@@ -743,7 +783,7 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 				if !canUpdate || d.UpdateDelivery != nil && !delivery {
 					return errors.New("update capability unavailable")
 				}
-				if engineBusy {
+				if c.engineWork != nil {
 					continue
 				}
 				reply, err := updater.UpdateReply(id.NodeID, d)
@@ -778,9 +818,6 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 				return errors.New("unexpected update payload")
 			}
 			if certTask || v1.EngineOperation(d.Operation) {
-				if engineBusy {
-					continue
-				}
 				if d.Engine != nil && !quicEnabled {
 					for _, svc := range d.Engine.Services {
 						if svc != nil && v1.IsQUICInbound(svc.Protocol) {
@@ -791,22 +828,22 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 				if !certTask && (d.Engine == nil || d.Engine.Validate(d.Operation) != nil || d.Attempt == nil || d.Operation == v1.EngineRecoverOperation && d.ResourceID != id.NodeID) {
 					return connectionError("task", "invalid_engine_task", nil)
 				}
-				accept := v1.TaskReply{TaskID: d.TaskID, Attempt: *d.Attempt, ResourceID: d.ResourceID, State: "accepted"}
-				msg := v1.Message("task.ack", id.NodeID, ID(), accept)
-				msg.CorrelationID = d.TaskID
-				if err = send(msg); err != nil {
+				if c.engineWork != nil {
+					if !c.engineWork.matches(d) {
+						// Retain one unacknowledged dispatch only on its issuing socket.
+						// The worker may still be finishing an expired task's rollback.
+						if waiting == nil || waiting.TaskID == d.TaskID && *waiting.Attempt < *d.Attempt {
+							waiting = &d
+						}
+						continue
+					}
+					if *d.Attempt < *c.engineWork.dispatch.Attempt || *d.Attempt < observedAttempt {
+						continue
+					}
+				}
+				if err := acceptEngine(d); err != nil {
 					return err
 				}
-				engineBusy = true
-				workCtx := c.runCtx
-				if workCtx == nil {
-					workCtx = ctx
-				}
-				execute := exec.ExecuteEngine
-				if certTask {
-					execute = exec.ExecuteCertificate
-				}
-				go func() { reply, err := execute(workCtx, d); engineResults <- engineCompletion{reply, err} }()
 				continue
 			}
 			exec.Calibrate = c.trafficCalibrate
@@ -847,6 +884,13 @@ func (c *Client) waitCollectors() error {
 	if c.telemetry != nil {
 		result = errors.Join(result, c.telemetry.stop(ctx))
 		c.telemetry = nil
+	}
+	// On process shutdown, keep the state-directory lock until the active task
+	// finishes its bounded cancellation/rollback and durable journal write.
+	if c.engineWork != nil {
+		completed := <-c.engineWork.result
+		result = errors.Join(result, completed.err)
+		c.engineWork = nil
 	}
 	c.runCtx = nil
 	return result

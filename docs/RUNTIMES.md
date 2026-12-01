@@ -75,7 +75,7 @@ Agent 在受支持的 Linux 节点上通过 `internal/runtime`（`Managed` 实�
 2. **服务模板**：
    - systemd：`/etc/systemd/system/viorka-engine-<name>.service`（`0644`），含 `# Managed exclusively by Viorka Agent` 标记、`NoNewPrivileges=true`、`UMask=0077`、`LimitNOFILE=65536`、`Restart=on-failure`（10s 间隔、120s 最多 3 次）、日志输出 `/dev/null`。
    - OpenRC：`/etc/init.d/viorka-engine-<name>`（`0755`），基于 `supervise-daemon`，同样配置 10s/3 次/120s 崩溃恢复、`umask=0077` 与 `/dev/null` 输出。
-3. **健康检查**：最多轮询 10 次（间隔 300ms），确认服务 `is-active` 且每个启用服务监听端口本地 TCP 拨号成功（超时 300ms）。
+3. **健康检查**：最多轮询 10 次（间隔 300ms），确认服务 `is-active` 且每个启用服务监听端口本地 TCP 拨号成功（超时 300ms）。 仅在服务管理器报告 active 后探测端口。失败时优先重试尚未就绪的监听；成功前同轮复核其他监听。重新进入非活动状态会清除本轮进程的已通过记录。
 4. **切换与回滚**。`apply` 切换配置后，服务操作或健康检查失败会触发回滚。`upgrade` 替换二进制后，配置校验、重启或健康检查失败会触发回滚。Agent 在独立于任务取消的 30 秒窗口内尝试恢复旧配置或二进制及原运行状态。回滚失败返回 `engine_rollback_failed`（`degraded`）。
 5. **保存修订**。服务操作和适用的健康检查完成后，Agent 才把新修订写入 `state.json`。`apply` 目标为停止时，停止服务后即可保存修订。若 `apply` 或 `upgrade` 在最后写入状态时失败，任务返回 `engine_io_failed`，此时新配置或二进制可能已经生效。
 

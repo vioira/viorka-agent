@@ -66,7 +66,7 @@ viorka-agent config-check --config /root/.viorka-agent/agent.json --registration
 - `info`：额外输出每分钟一条 `Telemetry status`、引擎任务起止与连接信息。
 - `debug`：额外输出设置应用诊断、引擎执行阶段详情及每目标每轮 `TCP probe` 诊断。
 
-`run` 的启动、握手成功、连接断开重试与停止消息不受 `log_level` 过滤，始终输出到 `stderr`。
+`run` 的启动、握手成功、连接断开重试与停止消息不受 `log_level` 过滤，输出到服务日志（前台为 `stderr`，新版 OpenRC 模板为本地 syslog）。
 
 在启用 `telemetry_v3` 并完成协商后，Panel 可通过 `node.settings.v3` 动态下发日志等级并原子写入 `node-telemetry-settings.json`。重启时若存在已保存的远程等级，优先于本地 `agent.json` 中的 `log_level`；远程设置省略等级时默认按 `warn` 处理。
 

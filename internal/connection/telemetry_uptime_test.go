@@ -82,3 +82,14 @@ func TestSlowWorkerCadenceSurvivesRealtime(t *testing.T) {
 		t.Fatal(calls)
 	}
 }
+
+func TestResourceBudgetReplayDowngrade(t *testing.T) {
+	s := telemetrySample{kind: 1, resources: true, raw: []byte(`{"sequence":1,"resources":{"agent_rss_bytes":16}}`)}
+	if err := s.adaptCapabilities(true, true, true, false); err != nil {
+		t.Fatal(err)
+	}
+	var full v1.TelemetryFull
+	if err := json.Unmarshal(s.raw, &full); err != nil || full.Resources != nil || full.Sequence != 1 {
+		t.Fatal(string(s.raw), err)
+	}
+}

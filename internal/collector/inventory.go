@@ -23,13 +23,13 @@ import (
 
 // Inventory is reused across reconnects to bound public-address discovery traffic.
 type Inventory struct {
-	cached   v1.NodeInventory
-	readFile func(string) ([]byte, error)
-	lookup   func(context.Context, bool) (string, error)
+	cached    v1.NodeInventory
+	readFile  func(string) ([]byte, error)
+	addresses *PublicIPs
 }
 
-func NewInventory(servers ...string) *Inventory {
-	return &Inventory{readFile: readRelease, lookup: publicIPLookup(servers)}
+func NewInventory(addresses *PublicIPs) *Inventory {
+	return &Inventory{readFile: readRelease, addresses: addresses}
 }
 func readRelease(path string) ([]byte, error) {
 	f, err := os.Open(path)
@@ -63,18 +63,13 @@ func (s *Inventory) SampleEvery(ctx context.Context, interval time.Duration) v1.
 	if v.OSName == "" {
 		v.Errors = append(v.Errors, "os_release_unavailable")
 	}
-	var err error
-	v.PublicIpv4, err = s.lookup(ctx, true)
-	if err != nil {
-		v.PublicIpv4 = ""
+	v.PublicIpv4, v.PublicIpv6, v.SampledAt = s.addresses.sample(ctx, time.Now())
+	if v.PublicIpv4 == "" {
 		v.Errors = append(v.Errors, "public_ipv4_unavailable")
 	}
-	v.PublicIpv6, err = s.lookup(ctx, false)
-	if err != nil {
-		v.PublicIpv6 = ""
+	if v.PublicIpv6 == "" {
 		v.Errors = append(v.Errors, "public_ipv6_unavailable")
 	}
-	v.SampledAt = time.Now().UTC()
 	s.cached = v
 	return v
 }

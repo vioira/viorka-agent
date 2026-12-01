@@ -14,9 +14,9 @@ import (
 func TestSlowUptimeAndIPPartialFailures(t *testing.T) {
 	m, write := fixtureMetrics(t)
 	write("uptime", "1047600.50 99999.75\n")
-	slow := NewTelemetryPublicIP()
+	slow := NewTelemetryPublicIP(NewPublicIPs())
 	slow.readUptime = m.sampleUptime
-	slow.lookup = func(context.Context, bool) (string, error) { return "", context.DeadlineExceeded }
+	slow.addresses.lookup = func(context.Context, bool) (string, error) { return "", context.DeadlineExceeded }
 	at := time.Now()
 	ip, err := slow.SampleWithUptime(t.Context(), at, true)
 	if err != nil || len(ip.Errors) != 2 || ip.Uptime.Seconds == nil || *ip.Uptime.Seconds != 1047600.5 || ip.Uptime.SampledAt.Before(at) {
@@ -40,7 +40,7 @@ func TestSlowUptimeAndIPPartialFailures(t *testing.T) {
 	if err != nil || cached.Sequence != ip.Sequence || !cached.Uptime.SampledAt.Equal(ip.Uptime.SampledAt) || *cached.Uptime.Seconds != 1047600.5 {
 		t.Fatal(cached, err)
 	}
-	slow.lookup = func(_ context.Context, ipv4 bool) (string, error) {
+	slow.addresses.lookup = func(_ context.Context, ipv4 bool) (string, error) {
 		if ipv4 {
 			return "8.8.8.8", nil
 		}
@@ -56,9 +56,9 @@ func TestSlowUptimeAndIPPartialFailures(t *testing.T) {
 }
 
 func TestSlowUptimeSkippedWithoutCapability(t *testing.T) {
-	slow := NewTelemetryPublicIP()
+	slow := NewTelemetryPublicIP(NewPublicIPs())
 	slow.readUptime = func(context.Context) *v1.TelemetryUptime { t.Fatal("unexpected uptime read"); return nil }
-	slow.lookup = func(context.Context, bool) (string, error) { return "", context.DeadlineExceeded }
+	slow.addresses.lookup = func(context.Context, bool) (string, error) { return "", context.DeadlineExceeded }
 	ip, err := slow.Sample(t.Context(), time.Now())
 	if err != nil || ip.Uptime != nil {
 		t.Fatal(ip, err)

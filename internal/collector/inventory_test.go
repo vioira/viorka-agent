@@ -47,9 +47,9 @@ func TestPublicIPResponse(t *testing.T) {
 	}
 }
 func TestInventoryFailureAndCache(t *testing.T) {
-	s := NewInventory()
+	s := NewInventory(NewPublicIPs())
 	calls := 0
-	s.lookup = func(context.Context, bool) (string, error) { calls++; return "", fmt.Errorf("unavailable") }
+	s.addresses.lookup = func(context.Context, bool) (string, error) { calls++; return "", fmt.Errorf("unavailable") }
 	v := s.Sample(context.Background())
 	s.Sample(context.Background())
 	if calls != 2 || v.PublicIpv4 != "" || v.PublicIpv6 != "" || len(v.Errors) < 2 {
@@ -64,11 +64,13 @@ func TestInventoryFailureAndCache(t *testing.T) {
 }
 
 func TestInventoryLongIntervalReconnectRefreshesExpiredSnapshot(t *testing.T) {
-	s := NewInventory()
+	s := NewInventory(NewPublicIPs())
 	calls := 0
-	s.lookup = func(context.Context, bool) (string, error) { calls++; return "", fmt.Errorf("unavailable") }
+	s.addresses.lookup = func(context.Context, bool) (string, error) { calls++; return "", fmt.Errorf("unavailable") }
 	s.SampleEvery(context.Background(), time.Hour)
 	s.cached.SampledAt = time.Now().Add(-20 * time.Minute)
+	s.addresses.v4.until = s.cached.SampledAt
+	s.addresses.v6.until = s.cached.SampledAt
 	v := s.SampleEvery(context.Background(), time.Hour)
 	if calls != 4 || time.Since(v.SampledAt) > time.Minute {
 		t.Fatal("stale inventory reused on reconnect")

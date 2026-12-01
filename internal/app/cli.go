@@ -11,6 +11,7 @@ import (
 	"github.com/vioira/viorka-agent/internal/version"
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 	"io"
+	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -31,8 +32,22 @@ func Main(args []string, out, errOut io.Writer) int {
 		usage(out)
 		return 0
 	}
+	if runtime.GOOS == "linux" && os.Getenv("VIORKA_OPENRC_SYSLOG") == "1" && (args[0] == "run" || (args[0] == "update-supervisor" && len(args) == 1)) {
+		w := &openRCLog{socket: "/dev/log", fallback: "/root/.viorka-agent/openrc-fallback.log", stderr: errOut}
+		defer w.Close()
+		errOut = w
+		if args[0] == "update-supervisor" {
+			previous := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(w, nil)))
+			defer slog.SetDefault(previous)
+		}
+	}
 	switch args[0] {
 	case "version":
+		if len(args) == 2 && args[1] == "--openrc-syslog" {
+			fmt.Fprintln(out, "openrc.syslog.v1")
+			return 0
+		}
 		fmt.Fprintf(out, "viorka-agent %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
 		return 0
 	case "update-supervisor":

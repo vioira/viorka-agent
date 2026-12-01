@@ -54,6 +54,7 @@ flowchart TB
 | 签名构建且官方受管服务匹配 | `agent.update.v1` | Panel 触发的签名自更新与试运行回滚 |
 | Linux `amd64`/`arm64` + root + systemd/OpenRC | `engine.manage.v8`、`engine.endpoints.v1`、`engine.recovery.v1`、`engine.outbound.shadowsocks.v1`、`engine.relay.probe.v1` | 托管引擎全生命周期、已发布公网入口备份、恢复核对、Shadowsocks 共享出口、Realm 线路检查 |
 | `telemetry_v3` 为 `true`（默认） | `node.telemetry.v3`、`node.telemetry.activation.v1`、`node.traffic.v1`、`node.traffic.daily.v1`、`node.uptime.slow.v1`、`node.tcp_probe.v2`、`node.tcp_probe.settings.v2`、`node.tcp_probe.expanded.v1` | Telemetry v3 监控、激活确认、计费周期/日流量、慢速运行时长、TCP 线路探测与远程配置 |
+| Linux 且 `telemetry_v3` 为 `true` | `node.resources.v1` | Agent RSS、可见 cgroup v2 内存和 PID 额度 |
 
 ## 4. 管理连接与并发模型
 
@@ -62,7 +63,7 @@ flowchart TB
 3. **控制优先调度**：主循环优先写出 Telemetry 控制回执（`node.settings.v3_result`、`node.metrics.demand_result`）与心跳（`Ping` + `node.heartbeat`），仅在入站队列为空时才发送 WSS 监控指标帧，避免监控流量阻塞任务或心跳。
 4. **任务并发约束**：
    - `node.inspect` 与 `traffic.calibrate` 在会话循环内同步执行。
-   - 托管引擎任务（`engine.*`）在独立 goroutine 执行，由管理连接主循环的 `engineBusy` 标记串行化。执行期间主循环跳过新到达的引擎任务和 `agent.update`，等待 Panel 按任务租约重投。
+   - 引擎与证书任务在 Agent 进程内串行执行。管理 WSS 断开后，正在执行的任务沿用原期限，Agent 可以立即开始重连。新会话重新收到内容一致的任务时，可确认对应 attempt 并在原任务结束后发回结果。其他引擎任务最多暂存一条，只有开始执行时才确认；连接中断时由 Panel 按租约重投。引擎任务执行期间延后自更新。
    - 接受新 `agent.update` 时，Agent 将 `pending` 更新计划写入 `.agent-update.json` 并返回 `task.ack`（`accepted`）。平时由服务管理器直接监管 Agent。接到更新后，Agent 排空采集并释放状态锁，以同一服务 PID 切换成独立更新监管器。监管器在准备期间运行旧版 Agent，校验、切换及试运行结束后重新进入单 Agent 模式。在更新处于已派发、已接收或运行中时，Panel 暂停领取同一节点的其他任务。
 5. **断线重连与关闭**：
    - 临时断线采用基础 1 秒起步、每次翻倍至上限 30 秒的指数退避，并叠加 `[0, delay/2)` 随机抖动；会话健康存活超过 1 分钟后重置退避。

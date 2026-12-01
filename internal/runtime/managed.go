@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -630,29 +631,30 @@ func (m *Managed) healthy(ctx context.Context, c v1.EngineCommand) error {
 	if err := checkpoint(ctx, "health"); err != nil {
 		return err
 	}
-	for attempt := 0; attempt < 10; attempt++ {
-		good := m.ctl(ctx, c.Name, "is-active") == nil
-		for _, s := range c.Services {
-			if !s.Enabled {
-				continue
-			}
-			host := localProbeHost(s.ListenHost)
-			if v1.IsQUICInbound(s.Protocol) {
-				if err := checkQUIC(ctx, host, s); err != nil {
-					good = false
-				}
-				continue
-			}
-			d := net.Dialer{Timeout: 300 * time.Millisecond}
-			conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.FormatUint(s.ListenPort, 10)))
-			if err != nil {
-				good = false
-			} else {
-				conn.Close()
-			}
+	all := make([]*v1.EngineService, 0, len(c.Services))
+	for _, service := range c.Services {
+		if service.Enabled {
+			all = append(all, service)
 		}
-		if good {
-			return nil
+	}
+	pending := all
+	for attempt := 0; attempt < 10; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if m.ctl(ctx, c.Name, "is-active") == nil {
+			failed := failedListeners(ctx, pending, nil)
+			if len(failed) == 0 && len(pending) < len(all) {
+				// A listener that passed an earlier round may have gone down.
+				failed = failedListeners(ctx, all, pending)
+			}
+			if len(failed) == 0 {
+				return ctx.Err()
+			}
+			pending = failed
+		} else {
+			// A restarted process invalidates every previously healthy port.
+			pending = all
 		}
 		timer := time.NewTimer(300 * time.Millisecond)
 		select {
@@ -665,6 +667,34 @@ func (m *Managed) healthy(ctx context.Context, c v1.EngineCommand) error {
 	reportReason(ctx, "引擎进程或监听端口未通过健康检查", nil)
 	return errors.New("health failed")
 }
+func failedListeners(ctx context.Context, services, checked []*v1.EngineService) []*v1.EngineService {
+	var failed []*v1.EngineService
+	for _, service := range services {
+		if slices.Contains(checked, service) {
+			continue
+		}
+		if ctx.Err() != nil {
+			return services
+		}
+		host := localProbeHost(service.ListenHost)
+		var err error
+		if v1.IsQUICInbound(service.Protocol) {
+			err = checkQUIC(ctx, host, service)
+		} else {
+			dialer := net.Dialer{Timeout: 300 * time.Millisecond}
+			var conn net.Conn
+			conn, err = dialer.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.FormatUint(service.ListenPort, 10)))
+			if err == nil {
+				conn.Close()
+			}
+		}
+		if err != nil {
+			failed = append(failed, service)
+		}
+	}
+	return failed
+}
+
 func (m *Managed) apply(ctx context.Context, id string, c v1.EngineCommand, old managedState, r v1.EngineResult) (v1.EngineResult, error) {
 	fail := func(code string) (v1.EngineResult, error) {
 		m.logger.Error("Engine operation failed", "error_code", code, "status", r.Status)

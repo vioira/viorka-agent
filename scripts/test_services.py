@@ -28,9 +28,9 @@ class Services(unittest.TestCase):
             (install / 'state/identity.json').write_text(identity)
             (install / 'agent.json').write_text('{}')
             agent = install / 'viorka-agent'
-            agent.write_text('#!/bin/sh\n[ "$1" != version ] || echo "viorka-agent 0.0.9 (linux/amd64)"\nexit 0\n')
+            agent.write_text('#!/bin/sh\nif [ "$1 $2" = "version --openrc-syslog" ] && [ "$TEST_NATIVE_LOG" = 1 ]; then echo openrc.syslog.v1; exit 0; fi\n[ "$1" != version ] || echo "viorka-agent 0.0.9 (linux/amd64)"\nexit 0\n')
             if signed:
-                agent.write_text(agent.read_text().replace('exit 0', '[ "$1 $2" != "update-supervisor --supported" ] || echo agent.update.v1\nexit 0'))
+                agent.write_text(agent.read_text().replace('\nexit 0', '\n[ "$1 $2" != "update-supervisor --supported" ] || echo agent.update.v1\nexit 0'))
             agent.chmod(0o700)
             bin_dir = root / 'bin'
             bin_dir.mkdir()
@@ -136,9 +136,18 @@ exit 0
                 if manager == 'openrc':
                     current = service.read_text()
                     self.assertEqual(current.count('logger -t viorka-agent'), 1)
+                    external = re.sub(r'^# Check the active binary.*?^fi\n', 'output_logger="logger -t viorka-agent"\n', current, count=1, flags=re.MULTILINE | re.DOTALL)
+                    self.assertNotEqual(external, current)
+                    for supported, expected in [('1', '1/'), ('0', '/logger -t viorka-agent')]:
+                        cmd = '. "$1"; printf "%s/%s" "$VIORKA_OPENRC_SYSLOG" "$output_logger"'
+                        mode = subprocess.check_output(['sh', '-c', cmd, 'sh', str(service)], env=dict(env, TEST_NATIVE_LOG=supported))
+                        self.assertEqual(mode.decode(), expected)
+                    service.write_text(external)
+                    subprocess.run(['sh', str(local), 'service'], env=env, check=True, capture_output=True, timeout=10)
+                    self.assertEqual(service.read_text(), current)
                     target = install / ('viorka-agent-supervisor' if signed else 'viorka-agent')
                     args = 'update-supervisor' if signed else f'run --config {install}/agent.json'
-                    previous = current.replace(f'agent={target}\ncommand=/bin/sh', f'command={target}')
+                    previous = external.replace(f'agent={target}\ncommand=/bin/sh', f'command={target}')
                     previous = re.sub(r'^command_args=.*$', f'command_args="{args}"',
                                       previous, flags=re.MULTILINE)
                     previous = previous.replace('"$agent"', '"$command"').replace(

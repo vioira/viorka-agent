@@ -84,7 +84,7 @@ viorka-agent doctor --public-ip --panel --config ~/.viorka-agent/agent.json
 
 ### `run` 生命周期输出
 
-`run` 的关键生命周期日志始终输出到 `stderr`，不受本地或远程 `log_level` 抑制：
+`run` 的关键生命周期日志输出到服务日志（前台为 `stderr`，新版 OpenRC 模板为本地 syslog），不受本地或远程 `log_level` 抑制：
 
 - `Agent starting; connecting to Panel`：进程已启动，准备建立会话。
 - `Panel connected; session established`：身份挑战与管理 WSS 握手已完成（不代表监控协商完成或代理引擎已部署）。

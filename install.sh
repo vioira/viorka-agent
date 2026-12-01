@@ -178,7 +178,20 @@ respawn_delay=5
 respawn_max=5
 respawn_period=60
 retry="TERM/20/KILL/5"
-output_logger="logger -t viorka-agent"
+RC
+            if [ "${1:-}" = external ]; then
+                printf '%s\n' 'output_logger="logger -t viorka-agent"'
+            else
+                cat <<'RC'
+# Check the active binary so pinned versions and rollback keep their log path.
+if [ "$(/root/.viorka-agent/viorka-agent version --openrc-syslog 2>/dev/null)" = openrc.syslog.v1 ]; then
+    export VIORKA_OPENRC_SYSLOG=1
+else
+    output_logger="logger -t viorka-agent"
+fi
+RC
+            fi
+            cat <<'RC'
 depend() {
     use net logger
 }
@@ -222,7 +235,7 @@ RC
         fi
     }
     render_update_service() {
-        render_service | sed \
+        render_service "$@" | sed \
             -e 's|^ExecStartPre=.*|ExecStartPre=/root/.viorka-agent/viorka-agent-supervisor version|' \
             -e 's|^ExecStart=.*|ExecStart=/root/.viorka-agent/viorka-agent-supervisor update-supervisor|' \
             -e 's|^agent=/root/.viorka-agent/viorka-agent$|&-supervisor|' \
@@ -233,7 +246,7 @@ RC
     render_old_openrc_service() {
         old_args='run --config /root/.viorka-agent/agent.json'
         [ "$1" != update ] || old_args=update-supervisor
-        if [ "$1" = update ]; then render_update_service; else render_service; fi | sed \
+        if [ "$1" = update ]; then render_update_service external; else render_service external; fi | sed \
             -e 's/^agent=/command=/' -e '/^command=\/bin\/sh$/d' \
             -e "s|^command_args=.*|command_args=\"$old_args\"|" \
             -e 's/"\$agent"/"$command"/' \
@@ -283,7 +296,7 @@ RC
         elif [ -d /run/openrc ] && [ -x /sbin/openrc-run ] && command -v rc-service >/dev/null; then
             service_manager=openrc
             service_file=/etc/init.d/viorka-agent
-            service_tools='rc-update supervise-daemon logger'
+            service_tools='rc-update supervise-daemon'
             [ "$action" != uninstall ] || service_tools=rc-update
             for tool in $service_tools; do
                 command -v "$tool" >/dev/null || fail "OpenRC 后台服务需要 $tool。"
@@ -302,12 +315,17 @@ RC
             elif render_update_service | cmp -s - "$service_file"; then
                 existing_update_service=1
                 [ "$action" != service ] || fail '服务文件已存在，请使用服务管理器管理。'
+            elif [ "$service_manager" = openrc ] && render_service external | cmp -s - "$service_file"; then
+                migrate_logging_service=1
+            elif [ "$service_manager" = openrc ] && render_update_service external | cmp -s - "$service_file"; then
+                migrate_logging_service=1
+                existing_update_service=1
             elif [ "$service_manager" = openrc ] && render_old_openrc_service legacy | cmp -s - "$service_file"; then
                 legacy_openrc=1
             elif [ "$service_manager" = openrc ] && render_old_openrc_service dual | cmp -s - "$service_file"; then
-                dual_logger_service=1
+                migrate_logging_service=1
             elif [ "$service_manager" = openrc ] && render_old_openrc_service update | cmp -s - "$service_file"; then
-                dual_logger_service=1
+                migrate_logging_service=1
                 existing_update_service=1
             else
                 fail '已有服务与安装器模板不符，拒绝覆盖。'
@@ -448,12 +466,15 @@ RC
         printf '  未受影响  已运行的代理服务、代理配置及服务商映射\n  后续提醒  如需移除节点记录，请在 Panel 面板单独操作。\n'
     }
     print_openrc_log_commands() {
+        if [ "$(/root/.viorka-agent/viorka-agent version --openrc-syslog 2>/dev/null || :)" = openrc.syslog.v1 ]; then
+            printf '  syslog 不可用时的日志：tail -n 100 /root/.viorka-agent/openrc-fallback.log（上限 256 KiB）。\n'
+        fi
         if [ ! -S /dev/log ]; then
             if [ -e /dev/log ] || [ -L /dev/log ]; then
                 printf '  /dev/log 已被占用，请先检查文件类型、符号链接目标和 syslog 配置。\n'
                 return
             fi
-            printf '  Agent 日志当前无法收集（缺少 /dev/log 套接字）。\n'
+            printf '  系统日志缺少 /dev/log 套接字。\n'
             if [ -x /etc/init.d/syslog ]; then
                 printf '  启用系统日志：rc-service syslog start\n'
                 printf '  启用后按 syslog 配置查看新日志。\n'
@@ -538,6 +559,9 @@ RC
         else
             begin_step "配置并启动 $service_manager 服务"
         fi
+        if [ "$service_manager" = openrc ] && [ "$(./viorka-agent version --openrc-syslog 2>/dev/null || :)" != openrc.syslog.v1 ]; then
+            command -v logger >/dev/null || fail '当前 Agent 版本的 OpenRC 服务需要 logger。'
+        fi
         update_service=0
         if [ "$(./viorka-agent update-supervisor --supported 2>/dev/null || :)" = agent.update.v1 ]; then
             update_service=1
@@ -547,7 +571,7 @@ RC
             render_update_service | sha256sum | cut -d ' ' -f 1 > "$digest_tmp"
             mv -f "$digest_tmp" .agent-service-sha256
         fi
-        if [ "${existing_service:-0}" = 1 ] && { [ "${existing_update_service:-0}" != "$update_service" ] || [ "${dual_logger_service:-0}" = 1 ]; }; then
+        if [ "${existing_service:-0}" = 1 ] && { [ "${existing_update_service:-0}" != "$update_service" ] || [ "${migrate_logging_service:-0}" = 1 ]; }; then
             tmp_service=$(mktemp "$service_file.XXXXXX")
             mode=644
             [ "$service_manager" != openrc ] || mode=755
