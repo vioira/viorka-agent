@@ -26,7 +26,7 @@ func (m *Managed) readEngineConfiguration(dir string, command v1.EngineCommand) 
 			return nil, err
 		}
 	} else {
-		data, err := Render(command)
+		data, err := m.renderManaged(dir, command)
 		if err != nil {
 			return nil, err
 		}
@@ -63,6 +63,11 @@ func (m *Managed) readEngineConfiguration(dir string, command v1.EngineCommand) 
 		total += len(data)
 		if total > v1.MaxEngineConfigurationBytes || !bytes.Equal(data, expected[name]) {
 			return nil, os.ErrInvalid
+		}
+		if command.UsesSharedUsers() {
+			// Native files include every customer's UUID. Configuration inspection
+			// must not hand them to a management caller.
+			return nil, os.ErrPermission
 		}
 		result.Files = append(result.Files, &v1.EngineConfigFile{Name: name, Content: string(data)})
 	}

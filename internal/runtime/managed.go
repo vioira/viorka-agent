@@ -31,6 +31,7 @@ type managedState struct {
 	Installed bool             `json:"installed"`
 }
 type Managed struct {
+	trafficOffset  int
 	logger         *slog.Logger
 	supported      func() bool
 	detectExternal func(string) bool
@@ -237,10 +238,19 @@ func (m *Managed) unit(name, dir string) []byte {
 		config = filepath.Join(dir, "config.toml")
 		args = "-c " + config
 	}
-	if m.openrc {
-		return []byte(openrcHeader + "description=\"Viorka managed " + name + "\"\nsupervisor=supervise-daemon\ncommand=" + binary + "\ncommand_args=\"" + args + "\"\npidfile=/run/viorka-engine-" + name + ".pid\numask=0077\nrespawn_delay=10\nrespawn_max=3\nrespawn_period=120\nretry=\"TERM/10/KILL/5\"\noutput_log=/dev/null\nerror_log=/dev/null\ndepend() {\n    use net\n}\n")
+	var preStart string
+	if name == "realm" {
+		helper := filepath.Join(dir, "restore-admission")
+		if m.openrc {
+			preStart = "start_pre() { " + helper + " realm-admission; }\n"
+		} else {
+			preStart = "ExecStartPre=" + helper + " realm-admission\n"
+		}
 	}
-	return []byte(unitMarker + "[Unit]\nDescription=Viorka managed " + name + "\nAfter=network-online.target\nWants=network-online.target\nStartLimitIntervalSec=120\nStartLimitBurst=3\n[Service]\nType=simple\nExecStart=" + binary + " " + args + "\nRestart=on-failure\nRestartSec=10\nTimeoutStopSec=15\nUMask=0077\nNoNewPrivileges=true\nLimitNOFILE=65536\nStandardOutput=null\nStandardError=null\n[Install]\nWantedBy=multi-user.target\n")
+	if m.openrc {
+		return []byte(openrcHeader + preStart + "description=\"Viorka managed " + name + "\"\nsupervisor=supervise-daemon\ncommand=" + binary + "\ncommand_args=\"" + args + "\"\npidfile=/run/viorka-engine-" + name + ".pid\numask=0077\nrespawn_delay=10\nrespawn_max=3\nrespawn_period=120\nretry=\"TERM/10/KILL/5\"\noutput_log=/dev/null\nerror_log=/dev/null\ndepend() {\n    use net\n}\n")
+	}
+	return []byte(unitMarker + "[Unit]\nDescription=Viorka managed " + name + "\nAfter=network-online.target\nWants=network-online.target\nStartLimitIntervalSec=120\nStartLimitBurst=3\n[Service]\nType=simple\n" + preStart + "ExecStart=" + binary + " " + args + "\nRestart=on-failure\nRestartSec=10\nTimeoutStopSec=15\nUMask=0077\nNoNewPrivileges=true\nLimitNOFILE=65536\nStandardOutput=null\nStandardError=null\n[Install]\nWantedBy=multi-user.target\n")
 }
 func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.EngineCommand) (v1.EngineResult, error) {
 	r := v1.EngineResult{Name: c.Name, Version: c.Version, Revision: c.Revision, Status: "unknown"}
@@ -300,12 +310,43 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 	} else {
 		r.Status = "not_installed"
 	}
-	if old.Command.Revision >= c.Revision && !c.RecoveryCheck {
+	if operation != v1.EngineUserOperation && operation != v1.EngineUserListOperation && old.Command.Revision >= c.Revision && !c.RecoveryCheck {
 		return fail("engine_result_unknown")
 	}
 	unitPath := m.unitPath(c.Name)
 	if unit, err := os.ReadFile(unitPath); err == nil && !m.ownsUnit(unit) {
 		return fail("engine_external")
+	}
+	if operation == v1.EngineUserOperation || operation == v1.EngineUserListOperation {
+		if !old.Installed || old.Command.Revision != c.Revision || old.Command.Version != c.Version || old.EngineID != id {
+			return fail("engine_result_unknown")
+		}
+		unit, err := os.ReadFile(unitPath)
+		if err != nil || !bytes.Equal(unit, m.unit(c.Name, dir)) {
+			return fail("engine_external")
+		}
+		status, code := m.recoveryStatus(ctx, c.Name)
+		if code != "" {
+			return fail(code)
+		}
+		r.Status = status
+		if operation == v1.EngineUserListOperation {
+			page, code := m.listUsers(ctx, dir, old, *c.UserList, status == "running")
+			if code != "" {
+				return fail(code)
+			}
+			r.UserPage = page
+			return r, nil
+		}
+		state, code := m.changeUser(ctx, dir, old, c.UserChange, status == "running")
+		if code != "" {
+			return fail(code)
+		}
+		r.UserState = state
+		return r, nil
+	}
+	if c.RelayAdmissionOnly {
+		return m.admissionOnly(ctx, dir, id, c, old, r), nil
 	}
 	if operation == "engine.install" {
 		if old.Installed || m.detectExternal(c.Name) {
@@ -334,6 +375,12 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 		}
 		if err := checkpoint(ctx, "install_service"); err != nil {
 			return fail("engine_io_failed")
+		}
+		if c.Name == "realm" {
+			path, e := os.Executable()
+			if e != nil || copyEngineBinary(ctx, filepath.Join(dir, "restore-admission"), path) != nil {
+				return fail("engine_io_failed")
+			}
 		}
 		m.logger.Debug("Engine service install", "openrc", m.openrc)
 		if err = atomicEngineFile(unitPath, m.unit(c.Name, dir), m.unitMode()); err != nil {
@@ -442,6 +489,14 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			reportFailure(ctx, err)
 			return fail("engine_io_failed")
 		}
+		if c.Name == "realm" && admissionPolicyExists(dir) {
+			if err := setRelayAdmission(ctx, v1.EngineCommand{}, false); err != nil {
+				return fail("engine_result_unknown")
+			}
+			if err := os.Remove(filepath.Join(dir, "admission.json")); err != nil {
+				return fail("engine_io_failed")
+			}
+		}
 		if err = os.Remove(unitPath); err != nil {
 			reportFailure(ctx, err)
 			return fail("engine_io_failed")
@@ -467,6 +522,9 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 		}
 	}
 	if operation == "engine.inspect" {
+		if c.Name == "realm" && (admissionPolicyExists(dir) || relayBlocked(old.Command)) && setRelayAdmission(ctx, old.Command, true) != nil {
+			return fail("engine_result_unknown")
+		}
 		splitConfig := c.Name == "sing-box" && activeConfig(dir, c.Name) == filepath.Join(dir, "conf.d")
 		if len(old.Command.Services) > 0 || splitConfig {
 			if splitConfig {
@@ -474,7 +532,7 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 					return fail("engine_result_unknown")
 				}
 			} else {
-				expected, err := Render(old.Command)
+				expected, err := m.renderManaged(dir, old.Command)
 				if err != nil {
 					return fail("engine_result_unknown")
 				}
@@ -520,7 +578,7 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 					}
 				}
 			}
-			if !empty {
+			if !empty && !old.Command.UsesSharedUsers() {
 				if _, err = m.readEngineConfiguration(dir, old.Command); err != nil {
 					return fail("engine_config_unavailable")
 				}
@@ -554,7 +612,13 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			return fail("engine_io_failed")
 		}
 		r.Status = "stopped"
+		if c.Name == "realm" && admissionPolicyExists(dir) && m.saveAdmission(ctx, dir, id, current) != nil {
+			return fail("engine_result_unknown")
+		}
 	} else if operation == "engine.start" {
+		if c.Name == "realm" && admissionPolicyExists(dir) && m.saveAdmission(ctx, dir, id, current) != nil {
+			return fail("engine_result_unknown")
+		}
 		if enabled(current) == 0 {
 			return fail("engine_invalid_config")
 		}
@@ -672,6 +736,8 @@ func (m *Managed) failedListeners(ctx context.Context, services, checked []*v1.E
 	var failed []*v1.EngineService
 	var udpSockets map[netip.AddrPort]bool
 	checkedUDP := false
+	var blockedTCP map[netip.AddrPort]bool
+	checkedTCP := false
 	for _, service := range services {
 		if slices.Contains(checked, service) {
 			continue
@@ -681,6 +747,17 @@ func (m *Managed) failedListeners(ctx context.Context, services, checked []*v1.E
 		}
 		host := localProbeHost(service.ListenHost)
 		var err error
+		if service.AdmissionBlocked && service.Protocol != "udp" {
+			if !checkedTCP {
+				blockedTCP, err = realmListenerSockets(ctx, "/proc", m.root, "tcp", "0A")
+				checkedTCP = true
+			}
+			ip, _ := netip.ParseAddr(service.ListenHost)
+			if err != nil || !blockedTCP[netip.AddrPortFrom(ip, uint16(service.ListenPort))] {
+				failed = append(failed, service)
+			}
+			continue
+		}
 		if service.Protocol == "udp" {
 			if !checkedUDP {
 				udpSockets, err = realmUDPSockets(ctx, "/proc", m.root)
@@ -729,6 +806,16 @@ func (m *Managed) apply(ctx context.Context, id string, c v1.EngineCommand, old 
 		return fail("engine_io_failed")
 	}
 	m.logger.Debug("Engine configuration prepare")
+	if c.UsesSharedUsers() {
+		ledger, err := loadGrants(dir)
+		if errors.Is(err, os.ErrNotExist) && !old.Command.UsesSharedUsers() {
+			ledger = grantLedger{EngineID: id, Grants: map[string]v1.EngineUserChange{}}
+			err = ledger.save(dir)
+		}
+		if err != nil || ledger.EngineID != id {
+			return fail("engine_io_failed")
+		}
+	}
 	rollbackConfig, cleanup, code := m.prepareConfig(ctx, dir, c)
 	if cleanup != nil {
 		defer func() {
@@ -743,7 +830,19 @@ func (m *Managed) apply(ctx context.Context, id string, c v1.EngineCommand, old 
 		}
 		return fail(code)
 	}
-	var err error
+	rollbackAdmission, err := m.stageBaseAdmission(ctx, dir, id, c, old.Command)
+	if err != nil {
+		recoverCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		var gateErr error
+		if rollbackAdmission != nil {
+			gateErr = rollbackAdmission(recoverCtx)
+		}
+		if rollbackConfig(recoverCtx) != nil || gateErr != nil {
+			return fail("engine_rollback_failed")
+		}
+		return fail("engine_result_unknown")
+	}
 	running := c.RunIntent == "running" && enabled(c) > 0
 	if running {
 		err = m.ctl(ctx, c.Name, "enable")
@@ -759,13 +858,21 @@ func (m *Managed) apply(ctx context.Context, id string, c v1.EngineCommand, old 
 			err = m.ctl(ctx, c.Name, "stop")
 		}
 	}
+	if err == nil && rollbackAdmission != nil {
+		err = setRelayAdmission(ctx, c, false)
+	}
 	if err != nil {
 		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 		m.logger.Warn("Engine configuration rollback started")
 		rollback := checkpoint(recovery, "rollback")
 		if rollback == nil {
-			rollback = rollbackConfig(recovery)
+			if rollbackAdmission != nil {
+				rollback = rollbackAdmission(recovery)
+			}
+			if rollback == nil {
+				rollback = rollbackConfig(recovery)
+			}
 		}
 		if rollback != nil {
 			reportFailure(recovery, rollback)
@@ -806,7 +913,7 @@ func (m *Managed) apply(ctx context.Context, id string, c v1.EngineCommand, old 
 func (m *Managed) prepareSingle(ctx context.Context, dir string, c v1.EngineCommand) (func(context.Context) error, func(), string) {
 	target := filepath.Join(dir, configName(c.Name))
 	staging := filepath.Join(dir, "pending-"+configName(c.Name))
-	data, err := Render(c)
+	data, err := m.renderManaged(dir, c)
 	if err != nil {
 		return nil, nil, "engine_invalid_config"
 	}

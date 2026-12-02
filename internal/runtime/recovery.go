@@ -110,6 +110,9 @@ func (m *Managed) observeManaged(ctx context.Context, name string, checkHealth b
 		return nil, code
 	}
 	snapshot.Status = status
+	if name == "realm" && (admissionPolicyExists(dir) || relayBlocked(command)) && setRelayAdmission(ctx, command, true) != nil {
+		return nil, "engine_result_unknown"
+	}
 
 	snapshot.Unconfigured = len(command.Services) == 0 && command.Routing == nil && snapshot.Status == "stopped"
 	for _, path := range []string{filepath.Join(dir, configName(name)), filepath.Join(dir, "conf.d")} {
@@ -123,7 +126,7 @@ func (m *Managed) observeManaged(ctx context.Context, name string, checkHealth b
 				return nil, "engine_config_unavailable"
 			}
 		} else {
-			expected, err := Render(command)
+			expected, err := m.renderManaged(dir, command)
 			info, statErr := os.Lstat(config)
 			if err != nil || statErr != nil || !info.Mode().IsRegular() || !recoveryOwned(info) || info.Mode().Perm() != 0600 || info.Size() != int64(len(expected)) {
 				return nil, "engine_config_unavailable"

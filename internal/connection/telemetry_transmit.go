@@ -25,10 +25,11 @@ func (c *Client) telemetryTransport(node, run string, delivery func() telemetryF
 		icmp := c.icmpProbeSupported.Load()
 		resources := c.resourcesSupported.Load()
 		activity := c.activitySupported.Load()
-		if !tcp || !slow || !icmp || !resources || !activity {
+		userTraffic := c.userTrafficSupported.Load()
+		if !tcp || !slow || !icmp || !resources || !activity || !userTraffic {
 			flight = &telemetryFlight{samples: slices.Clone(flight.samples)}
 			for i := range flight.samples {
-				if err := flight.samples[i].adaptCapabilities(slow, tcp, icmp, resources, activity); err != nil {
+				if err := flight.samples[i].adaptCapabilities(slow, tcp, icmp, resources, activity, userTraffic); err != nil {
 					return err
 				}
 			}
@@ -94,7 +95,7 @@ func (c *Client) telemetryTransport(node, run string, delivery func() telemetryF
 }
 
 // Adapt buffered observations on downgrade without changing the original cache.
-func (sample *telemetrySample) adaptCapabilities(slowUptime, tcpProbe, icmpProbe, resources, activity bool) error {
+func (sample *telemetrySample) adaptCapabilities(slowUptime, tcpProbe, icmpProbe, resources, activity, userTraffic bool) error {
 	var value any
 	switch {
 	case sample.kind == 0 && sample.slowUptime && !slowUptime:
@@ -111,10 +112,13 @@ func (sample *telemetrySample) adaptCapabilities(slowUptime, tcpProbe, icmpProbe
 		}
 		ip.Uptime = nil
 		value = &ip
-	case sample.kind == 1 && (!tcpProbe || !icmpProbe || sample.resources && !resources || !activity):
+	case sample.kind == 1 && (!tcpProbe || !icmpProbe || sample.resources && !resources || !activity || !userTraffic):
 		var f v1.TelemetryFull
 		if err := json.Unmarshal(sample.raw, &f); err != nil {
 			return err
+		}
+		if !userTraffic {
+			f.UserTraffic = nil
 		}
 		if !activity {
 			f.ServiceActivity = nil

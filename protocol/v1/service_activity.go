@@ -24,3 +24,24 @@ func validServiceActivity(samples []*TelemetryEngineServiceActivity) bool {
 	}
 	return true
 }
+
+// Multiple versions may drain simultaneously. Duplicate streams within a
+// full sample cannot establish separate billing observations.
+func validUserTraffic(samples []*EngineUserTraffic) bool {
+	type sampleKey struct {
+		engine, service, grant string
+		version                uint64
+	}
+	seen := make(map[sampleKey]struct{}, len(samples))
+	for _, sample := range samples {
+		if sample == nil {
+			return false
+		}
+		key := sampleKey{sample.EngineID, sample.ServiceID, sample.GrantID, sample.Version}
+		if _, ok := seen[key]; ok {
+			return false
+		}
+		seen[key] = struct{}{}
+	}
+	return true
+}

@@ -108,6 +108,23 @@ func (s *telemetrySchedule) advance(now time.Time) *v1.TelemetryDemandResult {
 }
 func (s *telemetrySchedule) collected(result telemetryWorkResult) error {
 	s.workers.complete(result)
+	if page, ok := result.value.(pagedUserTraffic); ok {
+		// Each page is newly sampled. Send it through the already selected
+		// transport before the next page; a large idle population cannot
+		// queue an entire sweep into the bounded telemetry window.
+		result.value = page.sample
+		if page.more {
+			next := page.sample.SampledAt.Add(2 * time.Second)
+			if next.Before(s.cadence.full) {
+				s.cadence.full = next
+			}
+		}
+		if s.cadence.realtime {
+			s.liveWanted = true
+		} else {
+			s.postWanted = true
+		}
+	}
 	if result.value != nil && result.kind < 3 {
 		if err := s.window.add(result.value); err != nil {
 			return err

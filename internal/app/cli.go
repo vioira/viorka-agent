@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"github.com/vioira/viorka-agent/internal/connection"
+	managed "github.com/vioira/viorka-agent/internal/runtime"
 	"github.com/vioira/viorka-agent/internal/state"
 	"github.com/vioira/viorka-agent/internal/updater"
 	"github.com/vioira/viorka-agent/internal/version"
@@ -18,6 +19,7 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/vioira/viorka-agent/internal/config"
 )
@@ -43,6 +45,17 @@ func Main(args []string, out, errOut io.Writer) int {
 		}
 	}
 	switch args[0] {
+	case "realm-admission":
+		if len(args) != 1 || runtime.GOOS != "linux" || os.Geteuid() != 0 {
+			return 1
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := managed.RestoreRealmAdmission(ctx); err != nil {
+			fmt.Fprintln(errOut, "受管 Realm 线路准入恢复失败")
+			return 1
+		}
+		return 0
 	case "version":
 		if len(args) == 2 && args[1] == "--openrc-syslog" {
 			fmt.Fprintln(out, "openrc.syslog.v1")

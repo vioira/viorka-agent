@@ -253,14 +253,17 @@ func collectTCPPeers(ctx context.Context, proc, root string, listeners []service
 // An unconnected UDP socket owned by the managed Realm binary verifies the
 // listener even if the destination application does not answer unsolicited data.
 func realmUDPSockets(ctx context.Context, proc, root string) (map[netip.AddrPort]bool, error) {
+	return realmListenerSockets(ctx, proc, root, "udp", "07")
+}
+func realmListenerSockets(ctx context.Context, proc, root, network, state string) (map[netip.AddrPort]bool, error) {
 	owners, err := managedSocketOwners(ctx, proc, map[string]string{filepath.Join(root, "realm", "realm"): "realm"})
 	if err != nil || len(owners) == 0 {
 		return nil, err
 	}
 	listeners := make(map[netip.AddrPort]bool)
-	for _, table := range []string{"udp", "udp6"} {
+	for _, table := range []string{network, network + "6"} {
 		f, err := os.Open(filepath.Join(proc, "net", table))
-		if table == "udp6" && os.IsNotExist(err) {
+		if table == network+"6" && os.IsNotExist(err) {
 			continue
 		}
 		if err != nil {
@@ -276,7 +279,7 @@ func realmUDPSockets(ctx context.Context, proc, root string) (map[netip.AddrPort
 				return nil, errors.New("UDP observation limit exceeded")
 			}
 			fields := strings.Fields(scanner.Text())
-			if n == 0 || len(fields) < 10 || fields[3] != "07" || owners[fields[9]] != "realm" {
+			if n == 0 || len(fields) < 10 || fields[3] != state || owners[fields[9]] != "realm" {
 				continue
 			}
 			addr, err := procEndpoint(fields[1])

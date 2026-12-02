@@ -47,6 +47,7 @@ type Client struct {
 	activeOrigin          atomic.Pointer[string]
 	activeSocket          atomic.Pointer[websocket.Conn]
 	dailyReadFailed       bool // owned by the telemetry sender
+	userTrafficSupported  atomic.Bool
 	activitySupported     atomic.Bool
 	resourcesSupported    atomic.Bool
 	slowUptimeSupported   atomic.Bool
@@ -351,13 +352,17 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 	if canUpdate {
 		capabilities = append(capabilities, v1.AgentUpdateCapability)
 	}
+	relayAdmission := managed.Supported() && managed.SupportsRelayAdmission()
+	if relayAdmission {
+		capabilities = append(capabilities, v1.EngineRelayAdmissionCapability)
+	}
 	quicEnabled := managed.Supported() && managed.SupportsQUIC()
 	if quicEnabled {
 		capabilities = append(capabilities, v1.Hysteria2Capability, v1.TUICCapability, v1.CertificateCapability, v1.RealmUDPCapability)
 	}
 	if managed.Supported() {
 		if c.telemetryEnabled {
-			capabilities = append(capabilities, v1.EngineServiceActivityCapability)
+			capabilities = append(capabilities, v1.EngineServiceActivityCapability, v1.EngineUserCapability)
 		}
 		capabilities = append(capabilities,
 			v1.EngineCapability, v1.EngineEndpointsCapability, v1.EngineRecoveryCapability,
@@ -826,6 +831,19 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 				return errors.New("unexpected update payload")
 			}
 			if certTask || v1.EngineOperation(d.Operation) {
+				if d.Engine != nil && !relayAdmission {
+					if d.Engine.RelayAdmissionOnly {
+						return connectionError("task", "relay_admission_unavailable", nil)
+					}
+					for _, svc := range d.Engine.Services {
+						if svc != nil && svc.AdmissionBlocked {
+							return connectionError("task", "relay_admission_unavailable", nil)
+						}
+					}
+				}
+				if d.Engine != nil && (d.Operation == v1.EngineUserOperation || d.Operation == v1.EngineUserListOperation || d.Engine.UsesSharedUsers()) && (!managed.Supported() || !c.telemetryEnabled) {
+					return connectionError("task", "shared_users_unavailable", nil)
+				}
 				if d.Engine != nil && !quicEnabled {
 					for _, svc := range d.Engine.Services {
 						if svc != nil && svc.Protocol == "udp" {

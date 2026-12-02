@@ -221,7 +221,9 @@
                   "engine.uninstall",
                   "engine.apply",
                   "engine.inspect",
-                  "engine.recover"
+                  "engine.recover",
+                  "engine.user.change",
+                  "engine.user.list"
                 ]
               }
             }
@@ -423,6 +425,64 @@
               "required": [
                 "certificate_inspect"
               ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "operation": {
+                "const": "engine.user.change"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "engine": {
+                "required": [
+                  "user_change"
+                ]
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "engine": {
+                "not": {
+                  "required": [
+                    "user_change"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "operation": {
+                "const": "engine.user.list"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "engine": {
+                "required": [
+                  "user_list"
+                ]
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "engine": {
+                "not": {
+                  "required": [
+                    "user_list"
+                  ]
+                }
+              }
             }
           }
         }
@@ -1232,6 +1292,13 @@
             "$ref": "#/$defs/TelemetryEngineServiceActivity"
           },
           "maxItems": 96
+        },
+        "user_traffic": {
+          "type": "array",
+          "maxItems": 96,
+          "items": {
+            "$ref": "#/$defs/TelemetryEngineUserTraffic"
+          }
         }
       },
       "required": [
@@ -1655,6 +1722,9 @@
         "service_activity": {
           "type": "boolean",
           "description": "Enables engine.service.activity.v1 for this telemetry session."
+        },
+        "user_traffic": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -1865,6 +1935,12 @@
           "not": {
             "pattern": "[^!-~]|:"
           }
+        },
+        "shared_users": {
+          "type": "boolean"
+        },
+        "admission_blocked": {
+          "type": "boolean"
         }
       },
       "allOf": [
@@ -2170,6 +2246,30 @@
               "certificate_id": false
             }
           }
+        },
+        {
+          "if": {
+            "required": [
+              "shared_users"
+            ],
+            "properties": {
+              "shared_users": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "uuid": {
+                "const": ""
+              }
+            },
+            "not": {
+              "required": [
+                "protocol"
+              ]
+            }
+          }
         }
       ]
     },
@@ -2239,6 +2339,15 @@
         },
         "relay_probe": {
           "$ref": "#/$defs/RelayProbe"
+        },
+        "user_change": {
+          "$ref": "#/$defs/EngineUserChange"
+        },
+        "relay_admission_only": {
+          "type": "boolean"
+        },
+        "user_list": {
+          "$ref": "#/$defs/EngineUserList"
         }
       },
       "if": {
@@ -2275,7 +2384,180 @@
             }
           }
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "user_change"
+            ]
+          },
+          "then": {
+            "properties": {
+              "name": {
+                "const": "xray"
+              },
+              "version": {
+                "const": "26.10.31"
+              },
+              "allow_unreachable": {
+                "const": false
+              },
+              "run_intent": {
+                "const": "running"
+              },
+              "services": {
+                "maxItems": 0
+              },
+              "revision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              }
+            },
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "routing"
+                  ]
+                },
+                {
+                  "required": [
+                    "outbounds"
+                  ]
+                },
+                {
+                  "required": [
+                    "relay_probe"
+                  ]
+                },
+                {
+                  "required": [
+                    "include_config"
+                  ]
+                },
+                {
+                  "required": [
+                    "recovery_check"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "name": {
+                "not": {
+                  "const": "xray"
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "services": {
+                "items": {
+                  "properties": {
+                    "shared_users": {
+                      "const": false
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "name": {
+                "not": {
+                  "const": "realm"
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "relay_admission_only": {
+                "const": false
+              },
+              "services": {
+                "items": {
+                  "properties": {
+                    "admission_blocked": {
+                      "const": false
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "user_list"
+            ]
+          },
+          "then": {
+            "properties": {
+              "name": {
+                "const": "xray"
+              },
+              "version": {
+                "const": "26.10.31"
+              },
+              "services": {
+                "maxItems": 0
+              },
+              "allow_unreachable": {
+                "const": false
+              },
+              "run_intent": {
+                "const": "running"
+              }
+            },
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "routing"
+                  ]
+                },
+                {
+                  "required": [
+                    "outbounds"
+                  ]
+                },
+                {
+                  "required": [
+                    "relay_probe"
+                  ]
+                },
+                {
+                  "required": [
+                    "include_config"
+                  ]
+                },
+                {
+                  "required": [
+                    "recovery_check"
+                  ]
+                },
+                {
+                  "required": [
+                    "user_change"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
     },
     "EngineResult": {
       "type": "object",
@@ -2337,6 +2619,12 @@
         },
         "relay_probe": {
           "$ref": "#/$defs/RelayProbeResult"
+        },
+        "user_state": {
+          "$ref": "#/$defs/EngineUserState"
+        },
+        "user_page": {
+          "$ref": "#/$defs/EngineUserPage"
         }
       }
     },
@@ -3837,6 +4125,212 @@
             ]
           }
         }
+      ]
+    },
+    "EngineUserChange": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "service_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        },
+        "grant_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "ensure",
+            "revoke",
+            "inspect"
+          ]
+        },
+        "uuid": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "required": [
+        "service_id",
+        "grant_id",
+        "version",
+        "action"
+      ],
+      "if": {
+        "properties": {
+          "action": {
+            "const": "ensure"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "uuid"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "uuid"
+          ]
+        }
+      }
+    },
+    "EngineUserState": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "service_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        },
+        "grant_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "present": {
+          "type": "boolean"
+        },
+        "persistence_pending": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "service_id",
+        "grant_id",
+        "version",
+        "present"
+      ],
+      "if": {
+        "properties": {
+          "present": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "version": {
+            "minimum": 1
+          }
+        }
+      }
+    },
+    "TelemetryEngineUserTraffic": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "engine_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$"
+        },
+        "service_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        },
+        "grant_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "generation": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{32}$"
+        },
+        "uplink": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        },
+        "downlink": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        }
+      },
+      "required": [
+        "engine_id",
+        "service_id",
+        "grant_id",
+        "version",
+        "generation",
+        "uplink",
+        "downlink"
+      ]
+    },
+    "EngineUserList": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "after": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        },
+        "generation": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        }
+      },
+      "required": [],
+      "if": {
+        "required": [
+          "after"
+        ]
+      },
+      "then": {
+        "required": [
+          "generation"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "generation"
+          ]
+        }
+      }
+    },
+    "EngineUserPage": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "grants": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EngineUserState"
+          },
+          "maxItems": 64
+        },
+        "next_after": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        },
+        "generation": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        }
+      },
+      "required": [
+        "grants",
+        "generation"
       ]
     }
   }

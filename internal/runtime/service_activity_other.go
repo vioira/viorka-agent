@@ -15,3 +15,7 @@ func (*Managed) ServiceActivity(context.Context) []*v1.TelemetryEngineServiceAct
 func realmUDPSockets(context.Context, string, string) (map[netip.AddrPort]bool, error) {
 	return nil, errors.New("managed Realm requires Linux")
 }
+
+func realmListenerSockets(context.Context, string, string, string, string) (map[netip.AddrPort]bool, error) {
+	return nil, errors.New("managed Realm requires Linux")
+}

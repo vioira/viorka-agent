@@ -118,10 +118,11 @@ func (t *telemetryClientSession) handle(e v1.Envelope, send func(v1.Envelope) er
 			return true, fmt.Errorf("duplicate telemetry ready")
 		}
 		var ready v1.TelemetryReady
-		if v1.ValidateTelemetryJSON(e.Payload, "TelemetryReady", false) != nil || v1.DecodeTelemetry(e.Payload, &ready, false) != nil || ready.Resources && runtime.GOOS != "linux" || ready.ServiceActivity && !managed.Supported() || ready.Settings == nil || ready.Settings.Validate() != nil {
+		if v1.ValidateTelemetryJSON(e.Payload, "TelemetryReady", false) != nil || v1.DecodeTelemetry(e.Payload, &ready, false) != nil || ready.Resources && runtime.GOOS != "linux" || (ready.UserTraffic || ready.ServiceActivity) && !managed.Supported() || ready.Settings == nil || ready.Settings.Validate() != nil {
 			return true, fmt.Errorf("invalid telemetry ready")
 		}
 		t.client.activitySupported.Store(ready.ServiceActivity)
+		t.client.userTrafficSupported.Store(ready.UserTraffic)
 		t.client.resourcesSupported.Store(ready.Resources)
 		t.client.slowUptimeSupported.Store(ready.SlowUptime)
 		t.client.dailyTrafficSupported.Store(ready.DailyTraffic)
@@ -198,7 +199,7 @@ func (t *telemetryClientSession) start(ready v1.TelemetryReady, send func(v1.Env
 	if c.telemetrySource != nil {
 		sources, err = c.telemetrySource()
 	} else {
-		sources, err = newTelemetrySources(c.cfg, c.store, t.identity, c.log(), c.activitySupported.Load, c.resourcesSupported.Load, c.tcpProbeSupported.Load, c.slowUptimeSupported.Load, c.addresses)
+		sources, err = newTelemetrySources(c.cfg, c.store, t.identity, c.log(), c.activitySupported.Load, c.userTrafficSupported.Load, c.resourcesSupported.Load, c.tcpProbeSupported.Load, c.slowUptimeSupported.Load, c.addresses)
 	}
 	if err != nil {
 		return err

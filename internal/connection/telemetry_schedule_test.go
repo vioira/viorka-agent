@@ -435,3 +435,24 @@ func TestTelemetryReconnectFencesLateCooldown(t *testing.T) {
 		t.Fatal("snapshot did not follow old upload completion")
 	}
 }
+
+func TestSharedTrafficPagesUseCurrentTransport(t *testing.T) {
+	s, at := scheduleFixture(t, v1.DefaultTelemetrySettings())
+	batch := windowFixture(t)
+	f := *batch.Full[0]
+	f.SampledAt = at
+	s.cadence.full = at.Add(180 * time.Second)
+	err := s.collected(telemetryWorkResult{kind: 1, value: pagedUserTraffic{sample: &f, more: true}})
+	if err != nil || !s.postWanted || !s.cadence.full.Equal(at.Add(2*time.Second)) {
+		t.Fatal("subsequent page deferred", err)
+	}
+	s.cadence.realtime = true
+	s.postWanted = false
+	s.cadence.full = at.Add(180 * time.Second)
+	f.Sequence++
+	f.SampledAt = at.Add(2 * time.Second)
+	err = s.collected(telemetryWorkResult{kind: 1, value: pagedUserTraffic{sample: &f}})
+	if err != nil || !s.liveWanted || s.postWanted || !s.cadence.full.Equal(at.Add(180*time.Second)) {
+		t.Fatal("last page changed transport or cadence", err)
+	}
+}

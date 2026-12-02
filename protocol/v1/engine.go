@@ -13,6 +13,7 @@ import (
 )
 
 const RelayProbeCapability = "engine.relay.probe.v1"
+const EngineRelayAdmissionCapability = "engine.relay.admission.v1"
 const RealmUDPCapability = "engine.relay.udp.v1"
 
 var relayRuleID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
@@ -65,18 +66,71 @@ const ShadowsocksInboundCapability = "engine.inbound.shadowsocks.v1"
 const ShadowsocksOutboundCapability = "engine.outbound.shadowsocks.v1"
 
 const EngineCapability = "engine.manage.v8"
+const EngineUserCapability = "engine.user.xray.v1"
+const EngineUserListOperation = "engine.user.list"
+const EngineUserOperation = "engine.user.change"
+
+type EngineUserTraffic = TelemetryEngineUserTraffic
+
 const EngineRecoveryCapability = "engine.recovery.v1"
 const EngineRecoverOperation = "engine.recover"
 
+func (c EngineCommand) UsesSharedUsers() bool {
+	for _, svc := range c.Services {
+		if svc != nil && svc.SharedUsers {
+			return true
+		}
+	}
+	return false
+}
+
 func EngineOperation(op string) bool {
 	switch op {
-	case "engine.install", "engine.upgrade", "engine.start", "engine.stop", "engine.uninstall", "engine.apply", "engine.inspect", EngineRecoverOperation:
+	case "engine.install", "engine.upgrade", "engine.start", "engine.stop", "engine.uninstall", "engine.apply", "engine.inspect", EngineRecoverOperation, EngineUserOperation, EngineUserListOperation:
 		return true
 	}
 	return false
 }
 func (c EngineCommand) Validate(operation string) error {
 	bad := errors.New("invalid engine command")
+	if c.RelayAdmissionOnly && (operation != "engine.apply" || c.Name != "realm" || c.Version != EngineVersion("realm")) {
+		return bad
+	}
+	if (operation == EngineUserListOperation) != (c.UserList != nil) {
+		return bad
+	}
+	if l := c.UserList; l != nil {
+		if c.Name != "xray" || c.Version != EngineVersion("xray") || c.Revision == 0 || c.RunIntent != "running" || c.AllowUnreachable || (l.After == "") != (l.Generation == "") {
+			return bad
+		}
+		if l.After != "" && (!relayRuleID.MatchString(l.After) || len(l.Generation) != 32 || strings.ToLower(l.Generation) != l.Generation) {
+			return bad
+		}
+		if _, err := hex.DecodeString(l.Generation); err != nil {
+			return bad
+		}
+	}
+	if (operation == EngineUserOperation) != (c.UserChange != nil) {
+		return bad
+	}
+	if u := c.UserChange; u != nil {
+		if c.Name != "xray" || c.Version != EngineVersion("xray") || c.Revision == 0 || c.RunIntent != "running" || c.AllowUnreachable ||
+			!relayRuleID.MatchString(u.GrantID) || !relayRuleID.MatchString(u.ServiceID) || u.Version == 0 || u.Version > 1<<53-1 {
+			return bad
+		}
+		switch u.Action {
+		case "ensure":
+			if !tuicUUID.MatchString(u.Uuid) {
+				return bad
+			}
+		case "revoke", "inspect":
+			if u.Uuid != "" {
+				return bad
+			}
+		default:
+			return bad
+		}
+	}
 	if operation == EngineRecoverOperation && (c.Revision != 0 || c.RunIntent != "running" || c.AllowUnreachable) {
 		return bad
 	}
@@ -124,6 +178,12 @@ func (c EngineCommand) Validate(operation string) error {
 				}
 			}
 		}
+		if s.AdmissionBlocked && c.Name != "realm" {
+			return bad
+		}
+		if s.SharedUsers && (c.Name != "xray" || c.Version != EngineVersion("xray") || s.Protocol != "" || s.Uuid != "") {
+			return bad
+		}
 		if !s.validCertificateReference() {
 			return bad
 		}
@@ -170,14 +230,7 @@ func (c EngineCommand) Validate(operation string) error {
 			if _, err := netip.ParseAddr(s.ServerName); err == nil {
 				return bad
 			}
-			if len(s.Uuid) != 36 {
-				return bad
-			}
-			raw := strings.ReplaceAll(s.Uuid, "-", "")
-			if len(raw) != 32 {
-				return bad
-			}
-			if _, err := hex.DecodeString(raw); err != nil {
+			if !s.SharedUsers && !tuicUUID.MatchString(s.Uuid) {
 				return bad
 			}
 			key, err := base64.RawURLEncoding.DecodeString(s.PrivateKey)

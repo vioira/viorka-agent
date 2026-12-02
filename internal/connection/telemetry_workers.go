@@ -35,7 +35,12 @@ type telemetrySources struct {
 
 // Production sources are instantiated once per Agent run. Reconnecting or
 // changing cadence never reconstructs CPU/network/disk/traffic baselines.
-func newTelemetrySources(cfg config.Local, store *state.Store, id state.Identity, logger *slog.Logger, serviceActivity, resources, probeEnabled, slowUptime func() bool, addresses *collector.PublicIPs) (telemetrySources, error) {
+type pagedUserTraffic struct {
+	sample *v1.TelemetryFull
+	more   bool
+}
+
+func newTelemetrySources(cfg config.Local, store *state.Store, id state.Identity, logger *slog.Logger, serviceActivity, userTraffic, resources, probeEnabled, slowUptime func() bool, addresses *collector.PublicIPs) (telemetrySources, error) {
 	fast, err := collector.NewTelemetryFast(cfg.NetworkFilter)
 	if err != nil {
 		return telemetrySources{}, err
@@ -88,8 +93,16 @@ func newTelemetrySources(cfg config.Local, store *state.Store, id state.Identity
 			value, err := full.SampleWithResources(ctx, at, resources())
 			if err == nil {
 				value.TcpProbes = snapshot
+
 				if serviceActivity() {
 					value.ServiceActivity = engines.ServiceActivity(ctx)
+				}
+				if userTraffic() {
+					var paged, more bool
+					value.UserTraffic, paged, more = engines.UserTraffic(ctx)
+					if paged {
+						return pagedUserTraffic{value, more}, nil
+					}
 				}
 			}
 			return value, err
