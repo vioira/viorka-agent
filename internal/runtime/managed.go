@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -492,7 +493,7 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 				return fail("engine_result_unknown")
 			}
 			for _, service := range old.Command.Services {
-				if service.ID == p.RuleID && service.Enabled {
+				if service.ID == p.RuleID && service.Enabled && service.Protocol != "udp" {
 					r.RelayProbe = probeManagedRelay(ctx, p, service)
 					return r, nil
 				}
@@ -643,10 +644,10 @@ func (m *Managed) healthy(ctx context.Context, c v1.EngineCommand) error {
 			return err
 		}
 		if m.ctl(ctx, c.Name, "is-active") == nil {
-			failed := failedListeners(ctx, pending, nil)
+			failed := m.failedListeners(ctx, pending, nil)
 			if len(failed) == 0 && len(pending) < len(all) {
 				// A listener that passed an earlier round may have gone down.
-				failed = failedListeners(ctx, all, pending)
+				failed = m.failedListeners(ctx, all, pending)
 			}
 			if len(failed) == 0 {
 				return ctx.Err()
@@ -667,8 +668,10 @@ func (m *Managed) healthy(ctx context.Context, c v1.EngineCommand) error {
 	reportReason(ctx, "引擎进程或监听端口未通过健康检查", nil)
 	return errors.New("health failed")
 }
-func failedListeners(ctx context.Context, services, checked []*v1.EngineService) []*v1.EngineService {
+func (m *Managed) failedListeners(ctx context.Context, services, checked []*v1.EngineService) []*v1.EngineService {
 	var failed []*v1.EngineService
+	var udpSockets map[netip.AddrPort]bool
+	checkedUDP := false
 	for _, service := range services {
 		if slices.Contains(checked, service) {
 			continue
@@ -678,6 +681,20 @@ func failedListeners(ctx context.Context, services, checked []*v1.EngineService)
 		}
 		host := localProbeHost(service.ListenHost)
 		var err error
+		if service.Protocol == "udp" {
+			if !checkedUDP {
+				udpSockets, err = realmUDPSockets(ctx, "/proc", m.root)
+				checkedUDP = true
+				if err != nil {
+					m.logger.Debug("Realm UDP listeners unavailable", "error", err)
+				}
+			}
+			ip, err := netip.ParseAddr(service.ListenHost)
+			if err != nil || !udpSockets[netip.AddrPortFrom(ip, uint16(service.ListenPort))] {
+				failed = append(failed, service)
+			}
+			continue
+		}
 		if v1.IsQUICInbound(service.Protocol) {
 			err = checkQUIC(ctx, host, service)
 		} else {

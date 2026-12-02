@@ -21,6 +21,9 @@ func Render(c v1.EngineCommand) ([]byte, error) {
 		for _, s := range c.Services {
 			if s.Enabled {
 				fmt.Fprintf(&b, "\n[[endpoints]]\nlisten = %q\nremote = %q\n", net.JoinHostPort(s.ListenHost, strconv.FormatUint(s.ListenPort, 10)), net.JoinHostPort(s.TargetHost, strconv.FormatUint(s.TargetPort, 10)))
+				if s.Protocol == "udp" {
+					b.WriteString("network = { no_tcp = true, use_udp = true }\n")
+				}
 			}
 		}
 		return []byte(b.String()), nil

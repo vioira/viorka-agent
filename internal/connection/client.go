@@ -353,7 +353,7 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 	}
 	quicEnabled := managed.Supported() && managed.SupportsQUIC()
 	if quicEnabled {
-		capabilities = append(capabilities, v1.Hysteria2Capability, v1.TUICCapability, v1.CertificateCapability)
+		capabilities = append(capabilities, v1.Hysteria2Capability, v1.TUICCapability, v1.CertificateCapability, v1.RealmUDPCapability)
 	}
 	if managed.Supported() {
 		if c.telemetryEnabled {
@@ -828,6 +828,9 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 			if certTask || v1.EngineOperation(d.Operation) {
 				if d.Engine != nil && !quicEnabled {
 					for _, svc := range d.Engine.Services {
+						if svc != nil && svc.Protocol == "udp" {
+							return connectionError("task", "realm_udp_unavailable", nil)
+						}
 						if svc != nil && v1.IsQUICInbound(svc.Protocol) {
 							return connectionError("task", "quic_inbound_unavailable", nil)
 						}

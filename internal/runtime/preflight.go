@@ -39,7 +39,7 @@ func preflight(ctx context.Context, c, old v1.EngineCommand, running bool) error
 			var l io.Closer
 			var err error
 			addr := net.JoinHostPort(s.ListenHost, strconv.FormatUint(s.ListenPort, 10))
-			if v1.IsQUICInbound(s.Protocol) {
+			if v1.InboundNetwork(s.Protocol) == "udp" {
 				l, err = lc.ListenPacket(ctx, "udp", addr)
 			} else {
 				l, err = lc.Listen(ctx, "tcp", addr)
@@ -73,7 +73,8 @@ func preflight(ctx context.Context, c, old v1.EngineCommand, running bool) error
 				}
 			}
 		}
-		if err == nil {
+		// UDP has no connection handshake. DNS and loop checks above still apply.
+		if err == nil && s.Protocol != "udp" {
 			addr := net.JoinHostPort(s.TargetHost, strconv.FormatUint(s.TargetPort, 10))
 			dialer := net.Dialer{Timeout: 3 * time.Second}
 			if c.Name == "realm" {

@@ -51,7 +51,7 @@ func ValidateEngineConfiguration(name string, config *EngineConfiguration) error
 			// options. Reject anything outside that format at the trust boundary.
 			for _, line := range strings.Split(file.Content, "\n") {
 				line = strings.TrimSpace(line)
-				if line == "" || line == "[log]" || line == "[network]" || line == "[[endpoints]]" || line == `level = "off"` || line == "no_tcp = false" || line == "use_udp = false" {
+				if line == "" || line == "[log]" || line == "[network]" || line == "[[endpoints]]" || line == `level = "off"` || line == "no_tcp = false" || line == "use_udp = false" || line == "network = { no_tcp = true, use_udp = true }" {
 					continue
 				}
 				if !strings.HasPrefix(line, `listen = "`) && !strings.HasPrefix(line, `remote = "`) {

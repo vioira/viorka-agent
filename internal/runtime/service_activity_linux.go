@@ -92,13 +92,7 @@ func boundedEntries(path string, limit int) ([]os.DirEntry, error) {
 
 // Build the inode allowlist from descriptors of the exact managed executable.
 // A foreign process bound to the same port cannot supply a customer's peer IP.
-func managedSocketOwners(ctx context.Context, proc, root string, listeners []serviceListener) (map[string]string, error) {
-	binaries := make(map[string]string)
-	for _, l := range listeners {
-		if l.enabled && l.network == "tcp" {
-			binaries[filepath.Join(root, l.name, l.name)] = l.name
-		}
-	}
+func managedSocketOwners(ctx context.Context, proc string, binaries map[string]string) (map[string]string, error) {
 	owners := make(map[string]string)
 	if len(binaries) == 0 {
 		return owners, nil
@@ -224,16 +218,18 @@ func observedSockets(ctx context.Context, path string, owners map[string]string,
 }
 
 func collectTCPPeers(ctx context.Context, proc, root string, listeners []serviceListener) error {
-	owners, err := managedSocketOwners(ctx, proc, root, listeners)
-	if err != nil || len(owners) == 0 {
-		return err
-	}
 	observations := make([]peerSnapshot, len(listeners))
 	byPort := make(map[uint16][]int)
+	binaries := make(map[string]string)
 	for i, l := range listeners {
 		if l.enabled && l.network == "tcp" {
+			binaries[filepath.Join(root, l.name, l.name)] = l.name
 			byPort[l.addr.Port()] = append(byPort[l.addr.Port()], i)
 		}
+	}
+	owners, err := managedSocketOwners(ctx, proc, binaries)
+	if err != nil || len(owners) == 0 {
+		return err
 	}
 	for _, name := range []string{"tcp", "tcp6"} {
 		err := observedSockets(ctx, filepath.Join(proc, "net", name), owners, byPort, listeners, observations)
@@ -252,4 +248,46 @@ func collectTCPPeers(ctx context.Context, proc, root string, listeners []service
 		}
 	}
 	return nil
+}
+
+// An unconnected UDP socket owned by the managed Realm binary verifies the
+// listener even if the destination application does not answer unsolicited data.
+func realmUDPSockets(ctx context.Context, proc, root string) (map[netip.AddrPort]bool, error) {
+	owners, err := managedSocketOwners(ctx, proc, map[string]string{filepath.Join(root, "realm", "realm"): "realm"})
+	if err != nil || len(owners) == 0 {
+		return nil, err
+	}
+	listeners := make(map[netip.AddrPort]bool)
+	for _, table := range []string{"udp", "udp6"} {
+		f, err := os.Open(filepath.Join(proc, "net", table))
+		if table == "udp6" && os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		scanner := bufio.NewScanner(f)
+		for n := 0; scanner.Scan(); n++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if n > 1048576 {
+				return nil, errors.New("UDP observation limit exceeded")
+			}
+			fields := strings.Fields(scanner.Text())
+			if n == 0 || len(fields) < 10 || fields[3] != "07" || owners[fields[9]] != "realm" {
+				continue
+			}
+			addr, err := procEndpoint(fields[1])
+			if err != nil {
+				return nil, err
+			}
+			listeners[addr] = true
+		}
+		if err := scanner.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return listeners, nil
 }

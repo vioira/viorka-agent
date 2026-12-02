@@ -67,17 +67,17 @@ Agent 在受支持的 Linux 节点上通过 `internal/runtime`（`Managed` 实�
 - **`xray`（单文件 `config.json`）**：
   - 支持明文 SOCKS5 和 HTTP 代理、Hysteria2、Shadowsocks TCP 或 VLESS（`xtls-rprx-vision`、`network: "raw"`）+ REALITY 入站与固定 `freedom` 直连出站；使用 `xray run -test -c <staging>` 校验。
 - **`realm`（单文件 `config.toml`）**：
-  - 仅 TCP 转发（`no_tcp = false`、`use_udp = false`、`[log] level = "off"`）；Realm 2.9.6 无原生配置检查参数，使用严格渲染一致性核对加启动后端口健康检查。
+  - 默认规则转发 TCP。具备 `engine.relay.udp.v1` 能力的 Agent 支持 UDP 规则，每个 UDP 端点设置 `network = { no_tcp = true, use_udp = true }`。Realm 2.9.6 使用渲染一致性核对。启动后对 TCP 监听执行拨号，对 UDP 监听核对受管进程持有的套接字与配置地址。
 
 SOCKS5 与 HTTP 入口分别要求协商 `engine.inbound.socks5.v1` 和 `engine.inbound.http.v1`。客户端用服务独立的用户名、密码认证。受信任内网的程序可用 SOCKS5 建立 TCP 连接，或用 HTTP 代理发送请求和建立 CONNECT 隧道。
 
 ### 4.2 预检、健康检查与回滚
 
-1. **应用前预检（`preflight.go`）**：检查启用服务 TCP 监听端口是否冲突（跳过当前运行中同引擎已占用的 `(host, port)`）；SOCKS5、HTTP 和 SS 入站完成端口检查后即可进入原生配置校验。对有握手或转发目标的服务，DNS 解析目标地址（5 秒）并拒绝指向本机相同端口的自循环；直连探测目标可达性（3 秒：Realm 执行 TCP 拨号，可通过 `allow_unreachable` 显式豁免；sing-box/Xray 执行 TLS 1.3 握手）。
+1. **应用前预检（`preflight.go`）**：按 TCP 或 UDP 检查启用服务的监听端口，跳过当前引擎已占用的同协议、同地址端口。SOCKS5、HTTP 和 SS 入站完成端口检查后即可进入原生配置校验。对有握手或转发目标的服务，解析目标地址（5 秒）并拒绝指向本机相同端口的自循环。Realm TCP 另执行 TCP 拨号（3 秒），sing-box/Xray REALITY 执行 TLS 1.3 握手。UDP 的远端可达性须由对应应用协议验证。
 2. **服务模板**：
    - systemd：`/etc/systemd/system/viorka-engine-<name>.service`（`0644`），含 `# Managed exclusively by Viorka Agent` 标记、`NoNewPrivileges=true`、`UMask=0077`、`LimitNOFILE=65536`、`Restart=on-failure`（10s 间隔、120s 最多 3 次）、日志输出 `/dev/null`。
    - OpenRC：`/etc/init.d/viorka-engine-<name>`（`0755`），基于 `supervise-daemon`，同样配置 10s/3 次/120s 崩溃恢复、`umask=0077` 与 `/dev/null` 输出。
-3. **健康检查**：最多轮询 10 次（间隔 300ms），确认服务 `is-active` 且每个启用服务监听端口本地 TCP 拨号成功（超时 300ms）。 仅在服务管理器报告 active 后探测端口。失败时优先重试尚未就绪的监听；成功前同轮复核其他监听。重新进入非活动状态会清除本轮进程的已通过记录。
+3. **健康检查**：最多轮询 10 次（间隔 300ms），服务管理器报告 active 后，核对启用的每个监听。TCP 执行本地拨号（超时 300ms），QUIC 入站验证本地握手与证书，Realm UDP 核对进程持有的监听套接字。失败时优先重试尚未就绪的监听；成功前同轮复核其他监听。重新进入非活动状态会清除本轮进程的已通过记录。
 4. **切换与回滚**。`apply` 切换配置后，服务操作或健康检查失败会触发回滚。`upgrade` 替换二进制后，配置校验、重启或健康检查失败会触发回滚。Agent 在独立于任务取消的 30 秒窗口内尝试恢复旧配置或二进制及原运行状态。回滚失败返回 `engine_rollback_failed`（`degraded`）。
 5. **保存修订**。服务操作和适用的健康检查完成后，Agent 才把新修订写入 `state.json`。`apply` 目标为停止时，停止服务后即可保存修订。若 `apply` 或 `upgrade` 在最后写入状态时失败，任务返回 `engine_io_failed`，此时新配置或二进制可能已经生效。
 
@@ -85,7 +85,7 @@ SOCKS5 与 HTTP 入口分别要求协商 `engine.inbound.socks5.v1` 和 `engine.
 
 - **任务阶段诊断**。写入 `engine-tasks.json` 的引擎任务会更新执行阶段（`prepare`、`verify_binary`、`install_dependencies`、`download`、`checksum`、`extract`、`install_binary`、`install_service`、`backup`、`validate`、`preflight`、`apply_config`、`start`、`stop`、`enable`、`disable`、`inspect`、`health`、`rollback`、`persist_state`）。任务失败时返回脱敏诊断（阶段、分类原因、可选 HTTP 状态码或退出码）。若进程在任务中途异常中断，重投时直接返回 `engine_result_unknown`（`interrupted: true`）并拒绝重复执行副作用。
 - **读取生效配置（`include_config=true`）**：验证文件 `0600`、总大小不超过 32 KiB（JSON 编码上限 48 KiB）且与最后成功渲染结果字节一致后返回原生配置正文。
-- **Realm 线路检查（`engine.relay.probe.v1`）**：在 `engine.inspect` 中携带 `relay_probe` 与 `applied_revision`，仅当受管 Realm 运行中且本地修订匹配时，从本地 `state.json` 读取规则监听和目标地址执行限时 3 秒 TCP 拨号并分别回报结果（`passed`/`timeout`/`dns`/`refused`/`unreachable`），不接受请求中注入任意探测地址。
+- **Realm TCP 线路检查（`engine.relay.probe.v1`）**：在 `engine.inspect` 中携带 `relay_probe` 与 `applied_revision`，仅当受管 Realm 运行中、TCP 规则启用且本地修订匹配时，从本地 `state.json` 读取规则监听和目标地址执行限时 3 秒 TCP 拨号并分别回报结果（`passed`/`timeout`/`dns`/`refused`/`unreachable`），不接受请求中注入任意探测地址。
 
 ## 6. 当前未实现与验收边界
 

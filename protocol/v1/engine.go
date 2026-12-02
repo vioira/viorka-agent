@@ -13,6 +13,7 @@ import (
 )
 
 const RelayProbeCapability = "engine.relay.probe.v1"
+const RealmUDPCapability = "engine.relay.udp.v1"
 
 var relayRuleID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
@@ -38,7 +39,7 @@ const TUICCapability = "engine.inbound.tuic.v1"
 func IsQUICInbound(protocol string) bool { return protocol == "hysteria2" || protocol == "tuic" }
 
 func InboundNetwork(protocol string) string {
-	if IsQUICInbound(protocol) {
+	if IsQUICInbound(protocol) || protocol == "udp" {
 		return "udp"
 	}
 	return "tcp"
@@ -155,7 +156,7 @@ func (c EngineCommand) Validate(operation string) error {
 			}
 			continue
 		}
-		if s.Protocol != "" || s.Method != "" || s.Password != "" || s.TargetPort < 1 || s.TargetPort > 65535 || !engineHost(s.TargetHost) {
+		if (s.Protocol != "" && !(c.Name == "realm" && s.Protocol == "udp")) || s.Method != "" || s.Password != "" || s.TargetPort < 1 || s.TargetPort > 65535 || !engineHost(s.TargetHost) {
 			return bad
 		}
 		if c.Name == "realm" {

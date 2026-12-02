@@ -1825,7 +1825,8 @@
             "hysteria2",
             "tuic",
             "socks5",
-            "http"
+            "http",
+            "udp"
           ]
         },
         "method": {
@@ -2132,6 +2133,43 @@
               ]
             }
           }
+        },
+        {
+          "if": {
+            "required": [
+              "protocol"
+            ],
+            "properties": {
+              "protocol": {
+                "const": "udp"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "target_host": {
+                "minLength": 1
+              },
+              "target_port": {
+                "minimum": 1
+              },
+              "server_name": {
+                "const": ""
+              },
+              "uuid": {
+                "const": ""
+              },
+              "private_key": {
+                "const": ""
+              },
+              "short_ids": {
+                "maxItems": 0
+              },
+              "method": false,
+              "password": false,
+              "certificate_id": false
+            }
+          }
         }
       ]
     },
@@ -2201,6 +2239,41 @@
         },
         "relay_probe": {
           "$ref": "#/$defs/RelayProbe"
+        }
+      },
+      "if": {
+        "properties": {
+          "name": {
+            "const": "realm"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "services": {
+            "items": {
+              "properties": {
+                "protocol": {
+                  "const": "udp"
+                }
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "services": {
+            "items": {
+              "properties": {
+                "protocol": {
+                  "not": {
+                    "const": "udp"
+                  }
+                }
+              }
+            }
+          }
         }
       }
     },

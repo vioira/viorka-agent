@@ -73,6 +73,24 @@ func TestRenderUsesSeparateNativeFormats(t *testing.T) {
 		})
 	}
 }
+func TestRealmUDPOnlyAppliesToSelectedEndpoint(t *testing.T) {
+	cmd := renderCommand(t, "realm")
+	udp := *cmd.Services[0]
+	udp.ID, udp.Protocol = "quic-forward", "udp"
+	cmd.Services = append(cmd.Services, &udp)
+	raw, err := Render(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	endpoints := strings.Split(string(raw), "[[endpoints]]")
+	if len(endpoints) != 3 || strings.Contains(endpoints[1], "use_udp") || !strings.Contains(endpoints[2], "network = { no_tcp = true, use_udp = true }") {
+		t.Fatalf("unexpected endpoint networks: %s", raw)
+	}
+	if err := v1.ValidateEngineConfiguration("realm", &v1.EngineConfiguration{Revision: cmd.Revision, Files: []*v1.EngineConfigFile{{Name: "config.toml", Content: string(raw)}}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestExtractRejectsLinksAndDuplicateBinaries(t *testing.T) {
 	for _, kind := range []string{"valid", "symlink", "duplicate"} {
 		var out bytes.Buffer
