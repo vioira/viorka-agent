@@ -522,6 +522,9 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 		}
 	}
 	if operation == "engine.inspect" {
+		if err := checkpoint(ctx, "inspect"); err != nil {
+			return fail("engine_io_failed")
+		}
 		if c.Name == "realm" && (admissionPolicyExists(dir) || relayBlocked(old.Command)) && setRelayAdmission(ctx, old.Command, true) != nil {
 			return fail("engine_result_unknown")
 		}
@@ -529,16 +532,30 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 		if len(old.Command.Services) > 0 || splitConfig {
 			if splitConfig {
 				if err := inspectSingbox(dir, old.Command); err != nil {
-					return fail("engine_result_unknown")
+					switch {
+					case errors.Is(err, errSingboxConfigMismatch):
+						reportReason(ctx, "sing-box 配置文件与最后应用的配置不一致", nil)
+					case errors.Is(err, os.ErrNotExist):
+						reportReason(ctx, "sing-box 配置文件或链接目标缺失", nil)
+					default:
+						reportReason(ctx, "无法核对 sing-box 配置，请检查配置链接和文件权限", nil)
+					}
+					return fail("engine_config_unavailable")
 				}
 			} else {
 				expected, err := m.renderManaged(dir, old.Command)
 				if err != nil {
-					return fail("engine_result_unknown")
+					reportReason(ctx, "无法根据节点保存的状态重建已应用配置", nil)
+					return fail("engine_config_unavailable")
 				}
 				actual, err := os.ReadFile(filepath.Join(dir, configName(c.Name)))
-				if err != nil || !bytes.Equal(expected, actual) {
-					return fail("engine_result_unknown")
+				if err != nil {
+					reportFailure(ctx, err)
+					return fail("engine_config_unavailable")
+				}
+				if !bytes.Equal(expected, actual) {
+					reportReason(ctx, "节点配置文件与最后应用的配置不一致", nil)
+					return fail("engine_config_unavailable")
 				}
 			}
 			if c.RelayProbe == nil && r.Status == "running" && m.healthy(ctx, old.Command) != nil {

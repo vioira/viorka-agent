@@ -111,13 +111,15 @@ func switchSingbox(dir, generation string) error {
 	return syncEngineDir(dir)
 }
 
+var errSingboxConfigMismatch = errors.New("sing-box configuration differs from applied state")
+
 func inspectSingbox(dir string, c v1.EngineCommand) error {
 	generation, err := singboxGeneration(dir)
 	if err != nil {
 		return err
 	}
 	if generation == "" {
-		return errors.New("missing configuration")
+		return os.ErrNotExist
 	}
 	expected, err := renderSingboxFiles(c)
 	if err != nil {
@@ -129,27 +131,30 @@ func inspectSingbox(dir string, c v1.EngineCommand) error {
 		return err
 	}
 	if len(entries) != len(expected) {
-		return errors.New("configuration file set changed")
+		return errSingboxConfigMismatch
 	}
 	for _, entry := range entries {
 		want, ok := expected[entry.Name()]
 		if !ok {
-			return errors.New("unexpected configuration file")
+			return errSingboxConfigMismatch
 		}
 		p := filepath.Join(path, entry.Name())
 		info, err := os.Lstat(p)
 		if err != nil {
 			return err
 		}
-		if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() != int64(len(want)) {
+		if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
 			return errors.New("unsafe configuration file")
+		}
+		if info.Size() != int64(len(want)) {
+			return errSingboxConfigMismatch
 		}
 		actual, err := os.ReadFile(p)
 		if err != nil {
 			return err
 		}
 		if !bytes.Equal(want, actual) {
-			return errors.New("configuration changed")
+			return errSingboxConfigMismatch
 		}
 	}
 	return nil

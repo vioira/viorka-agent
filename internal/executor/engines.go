@@ -43,6 +43,11 @@ func (e *Executor) ExecuteEngine(ctx context.Context, d v1.TaskDispatch) (reply 
 		if retErr != nil {
 			logger.Error("Engine task failed", "stage", stage, "error", retErr, "duration", time.Since(started))
 		} else if reply.ErrorCode != "" {
+			if stage == "journal_result" && reply.Engine != nil && reply.Engine.Diagnostic != nil {
+				diagnostic := reply.Engine.Diagnostic
+				logger.Error("Engine task failed", "stage", diagnostic.Stage, "error_code", reply.ErrorCode, "reason", diagnostic.Message, "duration", time.Since(started))
+				return
+			}
 			logger.Error("Engine task failed", "stage", stage, "error_code", reply.ErrorCode, "duration", time.Since(started))
 		} else {
 			logger.Info("Engine task completed", "state", reply.State, "duration", time.Since(started))

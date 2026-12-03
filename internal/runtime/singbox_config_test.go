@@ -193,6 +193,55 @@ func TestSingboxReplacementValidationAndInspection(t *testing.T) {
 	}
 }
 
+func TestStoppedSingboxInspectReportsConfigurationMismatch(t *testing.T) {
+	m, dir, applied := singboxFixture(t)
+	ctx := context.Background()
+	m.supported = func() bool { return true }
+	if err := os.Chmod(m.root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	applied.RunIntent = "stopped"
+	_, cleanup, code := m.prepareConfig(ctx, dir, applied)
+	if code != "" {
+		t.Fatal(code)
+	}
+	cleanup()
+	if err := m.save(ctx, applied.Name, managedState{EngineID: "engine", Command: applied, Installed: true}); err != nil {
+		t.Fatal(err)
+	}
+	binary := filepath.Join(dir, "sing-box")
+	m.run = func(_ context.Context, path string, args ...string) error {
+		switch {
+		case path == systemctl() && len(args) == 2 && args[0] == "is-active":
+			return errors.New("inactive")
+		case path == binary && len(args) == 1 && args[0] == "version":
+			return nil
+		default:
+			t.Fatalf("unexpected command during inspection: %s %v", path, args)
+			return nil
+		}
+	}
+	check := v1.EngineCommand{Name: applied.Name, Version: applied.Version, Revision: applied.Revision + 1, RunIntent: "stopped"}
+	result, err := m.Execute(ctx, "engine", "engine.inspect", check)
+	if err != nil || result.Status != "stopped" || result.ErrorCode != "" {
+		t.Fatalf("valid stopped engine: %+v, %v", result, err)
+	}
+
+	config := filepath.Join(dir, "conf.d", "00-base.json")
+	if err := os.WriteFile(config, []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	tracked, diagnostics := TrackDiagnostics(ctx, nil)
+	result, err = m.Execute(tracked, "engine", "engine.inspect", check)
+	if err != nil || result.Status != "stopped" || result.ErrorCode != "engine_config_unavailable" {
+		t.Fatalf("changed stopped engine: %+v, %v", result, err)
+	}
+	d := diagnostics.Result(result.ErrorCode)
+	if !v1.ValidEngineDiagnostic(d) || d.Stage != "inspect" || d.Message != "sing-box 配置文件与最后应用的配置不一致" || d.Interrupted {
+		t.Fatalf("unexpected inspection diagnostic: %+v", d)
+	}
+}
+
 func TestSingboxRejectsUnmanagedDirectoryAndEscapingLink(t *testing.T) {
 	for _, kind := range []string{"directory", "link", "dangling"} {
 		t.Run(kind, func(t *testing.T) {
