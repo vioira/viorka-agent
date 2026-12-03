@@ -2,7 +2,6 @@ package connection
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"sync"
 
@@ -14,6 +13,7 @@ type telemetryFrameRequest struct {
 	raw    []byte
 	id     string
 	count  uint64
+	daily  []*v1.TelemetryDailyTraffic
 	result chan error
 }
 
@@ -52,11 +52,11 @@ func (b *telemetryWSS) delivery() telemetryFrameDelivery {
 	}
 	return p.deliver
 }
-func (p *telemetryWSSPort) deliver(ctx context.Context, raw []byte, id string, count uint64) error {
+func (p *telemetryWSSPort) deliver(ctx context.Context, raw []byte, id string, count uint64, daily []*v1.TelemetryDailyTraffic) error {
 	if len(raw) == 0 || len(raw) > v1.TelemetryMaxFrameBytes || id == "" || count == 0 || count > 310 {
 		return &telemetryUploadError{Code: "invalid_batch"}
 	}
-	request := &telemetryFrameRequest{ctx: ctx, raw: raw, id: id, count: count, result: make(chan error, 1)}
+	request := &telemetryFrameRequest{ctx: ctx, raw: raw, id: id, count: count, daily: daily, result: make(chan error, 1)}
 	select {
 	case <-p.done:
 		return &telemetryUploadError{Code: "network_error"}
@@ -103,6 +103,7 @@ func (p *telemetryWSSPort) write(request *telemetryFrameRequest, send func(conte
 		request.result <- &telemetryUploadError{Code: "network_error", Cause: err}
 		return err
 	}
+	request.raw = nil
 	return nil
 }
 
@@ -130,9 +131,7 @@ func (p *telemetryWSSPort) receipt(e v1.Envelope) bool {
 		err = &telemetryUploadError{Code: receipt.ErrorCode}
 	}
 	if err == nil {
-		var envelope v1.Envelope
-		var batch v1.TelemetryBatch
-		if json.Unmarshal(pending.raw, &envelope) != nil || json.Unmarshal(envelope.Payload, &batch) != nil || !validDailyAcks(receipt.DailyTrafficAcks, batch.DailyTraffic) {
+		if !validDailyAcks(receipt.DailyTrafficAcks, pending.daily) {
 			err = &telemetryUploadError{Code: "invalid_response"}
 		} else if p.dailyAck != nil {
 			p.dailyAck(receipt.DailyTrafficAcks)

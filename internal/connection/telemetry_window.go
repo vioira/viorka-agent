@@ -3,7 +3,9 @@ package connection
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
+	"strings"
 	"time"
 
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
@@ -21,56 +23,55 @@ const (
 )
 
 type telemetrySample struct {
-	slowUptime bool
-	resources  bool
-	kind       int
-	sequence   uint64
-	at         time.Time
-	raw        json.RawMessage
+	kind      int
+	sequence  uint64
+	at        time.Time
+	raw       json.RawMessage
+	features  telemetryFeatures
+	meterOnly bool
+	sent      bool // An attempt may have been accepted even when its receipt was lost.
 }
 type telemetryWindow struct {
-	restoreLatest bool // Include cached groups once after reconnect.
-	pending       []telemetrySample
-	latest        [3]*telemetrySample
-	sequence      [3]uint64
-	bytes         int // pending only; usage includes flight and unshared latest snapshots
-	maxBytes      int
-	inflight      *telemetryFlight
+	restoreLatest                 bool // Include cached groups once after reconnect.
+	pending                       telemetryDeque
+	latest                        [3]*telemetrySample
+	sequence                      [3]uint64
+	maxBytes                      int
+	inflight                      *telemetryFlight
+	history                       telemetryHistoryCache
+	historyEnabled, preferHistory bool
 
-	droppedLimit, droppedExpired, droppedOversized, retried, acknowledged uint64
+	droppedLimit, droppedExpired, droppedOversized, droppedUnsupported, retried, acknowledged uint64
 }
 type telemetryFlight struct {
 	samples []telemetrySample
 	daily   []*v1.TelemetryDailyTraffic
+	bytes   int
+	last    [3]uint64
 	// Written only by the sender; read only after the result channel handoff.
 	acknowledged int
 }
 
 func (w *telemetryWindow) limits() (int, int) {
-	if w.maxBytes == 1<<20 {
+	switch w.maxBytes {
+	case 256 << 10:
+		return 256 << 10, 256
+	case 1 << 20:
 		return 1 << 20, 1024
+	default:
+		return telemetryBufferBytes, telemetryBufferSamples
 	}
-	return telemetryBufferBytes, telemetryBufferSamples
 }
 func (w *telemetryWindow) usage() (bytes, count int) {
-	var shared [3]bool
-	add := func(s telemetrySample) {
-		bytes += len(s.raw) + 1
-		count++
-		if latest := w.latest[s.kind]; latest != nil && latest.sequence == s.sequence {
-			shared[s.kind] = true
-		}
-	}
-	for _, s := range w.pending {
-		add(s)
-	}
-	if w.inflight != nil {
-		for _, s := range w.inflight.samples {
-			add(s)
-		}
+	bytes, count = w.pending.bytes, w.pending.len()
+	var inFlight [3]uint64
+	if w.inflight != nil && !w.inflight.historical() {
+		bytes += w.inflight.bytes
+		count += len(w.inflight.samples)
+		inFlight = w.inflight.last
 	}
 	for kind, s := range w.latest {
-		if s != nil && !shared[kind] {
+		if s != nil && s.sequence != w.pending.last[kind] && s.sequence != inFlight[kind] {
 			bytes += len(s.raw) + 1
 			count++
 		}
@@ -84,43 +85,77 @@ func (w *telemetryWindow) trim() {
 		if bytes <= maxBytes && count <= maxCount {
 			return
 		}
-		if len(w.pending) == 0 {
+		if w.pending.len() == 0 {
 			return
 		} // flight <=56 KiB plus three bounded snapshots
-		w.remove(0)
+		w.compact(w.pending.pop())
 		w.droppedLimit++
 	}
 }
 func (w *telemetryWindow) add(value any) error {
-	var kind int
-	var slowUptime, resources bool
-	var sequence uint64
-	var at time.Time
-	var schema string
+	var sample telemetrySample
+	var batch v1.TelemetryBatch
 	switch s := value.(type) {
 	case *v1.TelemetryFast:
 		if s == nil {
 			return fmt.Errorf("nil fast sample")
 		}
-		slowUptime = s.UptimeSeconds == nil && !slices.Contains(s.Errors, "uptime_unavailable") && !slices.Contains(s.Errors, "unsupported_platform")
-		kind, sequence, at, schema = 0, s.Sequence, s.SampledAt, "TelemetryFast"
+		sample.kind, sample.sequence, sample.at = 0, s.Sequence, s.SampledAt
+		if s.UptimeSeconds == nil && !slices.Contains(s.Errors, "uptime_unavailable") && !slices.Contains(s.Errors, "unsupported_platform") {
+			sample.features |= telemetrySlowUptime
+		}
+		if s.Interfaces == nil || len(s.Interfaces) > 64 || s.Errors == nil || s.ElapsedSeconds < 0 || s.ElapsedSeconds > 600 {
+			return v1.ErrTelemetryPayload
+		}
+		batch.Fast = []*v1.TelemetryFast{s}
 	case *v1.TelemetryFull:
 		if s == nil {
 			return fmt.Errorf("nil full sample")
 		}
-		resources = s.Resources != nil
-		kind, sequence, at, schema = 1, s.Sequence, s.SampledAt, "TelemetryFull"
+		sample.kind, sample.sequence, sample.at = 1, s.Sequence, s.SampledAt
+		sample.meterOnly = s.UserTrafficOnly
+		if s.Resources != nil {
+			sample.features |= telemetryResources
+		}
+		if len(s.ServiceActivity) > 0 {
+			sample.features |= telemetryServiceActivity
+		}
+		if len(s.UserTraffic) > 0 {
+			sample.features |= telemetryUserTraffic
+		}
+		if s.TcpProbes != nil {
+			if s.TcpProbes.SampledAt.IsZero() || s.TcpProbes.SampledAt.After(s.SampledAt) || s.SampledAt.Sub(s.TcpProbes.SampledAt) >= 120*time.Second || v1.ValidateTCPProbeResults(s.TcpProbes.Targets) != nil {
+				return v1.ErrTelemetryPayload
+			}
+			sample.features |= telemetryTCPProbe
+			for _, p := range s.TcpProbes.Targets {
+				if strings.HasPrefix(p.Target, v1.ICMPPrefix) {
+					sample.features |= telemetryICMPProbe
+					break
+				}
+			}
+		}
+		if s.Errors == nil || s.ElapsedSeconds < 0 || s.ElapsedSeconds > 600 || len(s.ServiceActivity) > 96 || len(s.UserTraffic) > 96 {
+			return v1.ErrTelemetryPayload
+		}
+		batch.Full = []*v1.TelemetryFull{s}
 	case *v1.TelemetryPublicIP:
 		if s == nil {
 			return fmt.Errorf("nil IP sample")
 		}
-		slowUptime = s.Uptime != nil
-		kind, sequence, at, schema = 2, s.Sequence, s.SampledAt, "TelemetryPublicIP"
+		sample.kind, sample.sequence, sample.at = 2, s.Sequence, s.SampledAt
+		if s.Uptime != nil {
+			sample.features |= telemetrySlowUptime
+		}
+		if s.Errors == nil {
+			return v1.ErrTelemetryPayload
+		}
+		batch.PublicIp = []*v1.TelemetryPublicIP{s}
 	default:
 		return fmt.Errorf("unknown telemetry sample")
 	}
-	if sequence <= w.sequence[kind] {
-		return fmt.Errorf("non-increasing telemetry sequence")
+	if sample.sequence <= w.sequence[sample.kind] || sample.sequence > math.MaxInt64 || sample.at.IsZero() {
+		return fmt.Errorf("invalid telemetry sample identity")
 	}
 	raw, err := json.Marshal(value)
 	if err != nil {
@@ -130,36 +165,36 @@ func (w *telemetryWindow) add(value any) error {
 		w.droppedOversized++
 		return fmt.Errorf("telemetry sample exceeds batch")
 	}
-	if err := v1.ValidateTelemetryJSON(raw, schema, true); err != nil {
+	if err := batch.ValidateSemantics(sample.features&telemetrySlowUptime != 0); err != nil {
 		return err
 	}
-	sample := telemetrySample{slowUptime: slowUptime, resources: resources, kind: kind, sequence: sequence, at: at, raw: raw}
-	w.sequence[kind] = sequence
-	w.latest[kind] = &sample
-	w.pending = append(w.pending, sample)
-	w.bytes += len(raw) + 1
+	sample.raw = raw
+	kind := sample.kind
+	w.sequence[kind] = sample.sequence
+	if !sample.meterOnly {
+		w.latest[kind] = &sample
+	}
+	_, maxCount := w.limits()
+	w.pending.push(sample, maxCount+1)
 	w.trim()
 	return nil
-}
-func (w *telemetryWindow) remove(i int) {
-	w.bytes -= len(w.pending[i].raw) + 1
-	copy(w.pending[i:], w.pending[i+1:])
-	w.pending[len(w.pending)-1] = telemetrySample{}
-	w.pending = w.pending[:len(w.pending)-1]
 }
 
 // expire uses observation time, never retimestamps replay. Leave at least 30s
 // of protocol admission headroom for the bounded 15s upload. IP snapshots are
 // refreshed every 600s and have a separate 915s protocol age allowance.
 func (w *telemetryWindow) expire(now time.Time) {
-	for i := 0; i < len(w.pending); {
-		if now.Sub(w.pending[i].at) > telemetryRetention {
-			w.remove(i)
-			w.droppedExpired++
-		} else {
-			i++
-		}
+	cutoff := now.Add(-telemetryRetention)
+	if !w.pending.oldest.IsZero() && w.pending.oldest.Before(cutoff) {
+		w.droppedExpired += w.pending.discard(func(s telemetrySample) bool {
+			if !s.at.Before(cutoff) {
+				return false
+			}
+			w.compact(s)
+			return true
+		})
 	}
+	w.history.expire(now)
 	for kind, s := range w.latest {
 		age := telemetryRetention
 		if kind == 2 {
@@ -170,45 +205,99 @@ func (w *telemetryWindow) expire(now time.Time) {
 		}
 	}
 }
+
+func (w *telemetryWindow) compact(s telemetrySample) {
+	if !w.historyEnabled || s.sent || s.meterOnly || s.kind > 1 {
+		return
+	}
+	if w.history.compact(s) && w.latest[s.kind] != nil && w.latest[s.kind].sequence == s.sequence {
+		// A retained raw snapshot cannot also be sent as part of an aggregate.
+		w.latest[s.kind] = nil
+	}
+}
+
+func (w *telemetryWindow) discardUnsupported(features telemetryFeatures) {
+	unsupported := func(s telemetrySample) bool { return s.features&^features != 0 }
+	if w.pending.hasUnsupported(features) {
+		w.droppedUnsupported += w.pending.discard(unsupported)
+	}
+	for kind, s := range w.latest {
+		if s != nil && unsupported(*s) {
+			w.latest[kind] = nil
+		}
+	}
+}
+
+func (f *telemetryFlight) add(s telemetrySample) {
+	s.sent = true
+	f.samples = append(f.samples, s)
+	f.bytes += len(s.raw) + 1
+	if !s.meterOnly && s.kind < len(f.last) {
+		f.last[s.kind] = s.sequence
+	}
+}
+
+func (f *telemetryFlight) historical() bool {
+	return len(f.samples) > 0 && f.samples[0].kind == telemetrySampleHistoryKind
+}
+
+func (w *telemetryWindow) historyReady(now time.Time) bool {
+	return w.historyEnabled && w.history.ready(now)
+}
+
+func (w *telemetryWindow) takeWithHistory(now time.Time) *telemetryFlight {
+	if w.inflight != nil {
+		return nil
+	}
+	if w.historyReady(now) && (w.preferHistory || w.pending.len() == 0 && !w.restoreLatest) {
+		if f := w.history.take(now); f != nil {
+			w.preferHistory = false
+			w.inflight = f
+			return f
+		}
+	}
+	if f := w.take(); f != nil {
+		w.preferHistory = true
+		return f
+	}
+	if w.historyReady(now) {
+		w.inflight = w.history.take(now)
+	}
+	return w.inflight
+}
+
 func (w *telemetryWindow) take() *telemetryFlight {
 	if w.inflight != nil {
 		return nil
 	}
-	var samples []telemetrySample
+	f := &telemetryFlight{}
 	var counts [3]int
-	size, end := 0, 0
-	for _, s := range w.pending {
-		if size+len(s.raw)+1 > telemetryBatchBytes-telemetryWindowReserve || counts[s.kind] == [3]int{300, 8, 2}[s.kind] {
+	for w.pending.len() > 0 {
+		s := w.pending.at(0)
+		if f.bytes+len(s.raw)+1 > telemetryBatchBytes-telemetryWindowReserve || counts[s.kind] == [3]int{300, 8, 2}[s.kind] {
 			break
 		}
-		samples = append(samples, s)
+		f.add(w.pending.pop())
+		if cached := w.latest[s.kind]; cached != nil && cached.sequence == s.sequence {
+			cached.sent = true
+		}
 		counts[s.kind]++
-		size += len(s.raw) + 1
-		end++
 	}
-	copy(w.pending, w.pending[end:])
-	clear(w.pending[len(w.pending)-end:])
-	w.pending = w.pending[:len(w.pending)-end]
-	w.bytes -= size
 	if w.restoreLatest {
 		w.restoreLatest = false
 		// Only attach a cached group when none of that group's unsent observations
 		// remain. Otherwise a higher watermark would make subsequent replay disappear.
-		var waiting [3]bool
-		for _, s := range w.pending {
-			waiting[s.kind] = true
-		}
 		for kind, s := range w.latest {
-			if s != nil && counts[kind] == 0 && !waiting[kind] && size+len(s.raw)+1 <= telemetryBatchBytes-telemetryWindowReserve {
-				samples = append(samples, *s)
-				size += len(s.raw) + 1
+			if s != nil && counts[kind] == 0 && w.pending.counts[kind] == 0 && f.bytes+len(s.raw)+1 <= telemetryBatchBytes-telemetryWindowReserve {
+				f.add(*s)
+				s.sent = true
 			}
 		}
 	}
-	if len(samples) == 0 {
+	if len(f.samples) == 0 {
 		return nil
 	}
-	w.inflight = &telemetryFlight{samples: samples}
+	w.inflight = f
 	return w.inflight
 }
 
@@ -223,14 +312,16 @@ func (w *telemetryWindow) complete(f *telemetryFlight, success bool) bool {
 		ack = len(f.samples)
 	}
 	w.acknowledged += uint64(ack)
-	if ack < len(f.samples) {
+	if f.historical() {
+		for _, sample := range f.samples[:ack] {
+			delete(w.history.buckets, sample.sequence)
+		}
+		w.retried += uint64(len(f.samples) - ack)
+	} else if ack < len(f.samples) {
 		remaining := f.samples[ack:]
-		pending := make([]telemetrySample, 0, len(remaining)+len(w.pending))
-		pending = append(pending, remaining...)
-		pending = append(pending, w.pending...)
-		w.pending = pending
-		for _, s := range remaining {
-			w.bytes += len(s.raw) + 1
+		_, maxCount := w.limits()
+		for i := len(remaining) - 1; i >= 0; i-- {
+			w.pending.prepend(remaining[i], maxCount+1)
 		}
 		w.retried += uint64(len(remaining))
 	}
@@ -249,13 +340,14 @@ type telemetryWireBatch struct {
 	Full     []json.RawMessage           `json:"full"`
 	PublicIP []json.RawMessage           `json:"public_ip"`
 	Daily    []*v1.TelemetryDailyTraffic `json:"daily_traffic,omitempty"`
+	History  []json.RawMessage           `json:"history,omitempty"`
 }
 
 func encodeTelemetryWindow(samples []telemetrySample, node, run, id string, daily ...*v1.TelemetryDailyTraffic) ([]byte, error) {
 	if len(node) > 128 || len(run) > 128 || len(id) > 128 {
 		return nil, fmt.Errorf("telemetry identity exceeds bound")
 	}
-	b := telemetryWireBatch{node, run, id, []json.RawMessage{}, []json.RawMessage{}, []json.RawMessage{}, daily}
+	b := telemetryWireBatch{NodeID: node, RunID: run, BatchID: id, Fast: []json.RawMessage{}, Full: []json.RawMessage{}, PublicIP: []json.RawMessage{}, Daily: daily}
 	for _, s := range samples {
 		switch s.kind {
 		case 0:
@@ -264,6 +356,8 @@ func encodeTelemetryWindow(samples []telemetrySample, node, run, id string, dail
 			b.Full = append(b.Full, s.raw)
 		case 2:
 			b.PublicIP = append(b.PublicIP, s.raw)
+		case telemetrySampleHistoryKind:
+			b.History = append(b.History, s.raw)
 		}
 	}
 	raw, err := json.Marshal(b)
@@ -292,7 +386,7 @@ func (f *telemetryFlight) frame(offset int, node, run, id string, now time.Time)
 		return nil, offset, err
 	}
 	end, size := offset, len(header)
-	var counts [3]int
+	var counts [4]int
 	for end < len(f.samples) {
 		s := f.samples[end]
 		cost := len(s.raw)

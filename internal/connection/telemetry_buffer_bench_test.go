@@ -31,6 +31,7 @@ func BenchmarkTelemetryReplayBuffer(b *testing.B) {
 			for len(sample.Interfaces) < interfaces {
 				nic := *base
 				nic.Name = fmt.Sprintf("eth%d", len(sample.Interfaces))
+				nic.Ifindex += uint64(len(sample.Interfaces))
 				sample.Interfaces = append(sample.Interfaces, &nic)
 			}
 			sample.SampledAt = time.Now().UTC()

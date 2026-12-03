@@ -65,7 +65,7 @@ func TestRecoverySnapshotsRetainIdentityAndConfig(t *testing.T) {
 			if err = os.WriteFile(m.unitPath(name), m.unit(name, dir), m.unitMode()); err != nil {
 				t.Fatal(err)
 			}
-			if err = m.save(context.Background(), name, managedState{"original-engine", c, true}); err != nil {
+			if err = m.save(context.Background(), name, managedState{EngineID: "original-engine", Command: c, Installed: true}); err != nil {
 				t.Fatal(err)
 			}
 			before, err := os.ReadFile(filepath.Join(dir, "state.json"))

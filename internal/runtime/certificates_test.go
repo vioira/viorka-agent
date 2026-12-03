@@ -162,7 +162,7 @@ func TestPanelCertificateRotation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err = m.save(t.Context(), "xray", managedState{"engine", command, true}); err != nil {
+	if err = m.save(t.Context(), "xray", managedState{EngineID: "engine", Command: command, Installed: true}); err != nil {
 		t.Fatal(err)
 	}
 	active := true

@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
@@ -25,41 +26,127 @@ type serviceListener struct {
 	sample        *v1.TelemetryEngineServiceActivity
 }
 
+type serviceListenerCache struct {
+	mu      sync.Mutex
+	engines map[string]serviceListenerSnapshot
+}
+
+type serviceListenerSnapshot struct {
+	file      os.FileInfo
+	listeners []serviceListener
+}
+
+func sameServiceState(current, previous os.FileInfo) bool {
+	return previous != nil && os.SameFile(current, previous) && current.Size() == previous.Size() &&
+		current.Mode() == previous.Mode() && current.ModTime() == previous.ModTime()
+}
+
 // ServiceActivity reads the applied local state. All IDs sent to the Panel
 // originate in that state; peer addresses never come from forwarded headers.
 func (m *Managed) ServiceActivity(ctx context.Context) []*v1.TelemetryEngineServiceActivity {
+	return m.sampleServiceActivity(ctx, true)
+}
+
+func (m *Managed) ServiceCounters(ctx context.Context) []*v1.TelemetryEngineServiceActivity {
+	return m.sampleServiceActivity(ctx, false)
+}
+
+func (m *Managed) serviceListeners() ([]serviceListener, error) {
+	m.listenerCache.mu.Lock()
+	defer m.listenerCache.mu.Unlock()
+	if m.listenerCache.engines == nil {
+		m.listenerCache.engines = make(map[string]serviceListenerSnapshot, 3)
+	}
 	var listeners []serviceListener
 	for _, name := range []string{"sing-box", "xray", "realm"} {
-		state, err := m.state(name)
+		path := filepath.Join(m.root, name, "state.json")
+		info, err := os.Lstat(path)
 		if os.IsNotExist(err) {
+			delete(m.listenerCache.engines, name)
 			continue
 		}
 		if err != nil {
-			return nil
+			return nil, err
 		}
-		if !state.Installed || len(state.Command.Services) == 0 {
-			continue
-		}
-		if state.EngineID == "" || state.Command.Name != name || state.Command.Validate("engine.apply") != nil {
-			return nil
-		}
-		for _, svc := range state.Command.Services {
-			ip, err := netip.ParseAddr(svc.ListenHost)
+		snapshot := m.listenerCache.engines[name]
+		if !sameServiceState(info, snapshot.file) {
+			delete(m.listenerCache.engines, name)
+			current, err := m.readServiceListeners(name)
 			if err != nil {
-				return nil
+				return nil, err
 			}
-			sample := &v1.TelemetryEngineServiceActivity{EngineID: state.EngineID, ServiceID: svc.ID, Revision: state.Command.Revision}
-			listeners = append(listeners, serviceListener{name, v1.InboundNetwork(svc.Protocol), netip.AddrPortFrom(ip, uint16(svc.ListenPort)), svc.Enabled && state.Command.RunIntent == "running", sample})
+			after, err := os.Lstat(path)
+			if err != nil || !sameServiceState(after, info) {
+				return nil, errors.New("applied service state changed during sampling")
+			}
+			snapshot = serviceListenerSnapshot{file: info, listeners: current}
+			m.listenerCache.engines[name] = snapshot
+		}
+		for _, listener := range snapshot.listeners {
+			sample := *listener.sample
+			listener.sample = &sample
+			listeners = append(listeners, listener)
 		}
 	}
-	if err := updateServiceCounters(ctx, listeners); err != nil && len(listeners) != 0 {
+	return listeners, nil
+}
+
+func (m *Managed) readServiceListeners(name string) ([]serviceListener, error) {
+	state, err := m.state(name)
+	if err != nil {
+		return nil, err
+	}
+	if !state.Installed || len(state.Command.Services) == 0 {
+		return nil, nil
+	}
+	if state.EngineID == "" || state.Command.Name != name || state.Command.Validate("engine.apply") != nil {
+		return nil, errors.New("invalid applied service state")
+	}
+	listeners := make([]serviceListener, 0, len(state.Command.Services))
+	for _, svc := range state.Command.Services {
+		ip, err := netip.ParseAddr(svc.ListenHost)
+		if err != nil {
+			return nil, err
+		}
+		sample := &v1.TelemetryEngineServiceActivity{EngineID: state.EngineID, ServiceID: svc.ID, Revision: state.Command.Revision}
+		listeners = append(listeners, serviceListener{name, v1.InboundNetwork(svc.Protocol), netip.AddrPortFrom(ip, uint16(svc.ListenPort)), svc.Enabled && state.Command.RunIntent == "running", sample})
+	}
+	return listeners, nil
+}
+
+func (m *Managed) reconcileServiceCounters(ctx context.Context) error {
+	return reconcileCounterRules(ctx, func() error {
+		listeners, err := m.serviceListeners()
+		if err != nil {
+			return err
+		}
+		return serviceCounters(ctx, listeners, true)
+	})
+}
+
+func (m *Managed) sampleServiceActivity(ctx context.Context, includePeers bool) []*v1.TelemetryEngineServiceActivity {
+	listeners, err := m.serviceListeners()
+	if err != nil {
+		m.logger.Debug("Applied service state unavailable", "error", err)
+		return nil
+	}
+	m.counterBoot.Do(func() {
+		// A host reboot loses the kernel counters. Restore the currently
+		// applied rules once; subsequent samples only observe the counters.
+		if err := m.reconcileServiceCounters(ctx); err != nil {
+			m.logger.Debug("Service byte counter initialization unavailable", "error", err)
+		}
+	})
+	if err := readServiceCounters(ctx, listeners); err != nil && len(listeners) != 0 {
 		m.logger.Debug("Service byte counters unavailable", "error", err)
 	}
 	if len(listeners) == 0 {
 		return nil
 	}
-	if err := collectTCPPeers(ctx, "/proc", m.root, listeners); err != nil {
-		m.logger.Debug("Service socket snapshot unavailable", "error", err)
+	if includePeers {
+		if err := collectTCPPeers(ctx, "/proc", m.root, listeners); err != nil {
+			m.logger.Debug("Service socket snapshot unavailable", "error", err)
+		}
 	}
 	samples := make([]*v1.TelemetryEngineServiceActivity, 0, len(listeners))
 	// Preserve room for the remaining full telemetry groups in a 64 KiB frame.

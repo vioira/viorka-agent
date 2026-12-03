@@ -3,20 +3,16 @@ package connection
 import (
 	"context"
 	"encoding/json"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/vioira/viorka-agent/internal/config"
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
-func TestTelemetryRunnerTLSPOSTThenRealtime(t *testing.T) {
+func TestTelemetryRunnerOrdinaryWSSThenRealtime(t *testing.T) {
 	fixture := uploadFixture(t)
 	start := time.Now().UTC()
 	var nanos atomic.Int64
@@ -27,36 +23,7 @@ func TestTelemetryRunnerTLSPOSTThenRealtime(t *testing.T) {
 	var releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
 	defer unblock()
-	var posting atomic.Bool
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		posting.Store(true)
-		defer posting.Store(false)
-		raw, err := io.ReadAll(r.Body)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		batch, err := v1.DecodeTelemetryBatch(raw, fixture.NodeID, time.Now(), 30, true)
-		if err != nil {
-			t.Error(err)
-			w.WriteHeader(400)
-			return
-		}
-		if r.Header.Get("Authorization") != "Bearer "+strings.Repeat("a", 64) {
-			t.Error("missing shared token")
-		}
-		received <- batch
-		select {
-		case <-release:
-		case <-r.Context().Done():
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(v1.TelemetryReceipt{BatchID: batch.BatchID, State: "accepted", AcceptedCount: uint64(len(batch.Fast) + len(batch.Full) + len(batch.PublicIp))})
-	}))
-	defer server.Close()
-	client := &Client{cfg: config.Local{PanelURL: server.URL}, http: server.Client()}
-	defer client.Close()
+	client := &Client{}
 	credential, err := client.sessions.Get(context.Background(), "runner-test", func(context.Context) (sessionCredential, error) {
 		return sessionCredential{Token: strings.Repeat("a", 64), ExpiresAt: time.Now().Add(15 * time.Minute)}, nil
 	})
@@ -80,20 +47,32 @@ func TestTelemetryRunnerTLSPOSTThenRealtime(t *testing.T) {
 		t.Fatal(err)
 	}
 	frames := make(chan v1.TelemetryBatch, 1)
-	deliver := func(ctx context.Context, raw []byte, id string, count uint64) error {
-		if posting.Load() {
-			t.Error("WSS overlaps in-flight POST")
-		}
+	var sent int
+	deliver := func(ctx context.Context, raw []byte, id string, count uint64, _ []*v1.TelemetryDailyTraffic) error {
 		var envelope v1.Envelope
 		if err := json.Unmarshal(raw, &envelope); err != nil {
 			return err
 		}
-		batch, err := v1.DecodeTelemetryBatch(envelope.Payload, fixture.NodeID, time.Now(), 30, true)
+		batch, err := v1.DecodeTelemetryBatch(envelope.Payload, fixture.NodeID, time.Now(), 30, false)
 		if err != nil {
 			return err
 		}
 		if batch.BatchID != id || uint64(len(batch.Fast)+len(batch.Full)+len(batch.PublicIp)) != count {
 			t.Error("frame correlation")
+		}
+		sent++
+		if sent == 1 {
+			select {
+			case received <- batch:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
 		select {
 		case frames <- batch:
@@ -136,10 +115,10 @@ func TestTelemetryRunnerTLSPOSTThenRealtime(t *testing.T) {
 	select {
 	case batch := <-received:
 		if len(batch.Fast) != 2 || batch.Fast[0].Sequence != 1 || batch.Fast[1].Sequence != 2 || batch.Fast[1].SampledAt.Sub(batch.Fast[0].SampledAt) != time.Second {
-			t.Fatal("first POST did not carry both startup samples")
+			t.Fatal("first ordinary report did not carry both startup samples")
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("POST timeout")
+		t.Fatal("ordinary WSS frame timeout")
 	}
 	runner.events <- telemetryEvent{kind: "demand", correlation: "enable", demand: leaseDemand(1, true)}
 	changed := settings
@@ -148,14 +127,14 @@ func TestTelemetryRunnerTLSPOSTThenRealtime(t *testing.T) {
 	select {
 	case c := <-runner.controls:
 		if c.settings == nil || c.settings.State != "applied" {
-			t.Fatal("enable acknowledged before POST end")
+			t.Fatal("enable acknowledged before the receipt")
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("control blocked behind POST")
+		t.Fatal("control blocked behind the WSS receipt")
 	}
 	select {
 	case <-frames:
-		t.Fatal("WSS before POST completion")
+		t.Fatal("WSS before ordinary report completion")
 	default:
 	}
 	unblock()

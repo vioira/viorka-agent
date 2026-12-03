@@ -88,7 +88,7 @@ func (l *telemetryLease) settle(now time.Time, sending bool) *v1.TelemetryDemand
 	return &r
 }
 
-// expire returns true when the cadence must return to HTTP. The scheduler also
+// expire returns true when the cadence must return to ordinary sampling. The scheduler also
 // calls settle to reject an expired pending enable command after sender exit.
 func (l *telemetryLease) expire(now time.Time) bool {
 	if !l.realtime || now.Before(l.expires) {

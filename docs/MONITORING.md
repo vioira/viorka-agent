@@ -17,7 +17,7 @@ Agent 仅实现 **Telemetry v3**（`node.telemetry.v3`），已移除旧版 v1/v
 
 | 分组 | 采集内容 | 调度周期与超时 | 说明 |
 | --- | --- | --- | --- |
-| `fast` | CPU 占用率（`/proc/stat`）、内存/Swap（`/proc/meminfo`）、TCP/UDP `inuse`（`/proc/net/sockstat{,6}`）、网卡速率与计数（`/proc/net/dev`）、月/日流量视图；未协商慢速时长时附带 `/proc/uptime` | HTTP 模式按 `C`（1–60s，默认 30s）；实时模式按 `W`（1–5s，默认 2s）；单次超时 5s | 冷启动首次拿到有效网卡基线后 1 秒加采一次 fast，以尽快计算初始速率；速率差值窗口上限 600s |
+| `fast` | CPU 占用率（`/proc/stat`）、内存/Swap（`/proc/meminfo`）、TCP/UDP `inuse`（`/proc/net/sockstat{,6}`）、网卡速率与计数（`/proc/net/dev`）、月/日流量视图；未协商慢速时长时附带 `/proc/uptime` | 普通模式按 `C`（1–60s，默认 30s）；实时模式按 `W`（1–5s，默认 2s）；单次超时 5s | 冷启动首次拿到有效网卡基线后 1 秒加采一次 fast，以尽快计算初始速率；速率差值窗口上限 600s |
 | `full` | 系统负载（`/proc/loadavg`）、当前命名空间进程数（`/proc` 枚举上限 65536）、去重本地文件系统容量、底层整盘磁盘 I/O 汇总、OS Release；启用探测时附带最新 `tcp_probes` 快照 | 始终按 `R`（30–180s，默认 60s）；单次超时 5s | 仅统计本地白名单文件系统（`ext2/3/4`、`xfs`、`btrfs`、`f2fs`、`jfs`、`reiserfs`、`nilfs2`、`bcachefs`、`vfat`、`exfat`、`ntfs3`，以及挂载在 `/` 的 `overlay`/`zfs`），最多 32 个去重文件系统，使用 `O_DIRECTORY\|O_NOFOLLOW` + `fstatfs`；磁盘 I/O 排除 `loop*`/`ram*`/`zram*`/`sr*`、分区及有 `slaves` 的堆叠设备（最多 64 设备），汇总字节速率、IOPS、IOPS 加权 await 与最高 util |
 | `public_ip` | 固定来源公网 IPv4/IPv6；协商 `node.uptime.slow.v1` 后附带主机运行时长 | 每 600s 刷新一次，缓存复用保持原 `sampled_at` 与序号；单次总超时 22s（worker 24s） | 直连出站、不走代理、不跟重定向、校验公网地址；IPv4 顺序为 `visa.cn/cdn-cgi/trace` → `qualcomm.cn/cdn-cgi/trace` → `api.ipify.org`，IPv6 顺序为 `api6.ipify.org` → `ipv6.icanhazip.com` → `cloudflare.com/cdn-cgi/trace` |
 | `tcp_probe` | 最多 30 个公网目标，三网默认 ICMP Echo（`icmp:主机`），可选 TCP 建连（`主机:端口`） | 独立 worker 固定每 20s 一轮，统计窗口固定 120s（每目标最多 6 个样本）。单目标超时由本地配置设为 100–1000ms，默认 1000ms | `node.telemetry.ready` 确认 `tcp_probe: true` 后才探测。ICMP 另需协商 `node.icmp_probe.v1`，优先使用非特权 ping socket，系统禁止时尝试原始套接字。DNS 解析后复核全部 IP 均为公网地址再直连首个 IP；RTT 不含 DNS；上报中位数 `ping`（全败为 `-1`）与整数商 `loss`；不发 TLS/HTTP 业务载荷 |
@@ -29,30 +29,31 @@ Agent 仅实现 **Telemetry v3**（`node.telemetry.v3`），已移除旧版 v1/v
 - **节点资产（`node.inventory.v1`）**：上线及每 5 分钟上报 OS 发行版与公网 IP 快照（24 秒探测超时）。
 - **逻辑 CPU 核数（`node.cpu_cores.v1`）**：Linux 下读取 `/proc/self/status` 的 `Cpus_allowed_list`，每小时复查（出错 10 分钟），仅在变化时随心跳上报。
 
-## 3. 周期控制、实时租约与双出口传输
+## 3. 周期控制、实时租约与上报连接
 
 设置由 `node.settings.v3` 下发（`connection_mode: "auto_http_wss"`），要求单调递增 `revision`，仅持久化成功后生效：
 
-- **HTTP 模式（无实时订阅）**：`fast` 按 `C` 采集，`full` 与 HTTP POST 按 `R` 执行，允许 `C > R`。修改 `R` 不重置 `fast` 相位，逾期不补跑。
+- **普通模式**。无实时订阅时 `fast` 按 `C` 采集，`full` 与上报按 `R` 执行，允许 `C > R`。修改 `R` 保留 `fast` 相位，逾期后按当前时钟继续。
 - **实时 WSS 模式（有实时订阅）**：Panel 通过 `node.metrics.demand` 下发绑定 `session_generation` 与单调 `demand_revision` 的启用指令，Agent 启动固定 90 秒单调时钟租约（不持久化，断线即失效）。等待在途发送结束后切换为 `W` 周期采集并经管理 WSS 分帧上报，回传 `node.metrics.demand_result`；此时 `C` 仅保存、待退出实时后生效，`full` 仍保持 `R`。
-- **HTTP POST 通道**：`POST <origin>/api/v1/agents/metrics`，复用共享短期 Bearer Token，单次超时 15 秒，请求体上限 1 MiB，响应体上限 16 KiB，校验完整 `TelemetryReceipt`。管理 WSS 断线时，只要会话凭证有效，HTTP POST 仍可独立工作。
-- **WSS 通道**：沿用管理连接单 writer，按单帧 64 KiB 上限分帧发送 `node.metrics.v3`，逐帧等待匹配的 `node.metrics.receipt`；WSS 发送失败会取消实时租约并触发一次受限的 HTTP 兜底。
+- **WSS 单连接**。`node.telemetry.ready` 必须确认 `websocket_only`。普通与实时上报均沿用管理连接的单 writer，每帧最多 64 KiB，并逐帧匹配 `node.metrics.receipt`。断线时继续有界采样，重连后补传。用户计量独立分页，按接收顺序发送并等待确认。升级时先部署支持该握手的 Panel。
 
 ## 4. 内存补传缓冲与失败退避
 
 ### 有界内存缓冲（`telemetry_window.go`）
 
-- 预算由本地 `telemetry_buffer_bytes` 控制：默认 **512 KiB / 512 条**，可选 **1 MiB / 1024 条**，远程设置不可突破。预算同时计入待发送、发送中与最新快照共享的编码字节。
+- `telemetry_buffer_bytes` 设置本地预算。选定引擎时默认 **256 KiB / 256 条**，其余默认 **512 KiB / 512 条**，也可配置 **1 MiB / 1024 条**。待发送、发送中与最新快照共享编码字节预算，远程设置不可提高预算。
 - 单批采样编码上限为 **56 KiB**（预留 8 KiB 给外层 JSON/信封与日流量），单批最多 300 条 `fast`、8 条 `full`、2 条 `public_ip`；单条超限直接丢弃并计数。
 - 待发送样本按原 `sampled_at` 最多保留 **5 分钟**，公网 IP 最新快照最多保留 **900 秒**；容量不足优先淘汰最旧待发送点。
-- 发送失败或 WSS 部分确认时，未确认后缀按原序号与原时间戳重新排入队首。重连协商成功后，Agent 清除各出口的传输冷却并安排补传，无需等到下一个常规上报周期。实际发送仍受拒绝退避与 `Retry-After` 约束。缓存仅驻留内存，进程重启不保留未传普通指标。
+- 协商 `node.telemetry.history.v1` 后，因超时或容量淘汰且从未发送过的普通主机样本会按原采样时间汇入 **5 分钟 UTC 桶**。每个指标保留计数、最小值、最大值和均值，最多保留 **12 小时、144 桶**。桶封账后单独经 WSS 发送，Panel 在历史落盘后回执，重投按节点、运行 ID 和桶起点去重。实时快照、告警、日/月流量和用户计量继续使用各自的数据与回执。
+- 发送失败或 WSS 部分确认时，未确认后缀按原序号与原时间戳重新排入队首。重连协商成功后，Agent 清除传输冷却并安排补传。补传仅使用当前连接协商支持的样本，实际发送仍受拒绝退避与 `Retry-After` 约束。普通指标补传缓冲驻留内存。
+- 协商 `node.telemetry.history.v1` 后，从补传队列淘汰的未尝试发送的普通监控样本可进入独立的五分钟汇总缓冲。最多保留 144 桶和约 12 小时历史，每帧最多补传 16 桶。汇总保留原始首末采样时间和各指标的计数、最小值、最大值、平均值及缺口标记。Panel 持久化后确认，重试使用同一桶内容。普通原始样本、汇总和用户计量各自遵守发送顺序，汇总仅修复历史图表。
 
 ### 共享重试与熔断状态机（`telemetry_retry.go`）
 
-- `overloaded`（5xx）与 `rate_limited`（429）：HTTP/WSS 共享拒绝计数（上限 7），连续 1–2 次按 `R` 等待，第 3/4/5/6/7 次分别等待 **2 / 3 / 5 / 7 / 10 分钟**；429 同时遵守服务端 `Retry-After`。
-- `session_expired` / `stale_session`：双出口冷却 120 秒。
-- `invalid_batch` / `invalid_response`：对应出口冷却 120 秒。
-- `network_error` / `stale_demand` / `lease_expired`：标记 `degraded`（暂停实时 WSS 直到 HTTP 上传成功或重连），不计入拒绝阶梯。
+- `overloaded` 与 `rate_limited` 使用同一拒绝计数（上限 7）。连续 1–2 次按 `R` 等待，第 3 至第 7 次分别等待 **2 / 3 / 5 / 7 / 10 分钟**。
+- `session_expired` / `stale_session` 对当前会话冷却 120 秒。
+- `invalid_batch` / `invalid_response` 对相应采样档位冷却 120 秒。
+- `network_error` / `stale_demand` / `lease_expired` 标记 `degraded`。普通上报成功或重连后允许重新协商实时上报。这些错误不计入拒绝阶梯。
 - `session_invalid` / `identity_revoked` / `node_disabled` / `tls_error`：永久阻断（`blocked`），不绕过认证。
 
 ## 5. 月流量账本、校准与日流量
@@ -74,7 +75,7 @@ Agent 仅实现 **Telemetry v3**（`node.telemetry.v3`），已移除旧版 v1/v
 
 ### Linux 资源额度
 
-协商 `node.resources.v1` 后，完整采样组附带本进程 RSS，以及 cgroup v2 可见层级的内存和 PID 额度。按控制器分别选择最小的有限上限，配对读取该组的 `current`；服务限额更严时同时保留可见节点额度。PID 用量包含线程。未委派、不可读及 cgroup v1 环境允许省略相应字段。系统内存仍来自 procfs。旧 Panel 收到的采样及缓冲重传均沿用原有格式。
+协商 `node.resources.v1` 后，完整采样组附带本进程 RSS，以及 cgroup v2 可见层级的内存和 PID 额度。按控制器分别选择最小的有限上限，配对读取该组的 `current`；服务限额更严时同时保留可见节点额度。PID 用量包含线程。未委派、不可读及 cgroup v1 环境允许省略相应字段。系统内存仍来自 procfs。
 
 ## 托管服务的连接与流量
 

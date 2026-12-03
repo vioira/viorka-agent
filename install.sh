@@ -16,7 +16,7 @@ main() {
         fi
         if [ -t 2 ]; then red_err=$(printf '\033[31m'); reset_err=$(printf '\033[0m'); fi
     fi
-    step=0 total=0 stage=
+    step=0 total=0 stage= openrc_backup=
     heading() { printf '\n%s==> %s%s\n\n' "$bold" "$1" "$reset"; }
     begin_step() {
         step=$((step + 1))
@@ -179,9 +179,7 @@ respawn_max=5
 respawn_period=60
 retry="TERM/20/KILL/5"
 RC
-            if [ "${1:-}" = external ]; then
-                printf '%s\n' 'output_logger="logger -t viorka-agent"'
-            else
+            if [ "${1:-}" = previous ]; then
                 cat <<'RC'
 # Check the active binary so pinned versions and rollback keep their log path.
 if [ "$(/root/.viorka-agent/viorka-agent version --openrc-syslog 2>/dev/null)" = openrc.syslog.v1 ]; then
@@ -190,6 +188,8 @@ else
     output_logger="logger -t viorka-agent"
 fi
 RC
+            else
+                printf '%s\n' 'export VIORKA_OPENRC_SYSLOG=1'
             fi
             cat <<'RC'
 depend() {
@@ -242,39 +242,62 @@ RC
             -e 's|exec \$agent run --config /root/.viorka-agent/agent.json|exec $agent update-supervisor|' \
             -e 's|^    "\$agent" config-check .*|    "$agent" version >/dev/null|'
     }
-    # Reconstruct previously shipped templates for exact ownership checks.
-    render_old_openrc_service() {
-        old_args='run --config /root/.viorka-agent/agent.json'
-        [ "$1" != update ] || old_args=update-supervisor
-        if [ "$1" = update ]; then render_update_service external; else render_service external; fi | sed \
-            -e 's/^agent=/command=/' -e '/^command=\/bin\/sh$/d' \
-            -e "s|^command_args=.*|command_args=\"$old_args\"|" \
-            -e 's/"\$agent"/"$command"/' \
-            -e '/^output_logger=/{p;s/^output_logger=/error_logger=/;}' | {
-            if [ "$1" = legacy ]; then sed '/^# PID 1/,$d'; else cat; fi
-        }
-    }
     render_install_service() {
         if [ "${update_service:-0}" = 1 ]; then render_update_service; else render_service; fi
     }
-    migrate_openrc_service() {
-        [ "${legacy_openrc:-0}" = 1 ] || return 0
-        render_old_openrc_service legacy | cmp -s - "$service_file" || fail '旧服务模板已变化，拒绝迁移。'
-        tmp_service=$(mktemp "$service_file.XXXXXX") || fail '无法创建临时服务文件。'
-        if render_service > "$tmp_service" && chmod 755 "$tmp_service" && mv -f "$tmp_service" "$service_file"; then
-            return 0
+    check_openrc_logging() {
+        if [ "$service_manager" = openrc ] && [ "$(timeout -k 2 10 "$1" version --openrc-syslog 2>/dev/null || :)" != openrc.syslog.v1 ]; then
+            fail 'OpenRC 服务要求支持内置 syslog 的 Agent 版本。'
         fi
-        rm -f "$tmp_service"
-        fail '更新 OpenRC 服务模板失败。'
+    }
+    backup_openrc_template() {
+        if [ "${existing_update_service:-0}" = 1 ]; then
+            render_update_service previous | cmp -s - "$service_file" || fail 'OpenRC 服务模板在安装期间发生变化。'
+        else
+            render_service previous | cmp -s - "$service_file" || fail 'OpenRC 服务模板在安装期间发生变化。'
+        fi
+        backup=$(mktemp -d ./.openrc-rollback-XXXXXX) || fail '无法备份 OpenRC 服务模板。'
+        if ! cp -p "$service_file" "$backup/unit"; then
+            rm -rf "$backup"
+            fail '无法备份 OpenRC 服务模板。'
+        fi
+        for artifact in viorka-agent-supervisor .agent-service-sha256; do
+            if [ -e "$artifact" ] || [ -L "$artifact" ]; then
+                if [ ! -f "$artifact" ] || [ -L "$artifact" ] || ! cp -p "$artifact" "$backup/$artifact"; then
+                    rm -rf "$backup"
+                    fail '无法安全备份 OpenRC 更新监管文件。'
+                fi
+            fi
+        done
+        openrc_backup=$backup
+    }
+    finish_openrc_template() {
+        [ -n "${openrc_backup:-}" ] || return 0
+        if [ "$1" -ne 0 ]; then
+            tmp_service=$(mktemp "$service_file.XXXXXX") || return 1
+            if ! cp -p "$openrc_backup/unit" "$tmp_service" || ! mv -f "$tmp_service" "$service_file"; then
+                rm -f "$tmp_service"
+                return 1
+            fi
+            for artifact in viorka-agent-supervisor .agent-service-sha256; do
+                if [ -f "$openrc_backup/$artifact" ]; then
+                    mv -f "$openrc_backup/$artifact" "$artifact" || return 1
+                else
+                    rm -f "$artifact" || return 1
+                fi
+            done
+        fi
+        rm -rf "$openrc_backup"
     }
     release_lock() {
         code=$?
         if [ "$code" -ne 0 ]; then failed_step; fi
+        finish_openrc_template "$code" || printf '回滚未完成：请检查 %s 中的 OpenRC 服务备份。\n' "$openrc_backup" >&2
         rmdir .install-lock
         exit "$code"
     }
     service_preflight() {
-        existing_service=0
+        existing_service=0 existing_update_service=0 migrate_logging_service=0
         [ "$(uname -s)" = Linux ] || fail '后台服务仅支持 Linux。'
         [ "$(id -u)" -eq 0 ] || fail '后台服务安装需要 root；无 root 请使用 install --foreground。'
         # Fixed root-owned location avoids privileged execution from user-controlled paths.
@@ -315,16 +338,9 @@ RC
             elif render_update_service | cmp -s - "$service_file"; then
                 existing_update_service=1
                 [ "$action" != service ] || fail '服务文件已存在，请使用服务管理器管理。'
-            elif [ "$service_manager" = openrc ] && render_service external | cmp -s - "$service_file"; then
+            elif [ "$service_manager" = openrc ] && render_service previous | cmp -s - "$service_file"; then
                 migrate_logging_service=1
-            elif [ "$service_manager" = openrc ] && render_update_service external | cmp -s - "$service_file"; then
-                migrate_logging_service=1
-                existing_update_service=1
-            elif [ "$service_manager" = openrc ] && render_old_openrc_service legacy | cmp -s - "$service_file"; then
-                legacy_openrc=1
-            elif [ "$service_manager" = openrc ] && render_old_openrc_service dual | cmp -s - "$service_file"; then
-                migrate_logging_service=1
-            elif [ "$service_manager" = openrc ] && render_old_openrc_service update | cmp -s - "$service_file"; then
+            elif [ "$service_manager" = openrc ] && render_update_service previous | cmp -s - "$service_file"; then
                 migrate_logging_service=1
                 existing_update_service=1
             else
@@ -393,7 +409,6 @@ RC
             done
             heading 执行步骤
             begin_step "停止 $service_manager 服务并取消开机自启"
-            migrate_openrc_service
             if [ "$existing_service" -eq 1 ]; then
                 if [ "$service_manager" = systemd ]; then
                     timeout 45 systemctl stop viorka-agent.service || fail '停止 Agent 服务失败，保留服务文件和程序。'
@@ -559,9 +574,8 @@ RC
         else
             begin_step "配置并启动 $service_manager 服务"
         fi
-        if [ "$service_manager" = openrc ] && [ "$(./viorka-agent version --openrc-syslog 2>/dev/null || :)" != openrc.syslog.v1 ]; then
-            command -v logger >/dev/null || fail '当前 Agent 版本的 OpenRC 服务需要 logger。'
-        fi
+        check_openrc_logging ./viorka-agent
+        if [ "${migrate_logging_service:-0}" = 1 ]; then backup_openrc_template; fi
         update_service=0
         if [ "$(./viorka-agent update-supervisor --supported 2>/dev/null || :)" = agent.update.v1 ]; then
             update_service=1
@@ -607,9 +621,9 @@ RC
     command_detail=full
     url_given=0 ca_given=0
     action=${1:-}
-    case "$action" in install|service|uninstall) ;; *) fail '用法：sh install.sh install --url=https://panel.example.com [--token=TOKEN] [--version=vX.Y.Z] [--github-proxy=https://proxy.example.com] [--ca-file=/path/ca.pem] [--foreground] [--reenroll-node=ID] [--registration] [--token-stdin]；已有安装转后台：sh install.sh service；卸载：sh install.sh uninstall [--foreground]' ;; esac
+    case "$action" in install|service|uninstall) ;; *) fail '用法：sh install.sh install --url=https://panel.example.com [--engine=realm|sing-box|xray] [--token=TOKEN] [--version=vX.Y.Z] [--github-proxy=https://proxy.example.com] [--ca-file=/path/ca.pem] [--foreground] [--reenroll-node=ID] [--registration] [--token-stdin]；已有安装转后台：sh install.sh service；卸载：sh install.sh uninstall [--foreground]' ;; esac
     shift
-    panel_url= release_tag= github_proxy= ca_file= enrollment_token= token_supplied=0 foreground=0 reenroll_node= registration=0 token_stdin=0
+    panel_url= release_tag= github_proxy= ca_file= engine_profile= enrollment_token= token_supplied=0 foreground=0 reenroll_node= registration=0 token_stdin=0
     for arg do
         plain_text "$arg"
         if [ "$action" = uninstall ]; then
@@ -632,11 +646,15 @@ RC
                     fail '--github-proxy 需要 HTTPS 前缀，可带端口和路径，不含凭证、查询或片段。'
                 while [ "${github_proxy%/}" != "$github_proxy" ]; do github_proxy=${github_proxy%/}; done ;;
             --ca-file=*) ca_file=${arg#*=}; ca_given=1 ;;
+            --engine=*)
+                [ "$action" = install ] && [ -z "$engine_profile" ] || fail '--engine 只接受一次安装参数。'
+                engine_profile=${arg#*=}
+                case "$engine_profile" in realm|sing-box|xray) ;; *) fail '--engine 需要 realm、sing-box 或 xray。' ;; esac ;;
             --token=*)
                 [ "$token_supplied" -eq 0 ] || fail '请勿重复指定 --token。'
                 enrollment_token=${arg#*=}
                 token_supplied=1 ;;
-            *) fail '不支持的参数。仅支持 --url、--token、--version、--github-proxy、--ca-file、--foreground、--reenroll-node、--registration、--token-stdin。' ;;
+            *) fail '不支持的参数。仅支持 --url、--token、--version、--github-proxy、--ca-file、--engine、--foreground、--reenroll-node、--registration、--token-stdin。' ;;
         esac
     done
     unset arg
@@ -653,15 +671,6 @@ RC
         mkdir .install-lock 2>/dev/null || fail '另一个安装或卸载正在进行，请稍后重试。'
         trap release_lock 0
         trap 'exit 1' 1 2 15
-        if [ "${legacy_openrc:-0}" = 1 ]; then
-            total=1
-            heading 执行步骤
-            begin_step "更新旧版 OpenRC 服务模板"
-            migrate_openrc_service
-            end_step
-            heading "OpenRC 服务模板已更新"
-            return
-        fi
         for path in viorka-agent agent.json state state/identity.json; do
             [ -e "$path" ] && [ ! -L "$path" ] || fail '已有安装不完整或包含符号链接。'
             [ "$(stat -c %u "$path")" = 0 ] || fail '已有安装必须归 root 所有。'
@@ -775,6 +784,12 @@ RC
                 printf '%s回滚未完成：旧 Agent 二进制恢复失败，请检查 viorka-agent.previous 和目录权限。%s\n' "$red_err" "$reset_err" >&2
             fi
         fi
+        template_status=$code
+        if [ "$committed" -eq 1 ]; then template_status=0; fi
+        if ! finish_openrc_template "$template_status"; then
+            recover_service=0
+            printf '回滚未完成：请检查 %s 中的 OpenRC 服务备份。\n' "$openrc_backup" >&2
+        fi
         if [ "$recover_service" -eq 1 ] && [ "$committed" -eq 0 ] && [ -z "$retired" ]; then
             if restart_service >&2; then
                 printf '回滚：已重新启动 Agent 服务，状态检查通过。\n' >&2
@@ -877,7 +892,6 @@ RC
         total=$((total + 1))
     fi
     if [ -n "$reenroll_node" ] && [ "${existing_service:-0}" -eq 1 ]; then total=$((total + 1)); fi
-    if [ "${legacy_openrc:-0}" = 1 ]; then total=$((total + 1)); fi
     [ "$reinstall" -eq 0 ] || total=$((total + 1))
     [ "$foreground" -eq 1 ] || total=$((total + 1))
     printf '  目标版本          %s (linux/%s)%s\n' "$release_tag" "$arch" "$target_note"
@@ -933,16 +947,16 @@ RC
     config_path=agent.json
     if [ ! -f "$config_path" ] || [ "$reinstall" -eq 1 ]; then
         config_path="$staging/agent.json"
-        printf '{"panel_url":"%s","node_name":"viorka-node","state_dir":"%s/state","log_level":"warn","ca_file":"%s"}\n' \
-            "$panel_url" "$(json_string "$install_dir")" "$(json_string "$ca_file")" > "$config_path"
+        engine_json=
+        if [ -n "$engine_profile" ]; then engine_json=,"\"engine\":\"$engine_profile\""; fi
+        printf '{"panel_url":"%s","node_name":"viorka-node","state_dir":"%s/state","log_level":"warn","ca_file":"%s"%s}\n' \
+            "$panel_url" "$(json_string "$install_dir")" "$(json_string "$ca_file")" "$engine_json" > "$config_path"
+    elif [ -n "$engine_profile" ]; then
+        fail '已有配置。请在 agent.json 中显式设置 engine，再重启 Agent。'
     fi
     "$candidate" config-check --config "$config_path" >/dev/null || fail '配置校验失败，请根据上方诊断检查配置后重试。' "$?"
+    check_openrc_logging "$candidate"
     end_step
-    if [ "${legacy_openrc:-0}" = 1 ]; then
-        begin_step "更新旧版 OpenRC 服务模板"
-        migrate_openrc_service
-        end_step
-    fi
     if [ "$reinstall" -eq 1 ]; then
         begin_step "隔离并备份旧节点配置和状态"
         command -v flock >/dev/null || fail '覆盖安装需要 flock，以确认旧状态未被 Agent 使用。'

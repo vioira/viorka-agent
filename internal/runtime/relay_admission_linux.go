@@ -16,6 +16,7 @@ import (
 	"github.com/google/nftables/expr"
 	"github.com/google/nftables/userdata"
 	"github.com/mdlayher/netlink"
+	"github.com/vioira/viorka-agent/internal/config"
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 	"golang.org/x/sys/unix"
 )
@@ -55,28 +56,55 @@ type admissionRule struct {
 	exprs []expr.Any
 }
 
-func relayAdmissionRules(c v1.EngineCommand) []admissionRule {
+func relayNewFlowMatch(listener serviceListener) []expr.Any {
+	matches := serviceMatch(listener, false)
+	matches = matches[:len(matches)-1] // remove accounting counter
+	matches = append(matches, &expr.Ct{Key: expr.CtKeySTATE, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binary.NativeEndian.AppendUint32(nil, expr.CtStateBitNEW)})
+	if listener.network == "tcp" {
+		matches = append(matches, &expr.Payload{Base: expr.PayloadBaseTransportHeader, DestRegister: 1, Offset: 13, Len: 1},
+			&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 1, Mask: []byte{0x12}, Xor: []byte{0}},
+			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{0x02}})
+	}
+	return matches
+}
+
+func relayAdmissionRules(c v1.EngineCommand, limits *config.EngineSessionLimits) []admissionRule {
 	// Keep conntrack active before suspending a path. This rule only loads
 	// state and never emits a verdict, including when every path is open.
 	rules := []admissionRule{{"track", []expr.Any{&expr.Ct{Key: expr.CtKeySTATE, Register: 1}}}}
 	seen := map[string]bool{}
 	for _, svc := range c.Services {
-		if !svc.Enabled || !svc.AdmissionBlocked || c.RunIntent != "running" {
+		if !svc.Enabled || c.RunIntent != "running" {
 			continue
 		}
 		ip := netip.MustParseAddr(svc.ListenHost)
 		listener := serviceListener{addr: netip.AddrPortFrom(ip, uint16(svc.ListenPort)), network: v1.InboundNetwork(svc.Protocol)}
-		matches := serviceMatch(listener, false)
-		matches = matches[:len(matches)-1] // remove accounting counter
-		matches = append(matches, &expr.Ct{Key: expr.CtKeySTATE, Register: 1}, &expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binary.NativeEndian.AppendUint32(nil, expr.CtStateBitNEW)})
-		if listener.network == "tcp" {
-			matches = append(matches, &expr.Payload{Base: expr.PayloadBaseTransportHeader, DestRegister: 1, Offset: 13, Len: 1}, &expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 1, Mask: []byte{0x12}, Xor: []byte{0}}, &expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{0x02}})
-		}
-		matches = append(matches, &expr.Verdict{Kind: expr.VerdictDrop})
 		key := listener.network + "/" + listener.addr.String()
-		if !seen[key] {
+		if svc.AdmissionBlocked && !seen[key] {
+			matches := append(relayNewFlowMatch(listener), &expr.Verdict{Kind: expr.VerdictDrop})
 			rules = append(rules, admissionRule{key, matches})
 			seen[key] = true
+		}
+		if limits == nil || seen["limit/"+key] {
+			continue
+		}
+		capacity := limits.TCPFlowsPerListener
+		if listener.network == "udp" {
+			capacity = limits.UDPFlowsPerListener
+		}
+		if capacity != 0 {
+			// Avoid an untracked/invalid packet bypassing a limited listener.
+			raw := serviceMatch(listener, false)
+			raw = append(raw[:len(raw)-1], &expr.Ct{Key: expr.CtKeySTATE, Register: 1},
+				&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 4,
+					Mask: binary.NativeEndian.AppendUint32(nil, expr.CtStateBitINVALID|expr.CtStateBitUNTRACKED), Xor: make([]byte, 4)},
+				&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: make([]byte, 4)}, &expr.Verdict{Kind: expr.VerdictDrop})
+			rules = append(rules, admissionRule{"tracked/" + key, raw})
+			matches := append(relayNewFlowMatch(listener),
+				&expr.Connlimit{Count: capacity, Flags: expr.NFT_CONNLIMIT_F_INV}, &expr.Verdict{Kind: expr.VerdictDrop})
+			rules = append(rules, admissionRule{"limit/" + key, matches})
+			seen["limit/"+key] = true
 		}
 	}
 	return rules
@@ -152,7 +180,7 @@ func inspectAdmission(ctx context.Context, conn *nftables.Conn, t *nftables.Tabl
 	}
 	return nil
 }
-func setRelayAdmission(ctx context.Context, c v1.EngineCommand, verifyOnly bool) error {
+func setRelayAdmission(ctx context.Context, c v1.EngineCommand, verifyOnly bool, limits *config.EngineSessionLimits) error {
 	conn, err := admissionConn(ctx)
 	if err != nil {
 		return err
@@ -160,7 +188,7 @@ func setRelayAdmission(ctx context.Context, c v1.EngineCommand, verifyOnly bool)
 	defer conn.CloseLasting()
 	t, err := conn.ListTableOfFamily(admissionTable, nftables.TableFamilyINet)
 	var ch *nftables.Chain
-	rules := relayAdmissionRules(c)
+	rules := relayAdmissionRules(c, limits)
 	if errors.Is(err, unix.ENOENT) && !verifyOnly {
 		t = conn.CreateTable(&nftables.Table{Name: admissionTable, Family: nftables.TableFamilyINet})
 		conn.AddChain(&nftables.Chain{Name: admissionMarker, Table: t})
@@ -188,6 +216,9 @@ func setRelayAdmission(ctx context.Context, c v1.EngineCommand, verifyOnly bool)
 		return err
 	}
 	if err = conn.Flush(); err != nil {
+		if hasRelayFlowLimits(limits) && (errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOENT) || errors.Is(err, unix.EPERM)) {
+			return errors.Join(errRelayFlowLimitsUnavailable, err)
+		}
 		return err
 	}
 	ch, err = admissionChain(conn, t)

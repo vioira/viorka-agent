@@ -7,7 +7,6 @@ Viorka Agent 是面向 VPS、NAT VPS 与受限网络环境的轻量节点控制�
 ```mermaid
 flowchart TB
   Panel["Viorka Panel (HTTPS / WSS)"] <-->|"HTTPS Session + Outbound WSS"| Conn["internal/connection"]
-  Panel <-->|"HTTPS POST (Telemetry v3)"| Conn
   Conn -->|"White-listed Tasks"| Exec["internal/executor"]
   Conn <-->|"Fast / Full / IP / TCP Probe / Inventory"| Coll["internal/collector"]
   Conn -->|"agent.update"| Upd["internal/updater"]
@@ -49,21 +48,21 @@ flowchart TB
 
 | 声明条件 | 能力标识 | 用途 |
 | --- | --- | --- |
-| 始终声明 | `node.inspect`、`node.inventory.v1`、`panel.origin.v1` | 只读节点检查、OS/公网 IP 资产上报、Panel 公开地址迁移 |
+| 始终声明 | `node.inspect`、`node.inventory.v1`、`panel.origin.v1`、`system.session.renewal.v1` | 节点检查、OS 与公网 IP 资产上报、Panel 地址迁移、管理连接原地续期 |
 | `GOOS == "linux"` | `node.cpu_cores.v1` | 逻辑 CPU 核数（`/proc/self/status` `Cpus_allowed_list`） |
 | 签名构建且官方受管服务匹配 | `agent.update.v1` | Panel 触发的签名自更新与试运行回滚 |
-| Linux `amd64`/`arm64` + root + systemd/OpenRC | `engine.manage.v8`、`engine.endpoints.v1`、`engine.recovery.v1`、`engine.outbound.shadowsocks.v1`、`engine.relay.probe.v1` | 托管引擎全生命周期、已发布公网入口备份、恢复核对、Shadowsocks 共享出口、Realm 线路检查 |
-| `telemetry_v3` 为 `true`（默认） | `node.telemetry.v3`、`node.telemetry.activation.v1`、`node.traffic.v1`、`node.traffic.daily.v1`、`node.uptime.slow.v1`、`node.tcp_probe.v2`、`node.tcp_probe.settings.v2`、`node.tcp_probe.expanded.v1` | Telemetry v3 监控、激活确认、计费周期/日流量、慢速运行时长、TCP 线路探测与远程配置 |
+| Linux `amd64`/`arm64` + root + systemd/OpenRC | `engine.manage.v8`、`engine.endpoints.v1`、`engine.recovery.v1`，以及所选引擎支持的能力 | 托管引擎全生命周期、已发布公网入口备份、恢复核对。配置 `engine` 时声明 `engine.profile.<engine>.v1` |
+| `telemetry_v3` 为 `true`（默认） | `node.telemetry.v3`、`node.telemetry.activation.v1`、`node.telemetry.wss.v1`、`node.traffic.v1`、`node.traffic.daily.v1`、`node.uptime.slow.v1`、`node.tcp_probe.v2`、`node.tcp_probe.settings.v2`、`node.tcp_probe.expanded.v1` | Telemetry v3 采集、激活确认、单 WSS 上报、计费周期流量、日流量、慢速运行时长、线路探测与远程配置 |
 | Linux 且 `telemetry_v3` 为 `true` | `node.resources.v1` | Agent RSS、可见 cgroup v2 内存和 PID 额度 |
 
 ## 4. 管理连接与并发模型
 
-1. **会话协调（`sessionCoordinator`）**：进程内单一协调器绑定 `(PanelURL, NodeID, PrivateKey)`，串行执行 Challenge-Response 签发；缓存会话令牌供管理 WSS 与 Telemetry HTTP POST 共用，在到期前 30 秒统一触发刷新并轮换连接，使用本地 `generation` 防止旧请求结果覆盖新会话。
-2. **单 reader / 单 writer**：管理 WSS 使用一个独立 reader goroutine 读取文本帧（单帧上限 64 KiB，入队缓冲 8 条，超限断开），主事件循环作为唯一 writer 串行写出（单次写超时 5 秒）。入站速率限制为每分钟 120 条消息。
-3. **控制优先调度**：主循环优先写出 Telemetry 控制回执（`node.settings.v3_result`、`node.metrics.demand_result`）与心跳（`Ping` + `node.heartbeat`），仅在入站队列为空时才发送 WSS 监控指标帧，避免监控流量阻塞任务或心跳。
-4. **任务并发约束**：
-   - `node.inspect` 与 `traffic.calibrate` 在会话循环内同步执行。
-   - 引擎与证书任务在 Agent 进程内串行执行。管理 WSS 断开后，正在执行的任务沿用原期限，Agent 可以立即开始重连。新会话重新收到内容一致的任务时，可确认对应 attempt 并在原任务结束后发回结果。其他引擎任务最多暂存一条，只有开始执行时才确认；连接中断时由 Panel 按租约重投。引擎任务执行期间延后自更新。
+1. `sessionCoordinator` 绑定 `(PanelURL, NodeID, PrivateKey)`，串行执行 HTTPS Challenge-Response。管理 WSS 可原地续期。若续期无法完成，Agent 在原凭证到期前 30 秒主动轮换连接。
+2. 单个 reader goroutine 读取文本消息，并在解码前执行每分钟 120 条和入队容量限制。入站队列最多 8 条，累计原始消息最多 256 KiB，达到上限后断开连接。主循环串行写出应用消息，单次写入最多 5 秒。
+3. 主循环优先发送 Telemetry 控制回执和 `node.heartbeat`，入站队列清空后再发送指标帧。每次至多一个异步 WebSocket `Ping` 等待 `Pong`，最长 10 秒。等待期间继续处理应用消息。底层 WebSocket 库负责串行写出控制帧和应用帧。
+4. Agent 在进程内串行执行节点任务、引擎任务、证书任务与公网入口备份。
+   - `node.inspect` 和 `traffic.calibrate` 在终态已持久化后依次发出确认与结果。引擎和证书任务在开始时确认，结果以实际执行为准。
+   - 管理 WSS 断开后，正在执行的任务沿用原期限，Agent 可以开始重连。新会话收到内容一致的任务后，可将结果关联到新的 attempt。当前会话最多暂存一条其他未确认任务。公网入口备份每个托管引擎最多暂存最新一份。执行期间延后自更新。
    - 接受新 `agent.update` 时，Agent 将 `pending` 更新计划写入 `.agent-update.json` 并返回 `task.ack`（`accepted`）。平时由服务管理器直接监管 Agent。接到更新后，Agent 排空采集并释放状态锁，以同一服务 PID 切换成独立更新监管器。监管器在准备期间运行旧版 Agent，校验、切换及试运行结束后重新进入单 Agent 模式。在更新处于已派发、已接收或运行中时，Panel 暂停领取同一节点的其他任务。
 5. **断线重连与关闭**：
    - 临时断线采用基础 1 秒起步、每次翻倍至上限 30 秒的指数退避，并叠加 `[0, delay/2)` 随机抖动；会话健康存活超过 1 分钟后重置退避。
@@ -92,7 +91,8 @@ Agent 自身数据与托管代理引擎目录物理隔离：
 
 ## 6. 资源与吞吐边界
 
-- **连接数**：常态维护 1 条出站管理 WSS，以及无实时订阅时复用的 HTTPS Telemetry POST 连接。
-- **消息与缓存上限**：WSS 单帧 64 KiB（`engine.recover` 终态回执特例 128 KiB），HTTP Telemetry 请求体 1 MiB，本地未确认指标内存补传缓冲默认 512 KiB / 512 条（可选 1 MiB / 1024 条），单批指标编码限制 56 KiB。
+- **管理连接**通常为 1 条出站 WSS。启用 Telemetry v3 时，Panel 必须协商 `node.telemetry.wss.v1`，普通和实时遥测共用管理连接。HTTPS 处理注册和会话引导。
+- **网络诊断**在配置 `engine` 的节点上共享 2 个并发名额，涵盖线路探测、公网 IP 查询和按需 REALITY 探测。REALITY 同时最多运行 1 个请求，名额不足时返回 `busy`。周期线路探测到达轮次超时时只发布已完成的结果。管理连接独立于诊断额度。
+- **消息与缓存**的 WSS 单帧上限为 64 KiB，证书同步任务和引擎恢复终态回执上限为 128 KiB。本地未确认指标默认最多 512 KiB、512 条，可设为 256 KiB、256 条或 1 MiB、1024 条。单批指标编码限制为 56 KiB。
 - **状态文件上限**：通用状态文件上限 4 MiB，`node-telemetry-settings.json` 上限 16 KiB，`traffic.dat` 上限 256 KiB，`tasks.json` 与 `engine-tasks.json` 各自最多保留 1000 条记录（截止时间超过 24 小时可清理）。
 - **下载流式落盘**：引擎安装包与自更新包均限制最大 128 MiB，解压落盘采用 32 KiB 固定缓冲区直接写入目标私有目录，避免占用 `/tmp`（常见 tmpfs）内存。

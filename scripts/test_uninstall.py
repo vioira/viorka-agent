@@ -30,7 +30,12 @@ class Uninstall(unittest.TestCase):
             for path, data in preserved.items():
                 path.write_bytes(data)
             agent = install / 'viorka-agent'
-            agent.write_text('#!/bin/sh\nexit 0\n')
+            agent.write_text('''#!/bin/sh
+if [ "$1 $2" = "version --openrc-syslog" ]; then
+    echo openrc.syslog.v1
+fi
+exit 0
+''')
             agent.chmod(0o700)
             previous = install / 'viorka-agent.previous'
             previous.write_text('previous binary')
@@ -45,7 +50,7 @@ class Uninstall(unittest.TestCase):
             executable('uname', 'echo Linux\n')
             executable('id', 'if [ "$FAILURE" = nonroot ]; then echo 1000; else echo 0; fi\n')
             executable('stat', f'''exec '{sys.executable}' -c 'import os,sys; s=os.stat(sys.argv[-1]); print(0 if sys.argv[2]=="%u" else format(s.st_mode & 0o777,"o"))' "$@"\n''')
-            executable('timeout', 'shift\nexec "$@"\n')
+            executable('timeout', '[ "$1" != -k ] || shift 2\nshift\nexec "$@"\n')
             executable('systemctl', '''printf '%s\n' "$*" >> "$CALLS"
 case "$1" in
  show)
@@ -84,8 +89,7 @@ elif [ "$1" = del ] && [ "$2" = viorka-agent ]; then
  rm "$RUNLEVELS/$3/viorka-agent"
 fi
 ''')
-            for name in ('supervise-daemon', 'logger'):
-                executable(name, 'exit 0\n')
+            executable('supervise-daemon', 'exit 0\n')
             # Uninstall must never fetch or execute the Agent.
             executable('curl', 'echo unexpected-download >> "$CALLS"; exit 99\n')
             service = root / ('etc/systemd/system/viorka-agent.service' if manager == 'systemd' else 'etc/init.d/viorka-agent')

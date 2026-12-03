@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -26,9 +25,9 @@ import (
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
-func TestTelemetryClientReadyLiveAndHTTP(t *testing.T) { testTelemetryClientReconnect(t) }
+func TestTelemetryClientReadyLiveAndOrdinaryWSS(t *testing.T) { testTelemetryClientReconnect(t) }
 func testTelemetryClientReconnect(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	fixture := uploadFixture(t)
 	settings := v1.DefaultTelemetrySettings()
@@ -36,7 +35,6 @@ func testTelemetryClientReconnect(t *testing.T) {
 	settings.WssReportSeconds = 1
 	settings.HttpReportSeconds = 30
 	done := make(chan error, 1)
-	posts := make(chan v1.TelemetryBatch, 1)
 	var origin string
 	var logLevel slog.LevelVar
 	var connections atomic.Int32
@@ -51,23 +49,8 @@ func testTelemetryClientReconnect(t *testing.T) {
 		json.NewEncoder(w).Encode(map[string]any{"token": strings.Repeat("a", 64), "expires_at": time.Now().Add(15 * time.Minute)})
 	})
 	mux.HandleFunc("POST /api/v1/agents/metrics", func(w http.ResponseWriter, r *http.Request) {
-		raw, err := io.ReadAll(r.Body)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		batch, err := v1.DecodeTelemetryBatch(raw, "node-demo", time.Now(), 30, true)
-		if err != nil {
-			t.Error(err)
-			w.WriteHeader(400)
-			return
-		}
-		if r.Header.Get("Authorization") != "Bearer "+strings.Repeat("a", 64) {
-			t.Error("unshared token")
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(v1.TelemetryReceipt{BatchID: batch.BatchID, State: "accepted", AcceptedCount: uint64(len(batch.Fast) + len(batch.Full) + len(batch.PublicIp))})
-		posts <- batch
+		t.Error("Agent opened a separate telemetry connection")
+		w.WriteHeader(http.StatusGone)
 	})
 	mux.HandleFunc("GET /api/v1/agents/ws", func(w http.ResponseWriter, r *http.Request) {
 		done <- func() error {
@@ -100,6 +83,23 @@ func testTelemetryClientReconnect(t *testing.T) {
 				}
 				return conn.Write(ctx, websocket.MessageText, raw)
 			}
+			readControl := func() (v1.Envelope, error) {
+				for {
+					frame, err := read()
+					if err != nil || frame.Type != "node.metrics.v3" {
+						return frame, err
+					}
+					batch, err := v1.DecodeTelemetryBatch(frame.Payload, "node-demo", time.Now(), 30, false)
+					if err != nil {
+						return frame, err
+					}
+					reply := v1.Message("node.metrics.receipt", "node-demo", ID(), v1.TelemetryReceipt{BatchID: batch.BatchID, State: "accepted", AcceptedCount: uint64(len(batch.Fast) + len(batch.Full) + len(batch.PublicIp))})
+					reply.CorrelationID = frame.MessageID
+					if err = send(reply); err != nil {
+						return frame, err
+					}
+				}
+			}
 			hello, err := read()
 			if err != nil {
 				return err
@@ -110,7 +110,8 @@ func testTelemetryClientReconnect(t *testing.T) {
 				return fmt.Errorf("v3 capability missing")
 			}
 			allowed := []string{"node.inspect", "node.inventory.v1", "node.cpu_cores.v1", v1.OriginMigrationCapability, v1.RealityProbeCapability, v1.TelemetryCapability, v1.TelemetryActivationCapability,
-				v1.TrafficCapability, v1.DailyTrafficCapability, v1.SlowUptimeCapability, v1.TCPProbeCapability, v1.TCPProbeSettingsCapability, v1.ExpandedTCPProbeCapability, v1.ICMPProbeCapability}
+				v1.TrafficCapability, v1.DailyTrafficCapability, v1.SlowUptimeCapability, v1.TCPProbeCapability, v1.TCPProbeSettingsCapability, v1.ExpandedTCPProbeCapability, v1.ICMPProbeCapability,
+				v1.SessionRenewalCapability, v1.TelemetryWebSocketCapability, v1.TelemetryHistoryCapability}
 			if runtime.GOOS == "linux" {
 				allowed = append(allowed, v1.ResourceCapability)
 			}
@@ -124,7 +125,7 @@ func testTelemetryClientReconnect(t *testing.T) {
 				return err
 			}
 			// This Panel uses the base v3 exchange without an activation acknowledgement.
-			if err = send(v1.Message("node.telemetry.ready", "node-demo", "ready", v1.TelemetryReady{SessionGeneration: generation, Settings: &settings})); err != nil {
+			if err = send(v1.Message("node.telemetry.ready", "node-demo", "ready", v1.TelemetryReady{WebsocketOnly: true, SessionGeneration: generation, Settings: &settings})); err != nil {
 				return err
 			}
 			receipt, err := read()
@@ -143,7 +144,7 @@ func testTelemetryClientReconnect(t *testing.T) {
 			if err = send(v1.Message("node.settings.v3", "node-demo", "logging", settings)); err != nil {
 				return err
 			}
-			receipt, err = read()
+			receipt, err = readControl()
 			if err != nil {
 				return err
 			}
@@ -153,7 +154,7 @@ func testTelemetryClientReconnect(t *testing.T) {
 			if err = send(v1.Message("node.metrics.demand", "node-demo", "enable", demandFor(1, true))); err != nil {
 				return err
 			}
-			receipt, err = read()
+			receipt, err = readControl()
 			if err != nil {
 				return err
 			}
@@ -190,21 +191,26 @@ func testTelemetryClientReconnect(t *testing.T) {
 			if err = send(v1.Message("node.metrics.demand", "node-demo", "disable", demandFor(2, false))); err != nil {
 				return err
 			}
-			receipt, err = read()
+			receipt, err = readControl()
 			if err != nil {
 				return err
 			}
 			if receipt.Type != "node.metrics.demand_result" || v1.DecodeTelemetry(receipt.Payload, &demand, false) != nil || demand.Mode != "http" {
-				return fmt.Errorf("HTTP mode receipt: %+v", receipt)
+				return fmt.Errorf("ordinary mode receipt: %+v", receipt)
 			}
 			if connection == 1 {
-				select {
-				case post := <-posts:
-					if post.RunID != batch.RunID {
-						return fmt.Errorf("run identity changed between transports")
-					}
-				case <-ctx.Done():
-					return ctx.Err()
+				frame, err := read()
+				if err != nil || frame.Type != "node.metrics.v3" {
+					return fmt.Errorf("ordinary WSS frame: %s %v", frame.Type, err)
+				}
+				ordinary, err := v1.DecodeTelemetryBatch(frame.Payload, "node-demo", time.Now(), 30, false)
+				if err != nil || ordinary.RunID != batch.RunID || len(ordinary.Fast) == 0 {
+					return fmt.Errorf("invalid ordinary WSS window: %v", err)
+				}
+				ack := v1.Message("node.metrics.receipt", "node-demo", ID(), v1.TelemetryReceipt{BatchID: ordinary.BatchID, State: "accepted", AcceptedCount: uint64(len(ordinary.Fast) + len(ordinary.Full) + len(ordinary.PublicIp))})
+				ack.CorrelationID = frame.MessageID
+				if err := send(ack); err != nil {
+					return err
 				}
 			}
 			return nil
@@ -294,6 +300,19 @@ func testTelemetryClientReconnect(t *testing.T) {
 	var saved savedTelemetrySettings
 	if err = store.ReadTelemetrySettings(&saved); err != nil || saved.Settings != settings {
 		t.Fatal("settings were not durable", err)
+	}
+}
+
+func TestTelemetryClientRequiresWebSocketTransport(t *testing.T) {
+	session := &telemetryClientSession{client: &Client{telemetryEnabled: true}}
+	settings := v1.DefaultTelemetrySettings()
+	e := v1.Message("node.telemetry.ready", "node", "ready", v1.TelemetryReady{SessionGeneration: "generation", Settings: &settings})
+	handled, err := session.handle(e, func(v1.Envelope) error {
+		t.Fatal("obsolete telemetry transport was acknowledged")
+		return nil
+	})
+	if !handled || err == nil || session.port != nil {
+		t.Fatalf("obsolete telemetry transport negotiated: handled=%v err=%v", handled, err)
 	}
 }
 

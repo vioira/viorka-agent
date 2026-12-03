@@ -53,7 +53,7 @@ func TestSingboxManagedBatchLifecycle(t *testing.T) {
 	}
 	c.Services = []*v1.EngineService{}
 	c.Revision = 1
-	if err := m.save(ctx, "sing-box", managedState{"engine", c, true}); err != nil {
+	if err := m.save(ctx, "sing-box", managedState{EngineID: "engine", Command: c, Installed: true}); err != nil {
 		t.Fatal(err)
 	}
 	var process *exec.Cmd

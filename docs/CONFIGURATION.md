@@ -28,10 +28,28 @@ viorka-agent config-check --config /root/.viorka-agent/agent.json --registration
 | `log_level` | `string` | 否 | `"warn"` | 支持 `debug`、`info`、`warn`、`error`；收到 Panel 下发等级后以持久化远程设置为准 |
 | `ca_file` | `string` | 否 | `""` | 可选私有 CA PEM 文件路径，附加至系统信任池并继续严格校验主机名 |
 | `telemetry_v3` | `bool` | 否 | `true` | `true` 启用 Telemetry v3 协商；`false` 明确关闭监控采集与上报 |
-| `telemetry_buffer_bytes` | `int` | 否 | `0`（生效 `524288`） | 未确认指标内存补传上限，仅允许 `0`、`524288`（512 KiB / 512 条）或 `1048576`（1 MiB / 1024 条） |
-| `dns_fallback_servers` | `string[]` | 否 | `[]` | 最多 30 个不重复单播 `IP:port`（端口 `1..65535`，拒绝域名、组播、未指定地址与 IPv6 zone） |
+| `engine` | `string` | 否 | 省略 | 低资源节点选 `realm`、`sing-box` 或 `xray`。仅为选定引擎接受安装和运行任务，显式停止、卸载和恢复核对仍可处理已有引擎 |
+| `engine_session_limits` | `object` | 否 | 省略 | 为选定引擎配置会话策略。字段支持情况见低资源说明 |
+| `telemetry_buffer_bytes` | `int` | 否 | `0`（按节点配置选默认值） | 未确认指标内存补传上限，可设为 `262144`（256 KiB / 256 条）、`524288`（512 KiB / 512 条）或 `1048576`（1 MiB / 1024 条）。选定 `engine` 时默认 256 KiB，其余默认 512 KiB |
+| `dns_fallback_servers` | `string[]` | 否 | `[]` | 最多 3 个不重复单播 `IP:port`（端口 `1..65535`，拒绝域名、组播、未指定地址与 IPv6 zone） |
 | `network_filter` | `object` | 否 | 默认过滤 | 可选 `include` / `exclude` 网卡匹配规则 |
 | `tcp_probe` | `object` | 否 | `null` | 本地 TCP 探测目标与超时。协商远程设置后，Panel 可覆盖目标列表 |
+
+## 低资源 NAT VPS
+
+新节点可给安装脚本传入 `--engine=realm`、`--engine=sing-box` 或 `--engine=xray`。纯 TCP/UDP 中转选 Realm，订阅节点按入口协议和授权变更要求选择引擎。单引擎节点在 systemd 上常驻 Agent 与引擎两个进程，OpenRC 另有两个 `supervise-daemon`。
+
+选定引擎后，配置上限为 8 个启用入口、4 个自定义出站和 16 条路由。共享用户上限为 128 个有效授权，sing-box 每次发布另限制 512 条预估用户路由和 256 个带计量标记的出站。已有节点可显式更改本地 `engine` 并重启 Agent。启动新引擎前需要确认其他受管引擎已停止。
+
+`engine_session_limits` 由本地配置选择，重新应用引擎后生效。省略的字段沿用原行为。
+
+| 引擎 | 字段 | 生效范围 |
+| --- | --- | --- |
+| Realm | `tcp_flows_per_listener`、`udp_flows_per_listener` | 1–4096，按监听端口分别在节点内核限制新增跟踪流。TCP 握手和关闭阶段可能占用额度，UDP 五元组的跟踪寿命由内核决定。需要 Linux nftables 连接跟踪及 `CAP_NET_ADMIN` |
+| Realm | `udp_idle_seconds` | 1–900 秒，Realm 原生释放空闲 UDP 转发会话 |
+| Xray | `tcp_idle_seconds` | 1–900 秒，应用于 HTTP 和 SOCKS5 的代理 TCP 隧道 |
+
+不受选定引擎和入口支持的策略会被拒绝。Realm 内核流量上限和引擎空闲回收分别生效。供应商 NAT 网关的配额、跟踪和空闲时钟由供应商控制。Xray 启用 TCP 空闲回收时使用缓冲转发，让原生空闲计时持续生效。
 
 完整示例：
 
@@ -91,13 +109,15 @@ viorka-agent config-check --config /root/.viorka-agent/agent.json --registration
 
 Panel 协商 `node.tcp_probe.settings.v2` 后，可通过 `TelemetrySettings.tcp_probe` 覆盖目标列表。该字段省略时使用本地目标。超时始终由本地配置决定，省略本地 `tcp_probe` 时使用 1000 毫秒。即使配置了目标，Agent 也只在 `node.telemetry.ready` 确认 `tcp_probe: true` 后执行探测。
 
+显式设置 `engine` 的节点在继承模式下使用本地 `tcp_probe`。本地没有目标时，周期线路探测保持停用。Panel 为节点单独指定的 TCP 或 ICMP 目标仍可覆盖本地设置，显式空列表可停用探测。
+
 - `targets`：最多 30 个不重复的公网 `host:port`（端口 `1..65535`，拒绝私网、保留地址与含内网解析结果的域名）。
 - `timeout_ms`：本地 `tcp_probe` 非空时必填，范围 `100..1000` 毫秒（覆盖 DNS 解析与 TCP 建连总预算）。
-- 兼容字段 `interval_seconds`、`window_seconds` 可被解析但已忽略；采集周期与统计窗口固定为 20 秒与 120 秒。
+- 采集周期与统计窗口固定为 20 秒与 120 秒。旧配置需要删除 `interval_seconds` 和 `window_seconds`。
 
 ### 2.5 指标补传缓冲（`telemetry_buffer_bytes`）
 
-默认 `524288`（512 KiB，上限 512 条），可显式设为 `1048576`（1 MiB，上限 1024 条）；Panel 远程设置无法提高本地预算。该预算覆盖待发送、发送中与最新快照共享的已编码采样数据，不包含 Go 运行时堆对象与临时编解码分配，不等于进程 RSS 上限。详细队列淘汰与补传规则见 [MONITORING.md](MONITORING.md)。
+默认 `524288`（512 KiB，上限 512 条），低内存节点可设为 `262144`（256 KiB，上限 256 条），或按历史保留需求设为 `1048576`（1 MiB，上限 1024 条）。Panel 远程设置无法提高本地预算。预算统计待发送、发送中与最新快照共享的已编码采样数据。进程 RSS 还受 Go 堆和临时编解码分配影响。详细队列与补传规则见 [监控文档](MONITORING.md#4-内存补传缓冲与失败退避)。
 
 ## 3. 配置分层与本地状态文件
 

@@ -3,6 +3,7 @@ package connection
 import (
 	"bytes"
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -25,7 +26,7 @@ func TestTCPProbeTransportNegotiation(t *testing.T) {
 		client.tcpProbeSupported.Store(enabled)
 		called := false
 		transport := client.telemetryTransport(fixture.NodeID, fixture.RunID, func() telemetryFrameDelivery {
-			return func(_ context.Context, raw []byte, _ string, _ uint64) error {
+			return func(_ context.Context, raw []byte, _ string, _ uint64, _ []*v1.TelemetryDailyTraffic) error {
 				called = true
 				if bytes.Contains(raw, []byte("tcp_probes")) != enabled {
 					t.Errorf("extension negotiation %t: %s", enabled, raw)
@@ -33,9 +34,10 @@ func TestTCPProbeTransportNegotiation(t *testing.T) {
 				return nil
 			}
 		})
-		err := transport(context.Background(), telemetryTransmission{send: &telemetrySend{flight: flight}, credential: sessionCredential{Changed: make(chan struct{}), ExpiresAt: time.Now().Add(time.Hour)}, report: 60})
-		if err != nil || !called {
-			t.Fatalf("transport: %v called=%t", err, called)
+		err := transport(context.Background(), telemetryTransmission{send: &telemetrySend{flight: flight}, credential: sessionCredential{Changed: make(chan struct{}), ExpiresAt: time.Now().Add(time.Hour)}})
+		var failure *telemetryUploadError
+		if enabled && (err != nil || !called) || !enabled && (called || !errors.As(err, &failure) || failure.Code != "network_error") {
+			t.Fatalf("transport negotiated=%t: %v called=%t", enabled, err, called)
 		}
 	}
 	if !bytes.Contains(flight.samples[0].raw, []byte("tcp_probes")) {

@@ -19,7 +19,7 @@ func TestTelemetrySharedRefusalLadderAndSingleProbe(t *testing.T) {
 		if _, ok = r.begin(now, true); ok {
 			t.Fatal("parallel probe allowed")
 		}
-		if !r.finish(a, now, "overloaded", 0) {
+		if !r.finish(a, now, "overloaded") {
 			t.Fatal("owned response ignored")
 		}
 		if r.refusals != uint64(min(i+1, 7)) || !r.earliest(true).Equal(now.Add(wait)) {
@@ -29,7 +29,7 @@ func TestTelemetrySharedRefusalLadderAndSingleProbe(t *testing.T) {
 			t.Fatal("early probe")
 		}
 		if _, ok = r.begin(now.Add(wait), false); ok {
-			t.Fatal("realtime bypassed half-open POST")
+			t.Fatal("realtime bypassed half-open ordinary report")
 		}
 		now = now.Add(wait)
 	}
@@ -37,7 +37,7 @@ func TestTelemetrySharedRefusalLadderAndSingleProbe(t *testing.T) {
 	if !ok {
 		t.Fatal("half-open denied")
 	}
-	if !r.finish(probe, now, "", 0) || r.refusals != 0 || r.degraded {
+	if !r.finish(probe, now, "") || r.refusals != 0 || r.degraded {
 		t.Fatal("acceptance did not clear circuit")
 	}
 	if _, ok = r.begin(now, false); !ok {
@@ -48,15 +48,15 @@ func TestTelemetryRetryLatestDeadlineAndLateResult(t *testing.T) {
 	now := time.Now()
 	r, _ := newTelemetryRetry(180, 1)
 	a, _ := r.begin(now, true)
-	r.finish(a, now.Add(time.Second), "rate_limited", 20*time.Minute)
-	until := now.Add(time.Second + 20*time.Minute)
+	r.finish(a, now.Add(time.Second), "rate_limited")
+	until := now.Add(time.Second + 3*time.Minute)
 	if !r.earliest(true).Equal(until) {
-		t.Fatal("Retry-After capped", r.earliest(true))
+		t.Fatal("rate-limit deadline changed", r.earliest(true))
 	}
 	if err := r.sessionChanged(2); err != nil {
 		t.Fatal(err)
 	}
-	if r.finish(a, until, "", 0) || r.refusals != 1 {
+	if r.finish(a, until, "") || r.refusals != 1 {
 		t.Fatal("late acceptance reset new state")
 	}
 	if _, ok := r.begin(until.Add(-time.Second), true); ok {
@@ -66,24 +66,24 @@ func TestTelemetryRetryLatestDeadlineAndLateResult(t *testing.T) {
 	if !ok {
 		t.Fatal("probe not allowed")
 	}
-	r.finish(b, until, "session_expired", 0)
-	if !r.httpCooldown.Equal(until.Add(120*time.Second)) || !r.wssCooldown.Equal(until.Add(120*time.Second)) {
+	r.finish(b, until, "session_expired")
+	if !r.baseCooldown.Equal(until.Add(120*time.Second)) || !r.liveCooldown.Equal(until.Add(120*time.Second)) {
 		t.Fatal("session cooldown not shared")
 	}
 	if !r.earliest(true).Equal(until.Add(180 * time.Second)) {
 		t.Fatal("R minimum not applied")
 	}
 }
-func TestTelemetryNetworkFallbackAndChannelCooldown(t *testing.T) {
+func TestTelemetryNetworkRecoveryAndCadenceCooldown(t *testing.T) {
 	now := time.Now()
 	r, _ := newTelemetryRetry(60, 1)
 	ws, _ := r.begin(now, false)
-	r.finish(ws, now, "network_error", 0)
+	r.finish(ws, now, "network_error")
 	post, ok := r.begin(now, true)
 	if !ok {
 		t.Fatal("first fallback denied")
 	}
-	r.finish(post, now.Add(time.Second), "network_error", 0)
+	r.finish(post, now.Add(time.Second), "network_error")
 	if r.refusals != 0 {
 		t.Fatal("network failure counted as refusal")
 	}
@@ -94,20 +94,20 @@ func TestTelemetryNetworkFallbackAndChannelCooldown(t *testing.T) {
 	if !ok {
 		t.Fatal("R retry denied")
 	}
-	r.finish(post, now.Add(time.Minute), "", 0)
+	r.finish(post, now.Add(time.Minute), "")
 	ws, ok = r.begin(now.Add(time.Minute), false)
 	if !ok {
 		t.Fatal("WSS denied")
 	}
-	r.finish(ws, now.Add(time.Minute), "invalid_response", 0)
-	// A later HTTP acceptance must not erase the still-active WSS protocol cooldown.
+	r.finish(ws, now.Add(time.Minute), "invalid_response")
+	// A later ordinary acceptance must not erase the still-active WSS protocol cooldown.
 	post, ok = r.begin(now.Add(2*time.Minute), true)
 	if !ok {
-		t.Fatal("HTTP fallback denied")
+		t.Fatal("ordinary report denied")
 	}
-	r.finish(post, now.Add(2*time.Minute), "", 0)
+	r.finish(post, now.Add(2*time.Minute), "")
 	if _, ok = r.begin(now.Add(2*time.Minute), false); ok {
-		t.Fatal("HTTP success erased WSS cooldown")
+		t.Fatal("ordinary success erased WSS cooldown")
 	}
 	if _, ok = r.begin(now.Add(3*time.Minute), false); !ok {
 		t.Fatal("WSS cooldown never expires")
@@ -118,7 +118,7 @@ func TestTelemetryPermanentAndUnsupportedGates(t *testing.T) {
 		now := time.Now()
 		r, _ := newTelemetryRetry(30, 1)
 		a, _ := r.begin(now, true)
-		r.finish(a, now, code, 0)
+		r.finish(a, now, code)
 		r.sessionChanged(2)
 		if _, ok := r.begin(now.Add(time.Hour), true); ok {
 			t.Fatal("identity/capability bypass", code)

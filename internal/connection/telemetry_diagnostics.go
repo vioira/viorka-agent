@@ -38,7 +38,7 @@ func (d *telemetryLogState) record(ctx context.Context, logger *slog.Logger, s *
 		return
 	}
 	d.next = now.Add(time.Minute)
-	mode := "http"
+	mode := "ordinary"
 	switch {
 	case s.retry.blocked:
 		mode = "blocked"
@@ -64,8 +64,8 @@ func (d *telemetryLogState) record(ctx context.Context, logger *slog.Logger, s *
 	}
 	bufferBytes, bufferSamples := s.window.usage()
 	oldest := 0.0
-	for _, sample := range s.window.pending {
-		oldest = max(oldest, now.Sub(sample.at).Seconds())
+	for i := range s.window.pending.len() {
+		oldest = max(oldest, now.Sub(s.window.pending.at(i).at).Seconds())
 	}
 	cfg := s.cadence.settings
 	logger.LogAttrs(ctx, slog.LevelInfo, "Telemetry status",
@@ -79,12 +79,12 @@ func (d *telemetryLogState) record(ctx context.Context, logger *slog.Logger, s *
 		slog.Bool("ip_error", d.failed[2]), slog.Bool("traffic_save_error", d.failed[3]),
 		slog.Time("last_tcp_probe_completed", d.collected[4]), slog.Bool("tcp_probe_error", d.failed[4]),
 		slog.Time("last_send_started", d.send), slog.Time("last_receipt_accepted", d.accepted), slog.Bool("last_send_error", d.sendFailed),
-		slog.Int("pending_samples", len(s.window.pending)), slog.Int("pending_sample_bytes", s.window.bytes),
+		slog.Int("pending_samples", s.window.pending.len()), slog.Int("pending_sample_bytes", s.window.pending.bytes),
 		slog.Int("inflight_samples", inflightCount), slog.Int("inflight_sample_bytes", inflightBytes),
 		slog.Uint64("dropped_limit", s.window.droppedLimit), slog.Uint64("dropped_expired", s.window.droppedExpired),
 		slog.Uint64("retry_samples", s.window.retried), slog.Uint64("acknowledged_samples", s.window.acknowledged),
-		slog.Uint64("dropped_oversized", s.window.droppedOversized), slog.String("last_send_error_code", d.lastError),
+		slog.Uint64("dropped_oversized", s.window.droppedOversized), slog.Uint64("dropped_unsupported", s.window.droppedUnsupported), slog.String("last_send_error_code", d.lastError),
 		slog.Int("buffer_bytes", bufferBytes), slog.Int("buffer_samples", bufferSamples), slog.Float64("oldest_pending_seconds", oldest), slog.Uint64("refusals", s.retry.refusals),
-		slog.Float64("http_wait_seconds", remaining(s.retry.earliest(true))),
-		slog.Float64("wss_wait_seconds", remaining(s.retry.earliest(false))))
+		slog.Float64("base_wait_seconds", remaining(s.retry.earliest(true))),
+		slog.Float64("realtime_wait_seconds", remaining(s.retry.earliest(false))))
 }

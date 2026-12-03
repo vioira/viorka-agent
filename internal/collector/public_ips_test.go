@@ -6,6 +6,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/vioira/viorka-agent/internal/network"
 )
 
 func TestPublicIPSharedColdStart(t *testing.T) {
@@ -51,6 +53,33 @@ func TestPublicIPSharedColdStart(t *testing.T) {
 	if sampled := <-assetAt; calls.Load() != 2 || group.Ipv4 != "8.8.8.8" || group.Ipv6 == "" || !group.SampledAt.Equal(sampled) || !sampled.Before(at) {
 		t.Fatalf("calls=%d, asset=%s, telemetry=%+v", calls.Load(), sampled, group)
 	}
+}
+
+func TestPublicIPBudgetWaitDoesNotCacheFailure(t *testing.T) {
+	budget := network.NewProbeBudget(1)
+	if !budget.TryAcquire() {
+		t.Fatal("initial slot unavailable")
+	}
+	p := NewPublicIPs().WithBudget(budget)
+	calls := 0
+	p.lookup = func(context.Context, bool) (string, error) {
+		calls++
+		return "8.8.8.8", nil
+	}
+	at := time.Now()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+	defer cancel()
+	if got := p.family(ctx, at, true); got.value != "" || calls != 0 {
+		t.Fatalf("lookup ran while the budget was exhausted: %+v", got)
+	}
+	budget.Release()
+	if got := p.family(t.Context(), at, true); got.value != "8.8.8.8" || calls != 1 {
+		t.Fatalf("budget wait was cached as a network failure: %+v", got)
+	}
+	if !budget.TryAcquire() {
+		t.Fatal("public IP lookup leaked its diagnostic slot")
+	}
+	budget.Release()
 }
 
 func TestPublicIPNegativeBackoffIsPerFamily(t *testing.T) {

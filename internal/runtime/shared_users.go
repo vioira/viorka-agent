@@ -18,13 +18,25 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
+	"github.com/vioira/viorka-agent/internal/config"
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
-var sharedUserMutex sync.Mutex
+var sharedUserGate = make(chan struct{}, 1)
+
+func lockSharedUsers(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case sharedUserGate <- struct{}{}:
+		return func() { <-sharedUserGate }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
 
 const meterTag = "viorka:meter"
 const maxGrantRecords = 4096
@@ -62,15 +74,15 @@ func (l grantLedger) save(dir string) error {
 	return atomicEngineFile(filepath.Join(dir, "user-grants.json"), data, 0600)
 }
 
-func (m *Managed) renderManaged(dir string, c v1.EngineCommand) ([]byte, error) {
+func (m *Managed) renderManaged(dir string, c v1.EngineCommand, limits *config.EngineSessionLimits) ([]byte, error) {
 	if !c.UsesSharedUsers() {
-		return Render(c)
+		return renderWithGrants(c, dir, nil, limits)
 	}
 	ledger, err := loadGrants(dir)
 	if err != nil {
 		return nil, err
 	}
-	return renderWithGrants(c, dir, ledger.Grants)
+	return renderWithGrants(c, dir, ledger.Grants, limits)
 }
 
 // Service, grant and version remain unambiguous even when several generations
@@ -113,9 +125,8 @@ func (b *limitedOutput) Write(p []byte) (int, error) {
 }
 func xrayAPI(ctx context.Context, dir, operation string, input []byte, args ...string) ([]byte, error) {
 	path := filepath.Join(dir, "users-api.sock")
-	info, err := os.Lstat(path)
-	if err != nil || info.Mode().Type() != os.ModeSocket || info.Mode().Perm()&0077 != 0 || !recoveryOwned(info) {
-		return nil, os.ErrPermission
+	if _, err := xrayAPISocket(path); err != nil {
+		return nil, err
 	}
 	bounded, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
@@ -127,7 +138,7 @@ func xrayAPI(ctx context.Context, dir, operation string, input []byte, args ...s
 	output.max = 2 << 20
 	cmd.Stderr = io.Discard
 	cmd.Stdout = &output
-	if err = cmd.Run(); err != nil {
+	if err := cmd.Run(); err != nil {
 		return nil, errors.New("private engine API unavailable")
 	}
 	return output.buf.Bytes(), nil
@@ -179,9 +190,12 @@ func uuidKey(id string) string {
 }
 
 func (m *Managed) changeUser(ctx context.Context, dir string, state managedState, u *v1.EngineUserChange, running bool) (*v1.EngineUserState, string) {
-	sharedUserMutex.Lock()
-	defer sharedUserMutex.Unlock()
 	const unknown = "engine_result_unknown"
+	unlock, err := lockSharedUsers(ctx)
+	if err != nil {
+		return nil, unknown
+	}
+	defer unlock()
 	ledger, err := loadGrants(dir)
 	if err != nil || ledger.EngineID != state.EngineID {
 		return nil, unknown
@@ -194,6 +208,18 @@ func (m *Managed) changeUser(ctx context.Context, dir string, state managedState
 		}
 	}
 	old, known := ledger.Grants[u.GrantID]
+	if m.engineProfile != "" && u.Action == "ensure" && old.Action != "ensure" {
+		active := 0
+		for _, grant := range ledger.Grants {
+			if grant.Action == "ensure" {
+				active++
+			}
+		}
+		if active >= lowResourceSharedUsers {
+			reportFailure(ctx, errEngineProfileBudget)
+			return nil, "engine_invalid_config"
+		}
+	}
 	if known && (old.ServiceID != u.ServiceID || (u.Action != "inspect" && old.Version > u.Version)) {
 		return nil, unknown
 	}
@@ -275,7 +301,7 @@ func (m *Managed) changeUser(ctx context.Context, dir string, state managedState
 	// Publish only the applied base and current grants. An unrelated draft is
 	// never read here. The single active-task worker serializes base publishes.
 	if state.Command.UsesSharedUsers() {
-		data, err := renderWithGrants(state.Command, dir, ledger.Grants)
+		data, err := renderWithGrants(state.Command, dir, ledger.Grants, state.SessionLimits)
 		if err != nil || atomicEngineFile(filepath.Join(dir, "config.json"), data, 0600) != nil {
 			return nil, "engine_io_failed"
 		}
@@ -308,7 +334,7 @@ func (m *Managed) changeUser(ctx context.Context, dir string, state managedState
 }
 
 func diskMatchesGrants(dir string, c v1.EngineCommand, grants map[string]v1.EngineUserChange) bool {
-	expected, err := renderWithGrants(c, dir, grants)
+	expected, err := renderWithGrants(c, dir, grants, nil)
 	if err != nil {
 		return false
 	}
@@ -316,58 +342,11 @@ func diskMatchesGrants(dir string, c v1.EngineCommand, grants map[string]v1.Engi
 	return err == nil && bytes.Equal(expected, got)
 }
 
-type counterPair struct{ up, down *uint64 }
-
-func xrayCounters(ctx context.Context, dir, pattern string) (map[string]*counterPair, error) {
-	b, err := xrayAPI(ctx, dir, "statsquery", nil, "-pattern="+pattern)
-	if err != nil {
-		return nil, err
-	}
-	var response struct {
-		Stat []struct {
-			Name  string      `json:"name"`
-			Value json.Number `json:"value"`
-		} `json:"stat"`
-	}
-	if err = json.Unmarshal(b, &response); err != nil {
-		return nil, err
-	}
-	result := map[string]*counterPair{}
-	for _, stat := range response.Stat {
-		fields := strings.Split(stat.Name, ">>>")
-		if len(fields) != 4 || fields[0] != "user" || fields[2] != "traffic" {
-			continue
-		}
-		pair := result[fields[1]]
-		if pair == nil {
-			pair = &counterPair{}
-			result[fields[1]] = pair
-		}
-		var n uint64
-		// The CLI can omit a named zero value and renders 64-bit values as
-		// numbers or quoted decimals depending on the protobuf JSON codec.
-		if stat.Value != "" {
-			val, err := stat.Value.Int64()
-			if err != nil || val < 0 {
-				return nil, os.ErrInvalid
-			}
-			n = uint64(val)
-		}
-		switch fields[3] {
-		case "uplink":
-			pair.up = &n
-		case "downlink":
-			pair.down = &n
-		}
-	}
-	return result, nil
-}
 func primeUserCounter(ctx context.Context, dir string, g v1.EngineUserChange) error {
 	label := grantLabel(g)
 	read := func() bool {
 		counters, err := xrayCounters(ctx, dir, "user>>>"+label+">>>traffic>>>")
-		p := counters[label]
-		return err == nil && p != nil && p.up != nil && p.down != nil
+		return err == nil && counters[label].complete()
 	}
 	if read() {
 		return nil
@@ -425,9 +404,18 @@ func primeUserCounter(ctx context.Context, dir string, g v1.EngineUserChange) er
 	return errors.New("identity counters unavailable")
 }
 
-func (m *Managed) UserTraffic(ctx context.Context) ([]*v1.EngineUserTraffic, bool, bool) {
+// UserTraffic reads one bounded counter snapshot. Xray's response is limited
+// by xrayAPI, while sing-box's journal and kernel table limit its population.
+// The caller divides these immutable observations into protocol-sized pages.
+func (m *Managed) UserTraffic(ctx context.Context) ([]*v1.EngineUserTraffic, bool) {
 	xray, warmed := m.xrayUserTraffic(ctx)
 	singbox := m.singboxUserTraffic(ctx)
+	if len(xray) == 0 {
+		return singbox, warmed
+	}
+	if len(singbox) == 0 {
+		return xray, warmed
+	}
 	// Interleave the two producers before pagination so a large set from one
 	// engine cannot starve the other or the Xray warm-up continuation.
 	samples := make([]*v1.EngineUserTraffic, 0, len(xray)+len(singbox))
@@ -439,32 +427,18 @@ func (m *Managed) UserTraffic(ctx context.Context) ([]*v1.EngineUserTraffic, boo
 			samples = append(samples, singbox[i])
 		}
 	}
-	m.trafficMu.Lock()
-	defer m.trafficMu.Unlock()
-	const pageSize = 96
-	if len(samples) <= pageSize {
-		m.trafficOffset = 0
-		return samples, warmed, warmed
-	}
-	offset := m.trafficOffset
-	if offset >= len(samples) {
-		offset = 0
-	}
-	end := min(offset+pageSize, len(samples))
-	more := end < len(samples)
-	m.trafficOffset = 0
-	if more {
-		m.trafficOffset = end
-	}
-	return samples[offset:end], true, more || warmed
+	return samples, warmed
 }
 
 func (m *Managed) xrayUserTraffic(ctx context.Context) ([]*v1.EngineUserTraffic, bool) {
-	sharedUserMutex.Lock()
-	defer sharedUserMutex.Unlock()
+	unlock, err := lockSharedUsers(ctx)
+	if err != nil {
+		return nil, false
+	}
+	defer unlock()
 	dir := filepath.Join(m.root, "xray")
 	state, err := m.state("xray")
-	if err != nil || !state.Installed || !state.Command.UsesSharedUsers() {
+	if err != nil || !state.Installed || state.Command.RunIntent != "running" || !state.Command.UsesSharedUsers() {
 		return nil, false
 	}
 	ledger, err := loadGrants(dir)
@@ -485,7 +459,7 @@ func (m *Managed) xrayUserTraffic(ctx context.Context) ([]*v1.EngineUserTraffic,
 	warm, stop := context.WithTimeout(ctx, 1500*time.Millisecond)
 	warmed := 0
 	for _, g := range ledger.Grants {
-		if pair := counters[grantLabel(g)]; pair != nil && pair.up != nil && pair.down != nil {
+		if counters[grantLabel(g)].complete() {
 			continue
 		}
 		if warm.Err() != nil || warmed == 32 || primeUserCounter(warm, dir, g) != nil {
@@ -499,9 +473,10 @@ func (m *Managed) xrayUserTraffic(ctx context.Context) ([]*v1.EngineUserTraffic,
 		return nil, false
 	}
 	samples := make([]*v1.EngineUserTraffic, 0, len(counters))
+	generation := hex.EncodeToString(before[:])
 	for label, p := range counters {
 		fields := strings.Split(label, ".")
-		if len(fields) != 4 || fields[0] != "vu" || p.up == nil || p.down == nil {
+		if len(fields) != 4 || fields[0] != "vu" || !p.complete() {
 			continue
 		}
 		g, ok := ledger.Grants[fields[2]]
@@ -512,7 +487,7 @@ func (m *Managed) xrayUserTraffic(ctx context.Context) ([]*v1.EngineUserTraffic,
 		if err != nil || version == 0 || version > g.Version {
 			continue
 		}
-		samples = append(samples, &v1.EngineUserTraffic{EngineID: state.EngineID, ServiceID: g.ServiceID, GrantID: g.GrantID, Version: version, Generation: hex.EncodeToString(before[:]), Uplink: *p.up, Downlink: *p.down})
+		samples = append(samples, &v1.EngineUserTraffic{EngineID: state.EngineID, ServiceID: g.ServiceID, GrantID: g.GrantID, Version: version, Generation: generation, Uplink: p.up, Downlink: p.down})
 	}
 	sort.Slice(samples, func(i, j int) bool {
 		a, b := samples[i], samples[j]
@@ -525,9 +500,12 @@ func (m *Managed) xrayUserTraffic(ctx context.Context) ([]*v1.EngineUserTraffic,
 // did not yet exist at the snapshot time. Generation covers the entire durable
 // catalog, including revocations; concurrent writes invalidate continuation.
 func (m *Managed) listUsers(ctx context.Context, dir string, state managedState, req v1.EngineUserList, running bool) (*v1.EngineUserPage, string) {
-	sharedUserMutex.Lock()
-	defer sharedUserMutex.Unlock()
 	const unknown = "engine_result_unknown"
+	unlock, err := lockSharedUsers(ctx)
+	if err != nil {
+		return nil, unknown
+	}
+	defer unlock()
 	ledger, err := loadGrants(dir)
 	if os.IsNotExist(err) && !state.Command.UsesSharedUsers() {
 		ledger = grantLedger{state.EngineID, map[string]v1.EngineUserChange{}}

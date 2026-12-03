@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -10,8 +11,42 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/nftables/userdata"
+	"github.com/mdlayher/netlink"
 	"golang.org/x/sys/unix"
 )
+
+func TestDecodeSingboxNamedCounter(t *testing.T) {
+	const epoch = "0123456789abcdef0123456789abcdef"
+	const amount = uint64(1<<50 + 81)
+	value, err := netlink.MarshalAttributes([]netlink.Attribute{{Type: unix.NFTA_COUNTER_BYTES, Data: binary.BigEndian.AppendUint64(nil, amount)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	attrs := []netlink.Attribute{
+		{Type: unix.NFTA_OBJ_TABLE, Data: []byte(singboxMeterTable + "\x00")},
+		{Type: unix.NFTA_OBJ_NAME, Data: []byte("up_001100\x00")},
+		{Type: unix.NFTA_OBJ_TYPE, Data: binary.BigEndian.AppendUint32(nil, unix.NFT_OBJECT_COUNTER)},
+		{Type: unix.NFTA_OBJ_DATA | unix.NLA_F_NESTED, Data: value},
+		{Type: nftObjectUserdata, Data: userdata.AppendString(nil, userdata.TypeComment, singboxMeterOwner+epoch)},
+	}
+	decode := func(attrs []netlink.Attribute) (string, string, uint64, error) {
+		t.Helper()
+		payload, err := netlink.MarshalAttributes(attrs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return decodeSingboxNamedCounter(append([]byte{unix.NFPROTO_INET, unix.NFNETLINK_V0, 0, 0}, payload...))
+	}
+	if name, generation, total, err := decode(attrs); err != nil || name != "up_001100" || generation != epoch || total != amount {
+		t.Fatal(name, generation, total, err)
+	}
+	for _, input := range [][]netlink.Attribute{attrs[:4], append(attrs, attrs[0])} {
+		if _, _, _, err := decode(input); !errors.Is(err, errSingboxMeterInconsistent) {
+			t.Fatalf("counter without a unique layout identity: %v", err)
+		}
+	}
+}
 
 func TestSingboxMeterMarkPolicy(t *testing.T) {
 	if singboxMarkPolicyConflict(0x5, 0xff, nil) || singboxMarkPolicyConflict(0x5, ^uint32(0), nil) {
@@ -55,6 +90,10 @@ func TestSingboxMeterNative(t *testing.T) {
 	if count := baseline.Counters[alice]; !count.Active || count.Generation == "" || count.Uplink != 0 || count.Downlink != 0 {
 		t.Fatalf("invalid baseline: %+v", count)
 	}
+	if _, err := readSingboxMeter(ctx); err != nil || verifiedSingboxMeterLayout == nil {
+		t.Fatalf("could not verify the meter layout for native reads: %v", err)
+	}
+	layout := verifiedSingboxMeterLayout
 	echo, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -106,6 +145,20 @@ func TestSingboxMeterNative(t *testing.T) {
 	if count := beforeBob.Counters[alice]; count.Uplink != ipv4PacketBytes || count.Downlink != ipv4PacketBytes {
 		t.Fatalf("incorrect metered IPv4 UDP packet sizes: %+v", count)
 	}
+	if verifiedSingboxMeterLayout != layout {
+		t.Fatal("stable ruleset forced a full meter table read")
+	}
+	if _, err := singboxNft(ctx, "add table inet viorka_test_meter_unrelated\n", "-f", "-"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := singboxNft(context.Background(), "", "delete", "table", "inet", "viorka_test_meter_unrelated"); err != nil {
+			t.Error(err)
+		}
+	})
+	if next, err := readSingboxMeter(ctx); err != nil || next.Counters[alice] != beforeBob.Counters[alice] || verifiedSingboxMeterLayout == nil || verifiedSingboxMeterLayout == layout {
+		t.Fatalf("generation change did not refresh meter layout: %v", err)
+	}
 	two, err := ensureSingboxMeter(ctx, []uint32{alice, bob})
 	if err != nil || len(two.Counters) != 2 || two.Counters[alice] != beforeBob.Counters[alice] ||
 		two.Generation != beforeBob.Generation || two.Counters[bob].Generation == two.Counters[alice].Generation {
@@ -149,5 +202,22 @@ func TestSingboxMeterNative(t *testing.T) {
 	}
 	if err := dropSingboxMeter(ctx); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := ensureSingboxMeter(ctx, []uint32{alice}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := singboxNft(context.Background(), "", "delete", "table", "inet", singboxMeterTable); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := readSingboxMeter(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := singboxNft(ctx, "add rule inet "+singboxMeterTable+" inbound counter\n", "-f", "-"); err != nil {
+		t.Fatal(err)
+	}
+	if reading, err := readSingboxMeter(ctx); !errors.Is(err, errSingboxMeterInconsistent) || reading.Counters != nil || verifiedSingboxMeterLayout != nil {
+		t.Fatalf("unverified mutated rules supplied a reading: %+v, %v", reading, err)
 	}
 }

@@ -129,6 +129,19 @@ func (s *sessionCoordinator) Reject(generation uint64, expired bool) bool {
 	return s.retire(generation, ErrIdentityRejected)
 }
 
+// renew replaces the bearer on the same authenticated management socket. The
+// local generation and its notification channel still identify that socket.
+func (s *sessionCoordinator) renew(previous sessionCredential, token string, expiry time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.running != nil || s.blocked != nil || s.current.Generation != previous.Generation || s.current.Token != previous.Token ||
+		!s.current.ExpiresAt.After(s.clock()) || !expiry.After(s.current.ExpiresAt) {
+		return false
+	}
+	s.current.Token, s.current.ExpiresAt = token, expiry
+	return true
+}
+
 // retire fences late transport results. A nil cause allows a fresh handshake
 // after an expiry, a trusted migration notice or an unsuccessful trial.
 func (s *sessionCoordinator) retire(generation uint64, cause error) bool {

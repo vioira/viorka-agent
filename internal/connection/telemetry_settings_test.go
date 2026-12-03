@@ -34,9 +34,24 @@ func TestTelemetrySettingsDurableAndIndependent(t *testing.T) {
 	if _, err = os.Stat(filepath.Join(dir, "node-settings.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("legacy settings file changed", err)
 	}
+	if err := store.Write("node-telemetry-settings.json", struct {
+		savedTelemetrySettings
+		ICMPProbes        bool `json:"icmp_probes"`
+		ExpandedTCPProbes bool `json:"expanded_tcp_probes"`
+	}{savedTelemetrySettings{id.PanelURL, id.NodeID, next}, true, true}); err != nil {
+		t.Fatal(err)
+	}
 	restored, err := loadTelemetrySettings(store, id)
 	if err != nil || restored.current == nil || *restored.current != next {
 		t.Fatal(restored, err)
+	}
+	configured := 0
+	restored.configure = func(v1.TelemetryTrafficSettings) error { configured++; return nil }
+	restored.write = func(string, any) error { return errors.New("unexpected rewrite") }
+	for range 2 {
+		if r := restored.apply(next); r.State != "applied" || configured != 1 {
+			t.Fatal("saved settings did not apply once without a write", r, configured)
+		}
 	}
 	next.Revision = 2
 	next.CollectionSeconds = 1
@@ -104,11 +119,11 @@ func TestTelemetryCadenceIndependentCollectionAndReporting(t *testing.T) {
 			if d.Full {
 				full++
 			}
-			if d.POST {
+			if d.Base {
 				post++
 			}
-			if d.WSS {
-				t.Fatal("HTTP cadence sent WSS")
+			if d.Live {
+				t.Fatal("ordinary cadence scheduled a realtime report")
 			}
 		}
 		if fast != tc.fast || full != tc.full || post != tc.post {
@@ -127,13 +142,13 @@ func TestTelemetryCadenceChangesAndNoCatchup(t *testing.T) {
 	if err := c.change(next, at.Add(10*time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if !c.fast.Equal(at.Add(30*time.Second)) || !c.full.Equal(at.Add(40*time.Second)) || !c.post.Equal(at.Add(40*time.Second)) {
+	if !c.fast.Equal(at.Add(30*time.Second)) || !c.full.Equal(at.Add(40*time.Second)) || !c.base.Equal(at.Add(40*time.Second)) {
 		t.Fatal("R changed fast phase")
 	}
 	c.realtimeMode(true, at.Add(15*time.Second))
 	full := c.full
 	d := c.due(at.Add(15 * time.Second))
-	if !d.Fast || !d.WSS || d.POST {
+	if !d.Fast || !d.Live || d.Base {
 		t.Fatal(d)
 	}
 	next.Revision++
@@ -154,11 +169,11 @@ func TestTelemetryCadenceChangesAndNoCatchup(t *testing.T) {
 		t.Fatal("W changed full phase")
 	}
 	c.realtimeMode(false, at.Add(20*time.Second))
-	if !c.fast.Equal(at.Add(80*time.Second)) || !c.post.Equal(at.Add(50*time.Second)) || !c.full.Equal(full) {
+	if !c.fast.Equal(at.Add(80*time.Second)) || !c.base.Equal(at.Add(50*time.Second)) || !c.full.Equal(full) {
 		t.Fatal("mode exit phase")
 	}
 	d = c.due(at.Add(time.Hour))
-	if !d.Fast || !d.Full || !d.POST || d.WSS {
+	if !d.Fast || !d.Full || !d.Base || d.Live {
 		t.Fatal(d)
 	}
 	if d = c.due(at.Add(time.Hour)); d != (telemetryDue{}) {
@@ -181,7 +196,7 @@ func TestTelemetryRealtimeCadenceIgnoresCollectionInterval(t *testing.T) {
 		for second := 0; second <= 180; second++ {
 			due := cadence.due(at.Add(time.Duration(second) * time.Second))
 			wantFast := second%int(interval) == 0
-			if due.Fast != wantFast || due.WSS != wantFast || due.POST || due.Full != (second%60 == 0) {
+			if due.Fast != wantFast || due.Live != wantFast || due.Base || due.Full != (second%60 == 0) {
 				t.Fatalf("W=%d second=%d unexpected due=%+v", interval, second, due)
 			}
 			if due.Fast {
@@ -190,7 +205,7 @@ func TestTelemetryRealtimeCadenceIgnoresCollectionInterval(t *testing.T) {
 			if due.Full {
 				full++
 			}
-			if due.WSS {
+			if due.Live {
 				wss++
 			}
 		}
@@ -221,17 +236,22 @@ func TestManagedTCPProbeSettingsApply(t *testing.T) {
 	s := &telemetrySettings{current: &initial, write: func(string, any) error { return nil }, configureProbe: func(p *v1.TelemetryTCPProbeSettings) { configured = p }}
 	next := initial
 	next.TcpProbe = &v1.TelemetryTCPProbeSettings{Targets: []string{}, UseGlobal: true}
-	if result := s.apply(next); result.State != "applied" || configured == nil {
-		t.Fatal("default capability upgrade", result)
+	if result := s.apply(next); result.ErrorCode != "revision_conflict" || configured != nil {
+		t.Fatal("accepted changed settings without a new revision", result)
 	}
 	cadence, _ := newTelemetryCadence(initial, time.Now())
-	if err := cadence.change(next, time.Now()); err != nil {
-		t.Fatal("cadence rejected equivalent default", err)
+	if err := cadence.change(next, time.Now()); err == nil {
+		t.Fatal("cadence accepted conflicting revision")
 	}
 	next.Revision++
 	next.TcpProbe = &v1.TelemetryTCPProbeSettings{Targets: []string{"example.com:443"}}
 	if result := s.apply(next); result.State != "applied" || configured.Targets[0] != "example.com:443" {
 		t.Fatal("target not applied", result)
+	}
+	emptyNames := next
+	emptyNames.TcpProbe = &v1.TelemetryTCPProbeSettings{Targets: next.TcpProbe.Targets, Names: []string{}}
+	if result := s.apply(emptyNames); result.State != "applied" {
+		t.Fatal("optional empty names changed the revision", result)
 	}
 	bad := next
 	bad.Revision++
@@ -247,34 +267,36 @@ func TestManagedTCPProbeSettingsApply(t *testing.T) {
 	}
 }
 
-func TestExpandedTCPProbeRevisionAfterUpgrade(t *testing.T) {
+func TestExpandedTCPProbeRequiresNewRevision(t *testing.T) {
 	old := v1.DefaultTelemetrySettings()
 	old.TcpProbe = &v1.TelemetryTCPProbeSettings{Targets: []string{"a.example:80", "b.example:80", "c.example:80"}, Names: []string{"A", "B", "C"}, UseGlobal: true}
 	next := old
 	next.TcpProbe = &v1.TelemetryTCPProbeSettings{Targets: []string{"a.example:80", "b.example:80", "c.example:80", "d.example:80"}, Names: []string{"A", "B", "C", "D"}, UseGlobal: true}
-	s := telemetrySettings{current: &old, legacyProbeSettings: true, write: func(string, any) error { return nil }}
-	if result := s.apply(next); result.State != "applied" || s.legacyProbeSettings {
+	s := telemetrySettings{current: &old, write: func(string, any) error { return nil }}
+	if result := s.apply(next); result.ErrorCode != "revision_conflict" {
 		t.Fatal(result)
 	}
-	if result := s.apply(old); result.ErrorCode != "revision_conflict" {
+	next.Revision++
+	if result := s.apply(next); result.State != "applied" {
 		t.Fatal(result)
 	}
 }
 
-func TestICMPSettingsCapabilityUpgrade(t *testing.T) {
+func TestICMPSettingsRequireCapabilityAndNewRevision(t *testing.T) {
 	next := v1.DefaultTelemetrySettings()
 	next.TcpProbe = &v1.TelemetryTCPProbeSettings{Targets: []string{"icmp:example.com", "example.net:443"}, Names: []string{"Echo", "TCP"}, UseGlobal: true}
 	previous := next
 	projected := next.TcpProbe.TCPOnly()
 	previous.TcpProbe = &projected
-	s := telemetrySettings{current: &previous, legacyICMPSettings: true, write: func(string, any) error { return nil }}
-	if !s.matchesSaved(next) || validProbeNegotiation(&next, false) || !validProbeNegotiation(&next, true) {
-		t.Fatal("invalid ICMP capability upgrade")
+	s := telemetrySettings{current: &previous, write: func(string, any) error { return nil }}
+	if validProbeNegotiation(&next, false) || !validProbeNegotiation(&next, true) {
+		t.Fatal("invalid ICMP capability negotiation")
 	}
+	if r := s.apply(next); r.ErrorCode != "revision_conflict" {
+		t.Fatal("accepted conflicting same-revision projection", r)
+	}
+	next.Revision++
 	if r := s.apply(next); r.State != "applied" {
 		t.Fatal(r)
-	}
-	if r := s.apply(previous); r.ErrorCode != "revision_conflict" {
-		t.Fatal("accepted conflicting same-revision projection", r)
 	}
 }

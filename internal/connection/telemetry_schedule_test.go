@@ -54,7 +54,7 @@ func drainSchedule(t *testing.T, s *telemetrySchedule) {
 		}
 	}
 }
-func TestTelemetryScheduleHTTPRealtimeFallback(t *testing.T) {
+func TestTelemetryScheduleOrdinaryRealtimeRecovery(t *testing.T) {
 	settings := v1.DefaultTelemetrySettings()
 	settings.CollectionSeconds = 2
 	s, start := scheduleFixture(t, settings)
@@ -64,28 +64,28 @@ func TestTelemetryScheduleHTTPRealtimeFallback(t *testing.T) {
 	}
 	now := start.Add(time.Minute)
 	post := s.take(now)
-	if post == nil || !post.attempt.HTTP || len(post.flight.samples) != 31 {
-		t.Fatalf("HTTP window: %+v", post)
+	if post == nil || !post.attempt.baseWSS || len(post.flight.samples) != 31 {
+		t.Fatalf("ordinary report window: %+v", post)
 	}
 	if s.take(now) != nil {
 		t.Fatal("parallel send")
 	}
 	if r := s.demand(leaseDemand(1, true), now.Add(time.Second)); r != nil || s.cadence.realtime {
-		t.Fatal("enabled before POST completion")
+		t.Fatal("enabled before ordinary report completion")
 	}
 	s.advance(now.Add(2 * time.Second))
 	drainSchedule(t, s)
-	if len(s.window.pending) != 1 {
-		t.Fatal("sampling stopped during POST")
+	if s.window.pending.len() != 1 {
+		t.Fatal("sampling stopped during ordinary reporting")
 	}
-	// The POST owns only 1..31; a new sample collected during the flight
+	// The ordinary report owns only 1..31; a new sample collected during the flight
 	// must survive its completion and become the first live sample.
 	for i, sample := range post.flight.samples {
 		if sample.sequence != uint64(i+1) {
-			t.Fatal("POST window identity changed", i, sample.sequence)
+			t.Fatal("ordinary report window identity changed", i, sample.sequence)
 		}
 	}
-	result := s.finish(post, now.Add(15*time.Second), "", 0)
+	result := s.finish(post, now.Add(15*time.Second), "")
 	checkLeaseResult(t, result, "applied", "realtime", "")
 	s.advance(now.Add(15 * time.Second))
 	if s.take(now.Add(15*time.Second)) != nil {
@@ -93,14 +93,14 @@ func TestTelemetryScheduleHTTPRealtimeFallback(t *testing.T) {
 	}
 	drainSchedule(t, s)
 	live := s.take(now.Add(15 * time.Second))
-	if live == nil || live.attempt.HTTP || len(live.flight.samples) != 2 {
+	if live == nil || live.attempt.baseWSS || len(live.flight.samples) != 2 {
 		t.Fatal("pending window not transferred to live")
 	}
 	if live.flight.samples[0].sequence != 32 || live.flight.samples[1].sequence != 33 {
-		t.Fatal("live transfer repeated POST history or lost pending sample")
+		t.Fatal("live transfer repeated ordinary cadence history or lost pending sample")
 	}
-	s.finish(live, now.Add(16*time.Second), "network_error", 0)
-	if s.cadence.realtime || !s.fallback {
+	s.finish(live, now.Add(16*time.Second), "network_error")
+	if s.cadence.realtime || !s.resumeBase {
 		t.Fatal("WSS failure did not fall back")
 	}
 	if s.take(now.Add(16*time.Second)) != nil {
@@ -109,19 +109,19 @@ func TestTelemetryScheduleHTTPRealtimeFallback(t *testing.T) {
 	s.advance(now.Add(time.Minute))
 	drainSchedule(t, s)
 	fallback := s.take(now.Add(time.Minute))
-	if fallback == nil || !fallback.attempt.HTTP || len(fallback.flight.samples) != 3 {
+	if fallback == nil || !fallback.attempt.baseWSS || len(fallback.flight.samples) != 3 {
 		t.Fatal("fallback lost unconfirmed history")
 	}
-	if s.finish(live, now.Add(time.Minute), "", 0) != nil || s.active != fallback {
+	if s.finish(live, now.Add(time.Minute), "") != nil || s.active != fallback {
 		t.Fatal("late WSS completion stole new flight")
 	}
-	s.finish(fallback, now.Add(time.Minute+time.Second), "", 0)
-	if s.retry.degraded || len(s.window.pending) != 0 {
+	s.finish(fallback, now.Add(time.Minute+time.Second), "")
+	if s.retry.degraded || s.window.pending.len() != 0 {
 		t.Fatal("recovery left offline backlog")
 	}
 	checkLeaseResult(t, s.demand(leaseDemand(1, true), now.Add(time.Minute+time.Second)), "rejected", "http", "lease_expired")
 }
-func TestTelemetryScheduleSkipsAcknowledgedHTTPAndSurvivesManagementLoss(t *testing.T) {
+func TestTelemetryScheduleSkipsAcknowledgedWSSTelemetry(t *testing.T) {
 	settings := v1.DefaultTelemetrySettings()
 	settings.CollectionSeconds = 60
 	settings.HttpReportSeconds = 30
@@ -154,16 +154,12 @@ func TestTelemetryScheduleSkipsAcknowledgedHTTPAndSurvivesManagementLoss(t *test
 		samples := send.flight.samples
 		if seconds == 30 {
 			if len(samples) != 2 || !samples[0].at.Equal(start) || !samples[1].at.Equal(followup) {
-				t.Fatalf("first POST should contain both startup observations: %+v", samples)
+				t.Fatalf("first ordinary report should contain both startup observations: %+v", samples)
 			}
 		} else if len(samples) != 1 || samples[0].sequence != 3 || !samples[0].at.Equal(now) {
 			t.Fatal("regular fast cadence changed after startup")
 		}
-		s.disconnect(now)
-		if s.active != send {
-			t.Fatal("management loss canceled HTTP")
-		}
-		s.finish(send, now.Add(time.Second), "", 0)
+		s.finish(send, now.Add(time.Second), "")
 		if !s.nextWake(now.Add(time.Second)).After(now.Add(time.Second)) {
 			t.Fatal("timer busy loop")
 		}
@@ -183,10 +179,10 @@ func TestTelemetryStartupFollowupCoalescesWithRealtime(t *testing.T) {
 			s.advance(start.Add(time.Second))
 			drainSchedule(t, s)
 			live := s.take(start.Add(time.Second))
-			if live == nil || live.attempt.HTTP || len(live.flight.samples) != 2 || !live.flight.samples[1].at.Equal(at) {
+			if live == nil || live.attempt.baseWSS || len(live.flight.samples) != 2 || !live.flight.samples[1].at.Equal(at) {
 				t.Fatal("expected exactly one fast sample after the baseline")
 			}
-			s.finish(live, start.Add(time.Second), "", 0)
+			s.finish(live, start.Add(time.Second), "")
 			s.disconnect(start.Add(2 * time.Second))
 			if err := s.reconnected(2, "generation-2", start.Add(3*time.Second)); err != nil {
 				t.Fatal(err)
@@ -210,7 +206,7 @@ func TestTelemetryScheduleCooldownAndGenerationFence(t *testing.T) {
 	if send == nil {
 		t.Fatal("missing send")
 	}
-	s.finish(send, now, "invalid_response", 0)
+	s.finish(send, now, "invalid_response")
 	for _, seconds := range []int{90, 120, 150} {
 		at := start.Add(time.Duration(seconds) * time.Second)
 		s.advance(at)
@@ -219,7 +215,7 @@ func TestTelemetryScheduleCooldownAndGenerationFence(t *testing.T) {
 			t.Fatal("cooldown bypass")
 		}
 	}
-	if len(s.window.pending) != 5 {
+	if s.window.pending.len() != 5 {
 		t.Fatal("cooldown lost history")
 	}
 	at := start.Add(180 * time.Second)
@@ -233,9 +229,9 @@ func TestTelemetryScheduleCooldownAndGenerationFence(t *testing.T) {
 		t.Fatal(err)
 	}
 	if s.take(at) != nil {
-		t.Fatal("new generation overlapped old POST")
+		t.Fatal("new generation overlapped old ordinary report")
 	}
-	s.finish(probe, at, "", 0)
+	s.finish(probe, at, "")
 	if s.retry.degraded {
 		t.Fatal("reconnect retained degraded state")
 	}
@@ -257,8 +253,8 @@ func TestTelemetryScheduleSettingsRephasePendingIntent(t *testing.T) {
 	if err := s.settings(next, at); err != nil {
 		t.Fatal(err)
 	}
-	if s.take(at) != nil || s.postWanted {
-		t.Fatal("old POST intention survived new R phase")
+	if s.take(at) != nil || s.baseWanted {
+		t.Fatal("old ordinary report intention survived new R phase")
 	}
 	checkLeaseResult(t, s.demand(leaseDemand(1, true), at), "applied", "realtime", "")
 	s.advance(at)
@@ -274,13 +270,13 @@ func TestTelemetryScheduleSettingsRephasePendingIntent(t *testing.T) {
 	s.advance(at.Add(5 * time.Second))
 	drainSchedule(t, s)
 	send := s.take(at.Add(5 * time.Second))
-	if send == nil || send.attempt.HTTP {
+	if send == nil || send.attempt.baseWSS {
 		t.Fatal("new W phase not scheduled")
 	}
-	s.finish(send, at.Add(5*time.Second), "", 0)
+	s.finish(send, at.Add(5*time.Second), "")
 }
 
-func TestTelemetryHealthyPOSTJitterPreservesWindow(t *testing.T) {
+func TestTelemetryOrdinaryJitterPreservesWindow(t *testing.T) {
 	s, start := scheduleFixture(t, v1.DefaultTelemetrySettings())
 	for _, seconds := range []int{0, 30, 60} {
 		s.advance(start.Add(time.Duration(seconds) * time.Second))
@@ -288,15 +284,15 @@ func TestTelemetryHealthyPOSTJitterPreservesWindow(t *testing.T) {
 	}
 	first := s.take(start.Add(time.Minute + 10*time.Millisecond))
 	if first == nil {
-		t.Fatal("missing first POST")
+		t.Fatal("missing first ordinary report")
 	}
-	s.finish(first, start.Add(time.Minute+15*time.Millisecond), "", 0)
+	s.finish(first, start.Add(time.Minute+15*time.Millisecond), "")
 	s.advance(start.Add(90 * time.Second))
 	drainSchedule(t, s)
 	s.advance(start.Add(120 * time.Second))
 	drainSchedule(t, s)
 	if s.take(start.Add(120*time.Second)) != nil {
-		t.Fatal("bypassed lastPOST+R")
+		t.Fatal("bypassed lastBase+R")
 	}
 	next := start.Add(120*time.Second + 10*time.Millisecond)
 	if !s.nextWake(start.Add(120 * time.Second)).Equal(next) {
@@ -306,7 +302,7 @@ func TestTelemetryHealthyPOSTJitterPreservesWindow(t *testing.T) {
 	if second == nil || len(second.flight.samples) != 2 || second.flight.samples[0].sequence != 4 || second.flight.samples[1].sequence != 5 || s.window.droppedExpired != 0 {
 		t.Fatalf("healthy timing jitter discarded observations: send=%+v cooldown_drops=%d", second, s.window.droppedExpired)
 	}
-	s.finish(second, next.Add(time.Millisecond), "", 0)
+	s.finish(second, next.Add(time.Millisecond), "")
 }
 
 func TestTelemetryReconnectRestoresCachedGroupsBeforeNextTick(t *testing.T) {
@@ -325,7 +321,7 @@ func TestTelemetryReconnectRestoresCachedGroupsBeforeNextTick(t *testing.T) {
 		t.Fatal(err)
 	}
 	send := s.take(at)
-	if send == nil || !send.attempt.HTTP || len(send.flight.samples) != 3 {
+	if send == nil || !send.attempt.baseWSS || len(send.flight.samples) != 3 {
 		t.Fatal("reconnect did not immediately restore all cached groups")
 	}
 	for _, sample := range send.flight.samples {
@@ -337,7 +333,7 @@ func TestTelemetryReconnectRestoresCachedGroupsBeforeNextTick(t *testing.T) {
 	if s.take(at) != nil {
 		t.Fatal("overlapping reconnect send")
 	}
-	s.finish(send, at, "", 0)
+	s.finish(send, at, "")
 	// A repeated settings/ready acknowledgement on this same connection must not
 	// schedule another cached snapshot after the normal retry budget expires.
 	if err := s.reconnected(2, "restarted-panel", at.Add(time.Minute)); err != nil {
@@ -355,12 +351,12 @@ func TestTelemetryReconnectSnapshotRespectsRetryBudget(t *testing.T) {
 			if err := s.window.add(windowFixture(t).Fast[0]); err != nil {
 				t.Fatal(err)
 			}
-			s.postWanted = true
+			s.baseWanted = true
 			first := s.take(start)
 			if first == nil {
 				t.Fatal("missing first upload")
 			}
-			s.finish(first, start, code, 90*time.Second)
+			s.finish(first, start, code)
 			s.disconnect(start)
 			at := start.Add(5 * time.Second)
 			if err := s.reconnected(2, "new-panel", at); err != nil {
@@ -394,19 +390,19 @@ func TestTelemetryReconnectClearsCooldownAndPacing(t *testing.T) {
 				if err := s.window.add(windowFixture(t).Fast[0]); err != nil {
 					t.Fatal(err)
 				}
-				s.postWanted = true
+				s.baseWanted = true
 				first := s.take(start)
-				s.finish(first, start, code, 0)
+				s.finish(first, start, code)
 				s.disconnect(start)
 				at := start.Add(time.Second)
 				if err := s.reconnected(generation, "new-panel", at); err != nil {
 					t.Fatal(err)
 				}
 				send := s.take(at)
-				if send == nil || !send.attempt.HTTP || len(send.flight.samples) == 0 {
+				if send == nil || !send.attempt.baseWSS || len(send.flight.samples) == 0 {
 					t.Fatal("reconnect did not upload immediately")
 				}
-				s.finish(send, at, "", 0)
+				s.finish(send, at, "")
 			})
 		}
 	}
@@ -417,7 +413,7 @@ func TestTelemetryReconnectFencesLateCooldown(t *testing.T) {
 	if err := s.window.add(windowFixture(t).Fast[0]); err != nil {
 		t.Fatal(err)
 	}
-	s.postWanted = true
+	s.baseWanted = true
 	old := s.take(start)
 	s.disconnect(start)
 	at := start.Add(time.Second)
@@ -427,8 +423,8 @@ func TestTelemetryReconnectFencesLateCooldown(t *testing.T) {
 	if s.take(at) != nil {
 		t.Fatal("reconnect overlapped old upload")
 	}
-	s.finish(old, at, "stale_session", 0)
-	if s.retry.degraded || !s.retry.httpCooldown.IsZero() || !s.retry.wssCooldown.IsZero() {
+	s.finish(old, at, "stale_session")
+	if s.retry.degraded || !s.retry.baseCooldown.IsZero() || !s.retry.liveCooldown.IsZero() {
 		t.Fatal("old response reinstated cooldown")
 	}
 	if s.take(at) == nil {
@@ -436,23 +432,91 @@ func TestTelemetryReconnectFencesLateCooldown(t *testing.T) {
 	}
 }
 
-func TestSharedTrafficPagesUseCurrentTransport(t *testing.T) {
+func TestSharedTrafficPagesUseIndependentWSSPacing(t *testing.T) {
 	s, at := scheduleFixture(t, v1.DefaultTelemetrySettings())
-	batch := windowFixture(t)
-	f := *batch.Full[0]
-	f.SampledAt = at
-	s.cadence.full = at.Add(180 * time.Second)
-	err := s.collected(telemetryWorkResult{kind: 1, value: pagedUserTraffic{sample: &f, more: true}})
-	if err != nil || !s.postWanted || !s.cadence.full.Equal(at.Add(2*time.Second)) {
+	f := testUserTrafficPage(at)
+	hostDue := at.Add(180 * time.Second)
+	s.cadence.full = hostDue
+	err := s.collected(telemetryWorkResult{kind: 1, value: userTrafficPage{sample: f, next: at.Add(2 * time.Second)}})
+	if err != nil || s.baseWanted || !s.meterNext.Equal(at.Add(2*time.Second)) || !s.cadence.full.Equal(hostDue) {
 		t.Fatal("subsequent page deferred", err)
 	}
 	s.cadence.realtime = true
-	s.postWanted = false
-	s.cadence.full = at.Add(180 * time.Second)
-	f.Sequence++
-	f.SampledAt = at.Add(2 * time.Second)
-	err = s.collected(telemetryWorkResult{kind: 1, value: pagedUserTraffic{sample: &f}})
-	if err != nil || !s.liveWanted || s.postWanted || !s.cadence.full.Equal(at.Add(180*time.Second)) {
+	s.baseWanted = false
+	err = s.collected(telemetryWorkResult{kind: 1, value: userTrafficPage{sample: f}})
+	if err != nil || s.liveWanted || s.baseWanted || !s.meterNext.IsZero() || !s.cadence.full.Equal(hostDue) || f.Sequence != 2 {
 		t.Fatal("last page changed transport or cadence", err)
+	}
+}
+
+func testUserTrafficPage(at time.Time) *v1.TelemetryFull {
+	return &v1.TelemetryFull{SampledAt: at, Errors: []string{}, UserTrafficOnly: true, UserTraffic: []*v1.EngineUserTraffic{{
+		EngineID: "engine", ServiceID: "service", GrantID: "grant", Version: 1, Generation: "0123456789abcdef0123456789abcdef",
+	}}}
+}
+
+func TestWebsocketMeterFlushWaitsForAcknowledgment(t *testing.T) {
+	s, at := scheduleFixture(t, v1.DefaultTelemetrySettings())
+	s.retry.lastBase = at
+	s.cadence.fast = at.Add(30 * time.Second)
+	s.cadence.full = at.Add(60 * time.Second)
+	s.ip = s.cadence.full
+	host := windowFixture(t).Full[0]
+	if err := s.window.add(host); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.collected(telemetryWorkResult{kind: 1, value: userTrafficPage{sample: testUserTrafficPage(at), next: at.Add(2 * time.Second)}}); err != nil {
+		t.Fatal(err)
+	}
+	send := s.take(at)
+	if send == nil || !send.attempt.meterWSS || len(send.flight.samples) != 2 || send.flight.samples[0].meterOnly ||
+		!send.flight.samples[1].meterOnly || !s.retry.lastBase.Equal(at) || s.canCollectMeter() {
+		t.Fatal("meter upload did not send the FIFO prefix without using the baseline slot")
+	}
+	sequence := send.flight.samples[1].sequence
+	send.flight.acknowledged = 1
+	s.finish(send, at, "network_error")
+	after := at.Add(time.Second)
+	retryAt := at.Add(2 * time.Second)
+	if s.canCollectMeter() || s.take(after) != nil || !s.nextWake(after).Equal(retryAt) {
+		t.Fatal("unacknowledged meter page did not apply bounded backpressure")
+	}
+	send = s.take(retryAt)
+	if send == nil || !send.attempt.meterWSS || len(send.flight.samples) != 1 || send.flight.samples[0].sequence != sequence {
+		t.Fatal("retry did not preserve the unacknowledged meter observation")
+	}
+	s.finish(send, retryAt, "")
+	if !s.canCollectMeter() {
+		t.Fatal("meter worker remained blocked after acknowledgment")
+	}
+}
+
+func TestUserTrafficCursorReadsOncePerSweep(t *testing.T) {
+	var cursor userTrafficCursor
+	at := time.Now()
+	sequences := 0
+	read := func(context.Context) ([]*v1.EngineUserTraffic, bool) {
+		sequences++
+		rows := make([]*v1.EngineUserTraffic, 193)
+		for i := range rows {
+			rows[i] = &v1.EngineUserTraffic{Version: uint64(i + 1)}
+		}
+		return rows, sequences == 1
+	}
+	for i, expected := range []int{96, 96, 1} {
+		requestAt := at.Add(time.Duration(i) * 2 * time.Second)
+		page := cursor.next(context.Background(), requestAt, true, read)
+		if page.sample == nil || len(page.sample.UserTraffic) != expected || !page.sample.SampledAt.Equal(at) ||
+			!page.sample.UserTrafficOnly || !page.next.Equal(requestAt.Add(2*time.Second)) || sequences != 1 {
+			t.Fatalf("incorrect page: %+v, reads %d", page, sequences)
+		}
+	}
+	page := cursor.next(context.Background(), at.Add(6*time.Second), true, read)
+	if sequences != 2 || page.sample == nil || !page.sample.SampledAt.Equal(at.Add(6*time.Second)) {
+		t.Fatalf("counter warm-up did not trigger a fresh sweep: %+v, reads %d", page, sequences)
+	}
+	disabled := cursor.next(context.Background(), at, false, read)
+	if disabled.sample != nil || !disabled.next.IsZero() || len(cursor.remaining) != 0 {
+		t.Fatalf("disabled metering retained a page: %+v", disabled)
 	}
 }

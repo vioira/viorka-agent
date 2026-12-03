@@ -460,12 +460,14 @@ func readSingboxMeterTable(ctx context.Context) (singboxMeterReading, error) {
 }
 
 func readSingboxMeter(ctx context.Context) (singboxMeterReading, error) {
+	ctx, cancel := context.WithTimeout(ctx, singboxMeterTimeout)
+	defer cancel()
 	unlock, err := lockSingboxMeter(ctx)
 	if err != nil {
 		return singboxMeterReading{}, err
 	}
 	defer unlock()
-	return readSingboxMeterTable(ctx)
+	return readVerifiedSingboxMeter(ctx)
 }
 
 func ensureSingboxMeter(ctx context.Context, marks []uint32) (singboxMeterReading, error) {

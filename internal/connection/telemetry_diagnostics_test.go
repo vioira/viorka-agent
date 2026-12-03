@@ -28,8 +28,7 @@ func TestTelemetryOperationalLogBoundAndRedaction(t *testing.T) {
 	s.lease.expires = at.Add(90 * time.Second)
 	s.window.droppedLimit = 3
 	s.window.droppedExpired = 5
-	s.window.bytes = 42
-	s.window.pending = []telemetrySample{{raw: []byte("secret-payload")}}
+	s.window.pending.push(telemetrySample{raw: []byte("secret-payload")}, telemetryBufferSamples)
 	s.active = &telemetrySend{flight: &telemetryFlight{samples: []telemetrySample{{raw: []byte("secret-flight")}}}}
 	retry.degraded = true
 	retry.refusals = 4
@@ -57,8 +56,8 @@ func TestTelemetryOperationalLogBoundAndRedaction(t *testing.T) {
 	for key, want := range map[string]any{
 		"mode": "degraded", "collection_seconds": float64(30), "http_report_seconds": float64(60),
 		"wss_report_seconds": float64(2), "lease_remaining_seconds": float64(90),
-		"http_wait_seconds": float64(180), "refusals": float64(4), "pending_samples": float64(1),
-		"pending_sample_bytes": float64(42), "inflight_samples": float64(1), "inflight_sample_bytes": float64(14),
+		"base_wait_seconds": float64(180), "refusals": float64(4), "pending_samples": float64(1),
+		"pending_sample_bytes": float64(15), "inflight_samples": float64(1), "inflight_sample_bytes": float64(14),
 		"dropped_limit": float64(3), "dropped_expired": float64(5), "retry_samples": float64(2),
 		"fast_error": true, "traffic_save_error": true, "last_fast_completed": at.Format(time.RFC3339),
 	} {

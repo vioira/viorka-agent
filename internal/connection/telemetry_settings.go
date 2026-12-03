@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"reflect"
+	"slices"
 	"time"
 
 	"github.com/vioira/viorka-agent/internal/state"
@@ -13,31 +14,34 @@ import (
 )
 
 type savedTelemetrySettings struct {
-	ICMPProbes        bool                 `json:"icmp_probes,omitempty"`
-	ExpandedTCPProbes bool                 `json:"expanded_tcp_probes,omitempty"`
-	PanelURL          string               `json:"panel_url"`
-	NodeID            string               `json:"node_id"`
-	Settings          v1.TelemetrySettings `json:"settings"`
+	PanelURL string               `json:"panel_url"`
+	NodeID   string               `json:"node_id"`
+	Settings v1.TelemetrySettings `json:"settings"`
 }
 
 // telemetrySettings is owned by the scheduler. Persistence is independent of
 // legacy settings and live lease state; a restart never restores a live lease.
 type telemetrySettings struct {
-	legacyICMPSettings  bool
-	legacyProbeSettings bool
-	configureProbe      func(*v1.TelemetryTCPProbeSettings)
-	validate            func(v1.TelemetryTrafficSettings) error
-	configure           func(v1.TelemetryTrafficSettings) error
-	logger              *slog.Logger
-	setLogLevel         func(string)
-	panel, node         string
-	current             *v1.TelemetrySettings
-	write               func(string, any) error
+	configured     bool
+	configureProbe func(*v1.TelemetryTCPProbeSettings)
+	validate       func(v1.TelemetryTrafficSettings) error
+	configure      func(v1.TelemetryTrafficSettings) error
+	logger         *slog.Logger
+	setLogLevel    func(string)
+	panel, node    string
+	current        *v1.TelemetrySettings
+	write          func(string, any) error
 }
 
 func loadTelemetrySettings(store *state.Store, id state.Identity) (*telemetrySettings, error) {
 	settings := &telemetrySettings{panel: id.PanelURL, node: id.NodeID, write: store.Write}
-	var saved savedTelemetrySettings
+	// Older files can contain capability flags. They have no bearing on the
+	// configuration or whether a received revision conflicts with it.
+	var saved struct {
+		savedTelemetrySettings
+		ICMPProbes        bool `json:"icmp_probes"`
+		ExpandedTCPProbes bool `json:"expanded_tcp_probes"`
+	}
 	err := store.ReadTelemetrySettings(&saved)
 	if errors.Is(err, os.ErrNotExist) {
 		return settings, nil
@@ -49,8 +53,6 @@ func loadTelemetrySettings(store *state.Store, id state.Identity) (*telemetrySet
 		return nil, fmt.Errorf("telemetry settings identity or values invalid")
 	}
 	settings.current = &saved.Settings
-	settings.legacyICMPSettings = !saved.ICMPProbes
-	settings.legacyProbeSettings = !saved.ExpandedTCPProbes
 	return settings, nil
 }
 func (s *telemetrySettings) apply(next v1.TelemetrySettings) v1.TelemetrySettingsResult {
@@ -63,18 +65,25 @@ func (s *telemetrySettings) apply(next v1.TelemetrySettings) v1.TelemetrySetting
 		result.ErrorCode = "invalid_settings"
 	case s.current != nil && next.Revision < s.current.Revision:
 		result.ErrorCode = "stale_revision"
-	case s.current != nil && next.Revision == s.current.Revision && !s.matchesSaved(next):
+	case s.current != nil && next.Revision == s.current.Revision && !sameTelemetrySettings(next, *s.current):
 		result.ErrorCode = "revision_conflict"
 	default:
+		identical := s.current != nil && next.Revision == s.current.Revision
+		if identical && s.configured {
+			result.State = "applied"
+			return result
+		}
 		if s.validate != nil {
 			if err := s.validate(next.TrafficSettings()); err != nil {
 				result.ErrorCode = "invalid_settings"
 				return result
 			}
 		}
-		if err := s.write("node-telemetry-settings.json", savedTelemetrySettings{ICMPProbes: true, ExpandedTCPProbes: true, PanelURL: s.panel, NodeID: s.node, Settings: next}); err != nil {
-			result.ErrorCode = "persist_failed"
-			return result
+		if !identical {
+			if err := s.write("node-telemetry-settings.json", savedTelemetrySettings{PanelURL: s.panel, NodeID: s.node, Settings: next}); err != nil {
+				result.ErrorCode = "persist_failed"
+				return result
+			}
 		}
 		if s.configure != nil {
 			if err := s.configure(next.TrafficSettings()); err != nil {
@@ -86,8 +95,7 @@ func (s *telemetrySettings) apply(next v1.TelemetrySettings) v1.TelemetrySetting
 			s.configureProbe(next.TcpProbe)
 		}
 		s.current = &next
-		s.legacyICMPSettings = false
-		s.legacyProbeSettings = false
+		s.configured = true
 		if s.setLogLevel != nil {
 			s.setLogLevel(next.LogLevel)
 		}
@@ -100,39 +108,17 @@ func (s *telemetrySettings) apply(next v1.TelemetrySettings) v1.TelemetrySetting
 	return result
 }
 
-// On the first connection after upgrade, the legacy Panel projection can be
-// expanded at the same revision only if its three saved rows match exactly.
-func (s *telemetrySettings) matchesSaved(next v1.TelemetrySettings) bool {
-	if sameTelemetrySettings(next, *s.current) {
-		return true
+func sameTelemetrySettings(a, b v1.TelemetrySettings) bool {
+	left, right := a.TcpProbe, b.TcpProbe
+	a.TcpProbe, b.TcpProbe = nil, nil
+	if !reflect.DeepEqual(a, b) {
+		return false
 	}
-	if s.legacyICMPSettings && next.TcpProbe != nil {
-		projected := next.TcpProbe.TCPOnly()
-		if len(projected.Targets) != len(next.TcpProbe.Targets) {
-			next.TcpProbe = &projected
-		}
+	if left == nil || right == nil {
+		return left == right
 	}
-	if s.legacyProbeSettings && s.current.TcpProbe != nil && len(s.current.TcpProbe.Targets) == 3 && next.TcpProbe != nil && len(next.TcpProbe.Targets) > 3 {
-		prefix := *next.TcpProbe
-		prefix.Targets = prefix.Targets[:3]
-		if len(prefix.Names) > 3 {
-			prefix.Names = prefix.Names[:3]
-		}
-		next.TcpProbe = &prefix
-	}
-	return sameTelemetrySettings(next, *s.current)
-}
-
-// An empty inherited target set is the explicit form of the original default.
-// Permit this capability upgrade without changing an otherwise equal revision.
-func sameTelemetrySettings(next, previous v1.TelemetrySettings) bool {
-	if next.TcpProbe == nil {
-		previous.TcpProbe = nil
-	}
-	if previous.TcpProbe == nil && next.TcpProbe != nil && next.TcpProbe.UseGlobal && len(next.TcpProbe.Targets) == 0 {
-		next.TcpProbe = nil
-	}
-	return reflect.DeepEqual(next, previous)
+	// An empty optional names array is omitted by the durable JSON encoder.
+	return left.UseGlobal == right.UseGlobal && slices.Equal(left.Targets, right.Targets) && slices.Equal(left.Names, right.Names)
 }
 
 // telemetryCadence contains deadlines only, never data baselines. Its owner
@@ -140,14 +126,14 @@ func sameTelemetrySettings(next, previous v1.TelemetrySettings) bool {
 type telemetryCadence struct {
 	settings               v1.TelemetrySettings
 	realtime               bool
-	fast, full, post, live time.Time
+	fast, full, base, live time.Time
 }
 
 func newTelemetryCadence(settings v1.TelemetrySettings, now time.Time) (*telemetryCadence, error) {
 	if err := settings.Validate(); err != nil {
 		return nil, err
 	}
-	return &telemetryCadence{settings: settings, fast: now, full: now, post: now.Add(time.Duration(settings.HttpReportSeconds) * time.Second)}, nil
+	return &telemetryCadence{settings: settings, fast: now, full: now, base: now.Add(time.Duration(settings.HttpReportSeconds) * time.Second)}, nil
 }
 func (c *telemetryCadence) change(next v1.TelemetrySettings, now time.Time) error {
 	if err := next.Validate(); err != nil {
@@ -160,7 +146,7 @@ func (c *telemetryCadence) change(next v1.TelemetrySettings, now time.Time) erro
 	if next.HttpReportSeconds != old.HttpReportSeconds {
 		c.full = now.Add(time.Duration(next.HttpReportSeconds) * time.Second)
 		if !c.realtime {
-			c.post = c.full
+			c.base = c.full
 		}
 	}
 	if !c.realtime && next.CollectionSeconds != old.CollectionSeconds {
@@ -174,7 +160,7 @@ func (c *telemetryCadence) change(next v1.TelemetrySettings, now time.Time) erro
 	return nil
 }
 
-// realtimeMode is called only after the transport transition/in-flight POST
+// realtimeMode is called only after the active telemetry send
 // finishes. Full's independent R deadline is preserved across mode changes.
 func (c *telemetryCadence) realtimeMode(enabled bool, now time.Time) {
 	if c.realtime == enabled {
@@ -184,15 +170,15 @@ func (c *telemetryCadence) realtimeMode(enabled bool, now time.Time) {
 	if enabled {
 		c.fast = now
 		c.live = now
-		c.post = time.Time{}
+		c.base = time.Time{}
 	} else {
 		c.live = time.Time{}
 		c.fast = now.Add(time.Duration(c.settings.CollectionSeconds) * time.Second)
-		c.post = now.Add(time.Duration(c.settings.HttpReportSeconds) * time.Second)
+		c.base = now.Add(time.Duration(c.settings.HttpReportSeconds) * time.Second)
 	}
 }
 
-type telemetryDue struct{ Fast, Full, POST, WSS bool }
+type telemetryDue struct{ Fast, Full, Base, Live bool }
 
 func (c *telemetryCadence) due(now time.Time) telemetryDue {
 	result := telemetryDue{}
@@ -210,9 +196,9 @@ func (c *telemetryCadence) due(now time.Time) telemetryDue {
 	result.Fast = take(&c.fast, seconds)
 	result.Full = take(&c.full, c.settings.HttpReportSeconds)
 	if c.realtime {
-		result.WSS = take(&c.live, c.settings.WssReportSeconds)
+		result.Live = take(&c.live, c.settings.WssReportSeconds)
 	} else {
-		result.POST = take(&c.post, c.settings.HttpReportSeconds)
+		result.Base = take(&c.base, c.settings.HttpReportSeconds)
 	}
 	return result
 }

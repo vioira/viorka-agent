@@ -86,13 +86,6 @@ func (m *Managed) observeManaged(ctx context.Context, name string, checkHealth b
 	}
 	expected := m.unit(name, dir)
 	config := activeConfig(dir, name)
-	if name == "sing-box" && config == filepath.Join(dir, "config.json") {
-		expected = bytes.Replace(expected, []byte("run -C "+filepath.Join(dir, "conf.d")), []byte("run -c "+config), 1)
-		// A fresh install already has the split-config unit and no config yet.
-		if _, err := os.Lstat(config); errors.Is(err, os.ErrNotExist) {
-			expected = m.unit(name, dir)
-		}
-	}
 	var singbox *singboxUserJournal
 	if name == "sing-box" && singboxUserJournalExists(dir) {
 		journal, err := loadSingboxUserJournal(dir, state.EngineID)
@@ -101,7 +94,7 @@ func (m *Managed) observeManaged(ctx context.Context, name string, checkHealth b
 		}
 		singbox = &journal
 	}
-	wrapped := name == "sing-box" && (state.Command.SingboxMetering || singbox != nil) && m.singboxUnitOwned(dir, unit, false)
+	wrapped := name == "sing-box" && (state.Command.SingboxMetering || singbox != nil) && m.singboxUnitOwned(dir, unit)
 	if !wrapped && !bytes.Equal(unit, expected) {
 		return nil, "engine_external"
 	}
@@ -119,7 +112,7 @@ func (m *Managed) observeManaged(ctx context.Context, name string, checkHealth b
 		return nil, code
 	}
 	snapshot.Status = status
-	if name == "realm" && (admissionPolicyExists(dir) || relayBlocked(command)) && setRelayAdmission(ctx, command, true) != nil {
+	if name == "realm" && (admissionPolicyExists(dir) || relayBlocked(command) || hasRelayFlowLimits(state.SessionLimits)) && setRelayAdmission(ctx, command, true, state.SessionLimits) != nil {
 		return nil, "engine_result_unknown"
 	}
 
@@ -130,7 +123,7 @@ func (m *Managed) observeManaged(ctx context.Context, name string, checkHealth b
 		}
 	}
 	if !snapshot.Unconfigured {
-		if name == "sing-box" && config == filepath.Join(dir, "conf.d") {
+		if name == "sing-box" {
 			if singbox != nil {
 				if !wrapped || inspectSingboxWithUsers(dir, command, singbox.Current.grants()) != nil || checkHealth && m.verifySingboxSelection(ctx, dir, singbox.Current, snapshot.Status == "running") != nil {
 					return nil, "engine_config_unavailable"
@@ -139,7 +132,7 @@ func (m *Managed) observeManaged(ctx context.Context, name string, checkHealth b
 				return nil, "engine_config_unavailable"
 			}
 		} else {
-			expected, err := m.renderManaged(dir, command)
+			expected, err := m.renderManaged(dir, command, state.SessionLimits)
 			info, statErr := os.Lstat(config)
 			if err != nil || statErr != nil || !info.Mode().IsRegular() || !recoveryOwned(info) || info.Mode().Perm() != 0600 || info.Size() != int64(len(expected)) {
 				return nil, "engine_config_unavailable"
@@ -149,7 +142,7 @@ func (m *Managed) observeManaged(ctx context.Context, name string, checkHealth b
 				return nil, "engine_config_unavailable"
 			}
 		}
-		if checkHealth && singbox == nil && snapshot.Status == "running" && m.healthy(ctx, command) != nil {
+		if checkHealth && singbox == nil && snapshot.Status == "running" && m.healthyWithSessionLimits(ctx, command, state.SessionLimits) != nil {
 			return nil, "engine_result_unknown"
 		}
 		if err := m.loadEndpointBackup(snapshot); err != nil {

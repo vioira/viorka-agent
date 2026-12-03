@@ -15,7 +15,7 @@
 
 命令将安装脚本下载到临时文件，通过标准输入传入令牌，退出时清理脚本。单节点令牌绑定预建节点，有效期为 15 分钟。原节点重新注册时另带 `--reenroll-node=ID`。批量注册时另带 `--registration`，同一令牌可在有效期和剩余配额内注册多台新服务器。复制的完整命令包含令牌，可能留在剪贴板或 shell 历史中。手动安装时省略令牌及其输入选项，可按终端提示隐藏输入。单节点的 ID、名称和类型由 Panel 令牌绑定，无需传入 `-id` 或名称。`--url`（兼容 `-url`）仅接受 HTTPS Origin，不是 `/wss` 地址。未实现的 `-secret`、`-auto_update` 等参数明确拒绝。
 
-需要 Linux amd64/arm64、POSIX sh、curl、sha256sum，以及 stat、readlink、cmp、mktemp、timeout 等基础工具。默认后台安装要求 root、HOME=/root，以及运行中的 systemd 或 OpenRC（需 supervise-daemon，旧版 Agent 还需 logger）。后台模式拒绝可由非 root 写入或含符号链接的安装路径。无 root 或无受支持服务管理器时，在安装器参数中添加 `--foreground`（放在复制命令末尾的右括号前）以前台运行。仅隐藏输入模式额外需要 stty 和交互终端。可选 `--version=vX.Y.Z` 固定安装版本；省略时查询最新正式 Release。首次安装、重新注册和更新都会检查安装目录内可执行的 Agent。若其报告的版本和平台与目标完全一致，直接复用本地程序，跳过安装包和 SHA-256 文件下载。配置校验、所选注册和服务启动流程照常执行。私有 CA 可追加 `--ca-file=/absolute/path/ca.pem`，仍验证主机名。
+需要 Linux amd64/arm64、POSIX sh、curl、sha256sum，以及 stat、readlink、cmp、mktemp、timeout 等基础工具。默认后台安装要求 root、HOME=/root，以及运行中的 systemd 或 OpenRC（需 supervise-daemon 和支持内置 syslog 的 Agent）。后台模式拒绝可由非 root 写入或含符号链接的安装路径。无 root 或无受支持服务管理器时，在安装器参数中添加 `--foreground`（放在复制命令末尾的右括号前）以前台运行。仅隐藏输入模式额外需要 stty 和交互终端。可选 `--version=vX.Y.Z` 固定安装版本；省略时查询最新正式 Release。首次安装、重新注册和更新都会检查安装目录内可执行的 Agent。若其报告的版本和平台与目标完全一致，直接复用本地程序，跳过安装包和 SHA-256 文件下载。配置校验、所选注册和服务启动流程照常执行。私有 CA 可追加 `--ca-file=/absolute/path/ca.pem`，仍验证主机名。
 
 入口脚本来自 GitHub main，通过 HTTPS 获取；运行前可先下载并审阅，或将 URL 中 main 替换为审核过且包含安装器的提交/tag。SHA-256 验证的是发行二进制，不是入口脚本的独立签名。必须先将 `install.sh` 发布到对应 Git 引用，并发布正式 Release 资产；本地有文件不代表线上命令已经可用。
 
@@ -65,7 +65,7 @@ rc-service viorka-agent restart
 rc-service viorka-agent status
 ```
 
-新安装的 OpenRC 服务由 Agent 直接写本地 syslog，省去常驻的 `logger` 进程。套接字不可用时，诊断暂写入 `/root/.viorka-agent/openrc-fallback.log`（0600，256 KiB 写满后从头记录），syslog 恢复后重新连接。固定到旧二进制或回滚时，服务自动使用外部 `logger`。已有部署可用安装器原地更新服务模板。当 `/dev/log` 是套接字时，安装器分别检查默认日志文件和内存缓冲区。两者都可读时会列出两组命令。切换日志配置后，旧文件可能仍可读，新日志去向以当前 syslog 配置为准。
+OpenRC 服务由 Agent 直接写本地 syslog。套接字不可用时，诊断暂写入 `/root/.viorka-agent/openrc-fallback.log`（0600，256 KiB 写满后从头记录），syslog 恢复后重新连接。安装器接受能直接写 syslog 的版本，并可原地更新仍采用动态日志检查的上一个 OpenRC 服务模板。更早的外部日志模板需要手动处理。当 `/dev/log` 是套接字时，安装器分别检查默认日志文件和内存缓冲区。两者都可读时会列出两组命令。切换日志配置后，旧文件可能仍可读，新日志去向以当前 syslog 配置为准。
 
 查看默认日志文件：
 
@@ -92,7 +92,7 @@ tail -F /var/log/messages | grep 'viorka-agent'
 
 临时启动的 syslogd 随容器停止。启用前未写入的日志无法补回。安装器只检查日志来源，启用 syslog 由用户执行。
 
-旧版 OpenRC 服务在容器 PID 1 未回收已退出的监督进程时，可能卡在 `Stopping Viorka Agent`。用修复版安装脚本执行 `sh install.sh service` 可原地更新匹配的旧模板，然后执行 `rc-service viorka-agent stop`。新版在确认 Agent 与监督进程均已退出、监督进程已清理 PID 文件后输出 `[ ok ]`，最多等待约 30 秒。
+OpenRC 的停止命令校验监督进程身份，以容器中已退出的僵尸进程为退出状态，并等待监督进程清理 PID 文件。确认 Agent 与监督进程均已退出后输出 `[ ok ]`，最多等待约 30 秒。
 
 安装器按本次操作显示计划、带编号的执行步骤和完成结果。计划列出当前磁盘版本（如有）、目标版本、安装目录、身份处理和安装前检测到的进程。本地程序的版本和架构均与目标一致时，跳过下载和程序替换，继续执行适用的配置校验、注册与服务操作。自动查询最新正式版时，会在计划前显示查询提示。
 

@@ -6,7 +6,7 @@ import (
 )
 
 func TestTCPProbeValidation(t *testing.T) {
-	valid := TCPProbe{Targets: []string{"example.com:443", "1.1.1.1:443", "[2606:4700:4700::1111]:443"}, IntervalSeconds: 60, TimeoutMS: 1000, WindowSeconds: 600}
+	valid := TCPProbe{Targets: []string{"example.com:443", "1.1.1.1:443", "[2606:4700:4700::1111]:443"}, TimeoutMS: 1000}
 	if err := valid.Validate(); err != nil {
 		t.Fatal(err)
 	}

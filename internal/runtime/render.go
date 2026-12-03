@@ -8,15 +8,33 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/vioira/viorka-agent/internal/config"
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
 // Render accepts only the bounded structured protocol, never native config text.
 func Render(c v1.EngineCommand) ([]byte, error) {
-	return renderWithGrants(c, filepath.Join(managedRoot, c.Name), nil)
+	return renderWithGrants(c, filepath.Join(managedRoot, c.Name), nil, nil)
 }
 
-func renderWithGrants(c v1.EngineCommand, dir string, grants map[string]v1.EngineUserChange) ([]byte, error) {
+func validateSessionLimits(c v1.EngineCommand, limits *config.EngineSessionLimits) error {
+	if err := limits.Validate(c.Name); err != nil {
+		return err
+	}
+	if limits != nil && c.Name == "xray" {
+		for _, service := range c.Services {
+			if service != nil && service.Enabled && !v1.IsPlainProxyInbound(service.Protocol) {
+				return fmt.Errorf("Xray TCP idle expiry requires HTTP or SOCKS5 inbounds")
+			}
+		}
+	}
+	return nil
+}
+
+func renderWithGrants(c v1.EngineCommand, dir string, grants map[string]v1.EngineUserChange, limits *config.EngineSessionLimits) ([]byte, error) {
+	if err := validateSessionLimits(c, limits); err != nil {
+		return nil, err
+	}
 	if c.Name == "sing-box" {
 		config, err := renderSingboxNative(c, nil)
 		if err != nil {
@@ -30,6 +48,9 @@ func renderWithGrants(c v1.EngineCommand, dir string, grants map[string]v1.Engin
 	if c.Name == "realm" {
 		var b strings.Builder
 		b.WriteString("[log]\nlevel = \"off\"\n[network]\nno_tcp = false\nuse_udp = false\n")
+		if limits != nil && limits.UDPIdleSeconds != 0 {
+			fmt.Fprintf(&b, "udp_timeout = %d\n", limits.UDPIdleSeconds)
+		}
 		for _, s := range c.Services {
 			if s.Enabled {
 				fmt.Fprintf(&b, "\n[[endpoints]]\nlisten = %q\nremote = %q\n", net.JoinHostPort(s.ListenHost, strconv.FormatUint(s.ListenPort, 10)), net.JoinHostPort(s.TargetHost, strconv.FormatUint(s.TargetPort, 10)))
@@ -60,6 +81,13 @@ func renderWithGrants(c v1.EngineCommand, dir string, grants map[string]v1.Engin
 		}
 	}
 	config := map[string]any{"log": map[string]any{"access": "none", "error": "none", "loglevel": "none"}, "inbounds": inbounds, "outbounds": []any{map[string]any{"protocol": "freedom", "tag": "direct"}}}
+	if limits != nil && limits.TCPIdleSeconds != 0 {
+		// Xray's kernel splice path changes its activity timers to 24h.
+		// Keep the buffered path for explicit inactivity policies.
+		config["env"] = map[string]string{"xray.buf.splice": "disable"}
+		idle := limits.TCPIdleSeconds
+		config["policy"] = map[string]any{"levels": map[string]any{"0": map[string]uint32{"connIdle": idle, "uplinkOnly": idle, "downlinkOnly": idle}}}
+	}
 	if c.UsesSharedUsers() {
 		config["api"] = map[string]any{"tag": "viorka:api", "listen": filepath.Join(dir, "users-api.sock") + ",0600", "services": []string{"HandlerService", "StatsService"}}
 		config["stats"] = map[string]any{}

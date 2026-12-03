@@ -4,6 +4,8 @@ import (
 	"context"
 	"sync"
 	"time"
+
+	"github.com/vioira/viorka-agent/internal/network"
 )
 
 type addressObservation struct {
@@ -24,10 +26,25 @@ type addressFamily struct {
 type PublicIPs struct {
 	v4, v6 addressFamily
 	lookup func(context.Context, bool) (string, error)
+	budget *network.ProbeBudget
 }
 
 func NewPublicIPs(servers ...string) *PublicIPs {
 	return &PublicIPs{lookup: publicIPLookup(servers)}
+}
+
+// WithBudget sets the Agent's diagnostic network budget before sampling starts.
+func (p *PublicIPs) WithBudget(budget *network.ProbeBudget) *PublicIPs {
+	p.budget = budget
+	return p
+}
+
+func (p *PublicIPs) lookupWithBudget(ctx context.Context, ipv4 bool) (string, error) {
+	if err := p.budget.Acquire(ctx); err != nil {
+		return "", err
+	}
+	defer p.budget.Release()
+	return p.lookup(ctx, ipv4)
 }
 
 func (p *PublicIPs) family(ctx context.Context, at time.Time, ipv4 bool) addressObservation {
@@ -53,7 +70,7 @@ func (p *PublicIPs) family(ctx context.Context, at time.Time, ipv4 bool) address
 		}
 		f.flight = make(chan struct{})
 		f.mu.Unlock()
-		address, err := p.lookup(ctx, ipv4)
+		address, err := p.lookupWithBudget(ctx, ipv4)
 		observation := addressObservation{at: at}
 		if err == nil {
 			observation.value = address

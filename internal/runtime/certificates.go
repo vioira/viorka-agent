@@ -398,7 +398,7 @@ func (m *Managed) revertCertificate(ctx context.Context, c *v1.CertificateSyncCo
 			return fail()
 		}
 	}
-	if m.save(ctx, r.Name, managedState{old.EngineID, *old.Command, true}) != nil {
+	if m.save(ctx, r.Name, managedState{EngineID: old.EngineID, Command: *old.Command, Installed: true}) != nil {
 		return fail()
 	}
 	if change.cleanup != nil {
@@ -475,7 +475,7 @@ func (m *Managed) rotateCertificate(ctx context.Context, c *v1.CertificateSyncCo
 	if failure != "" {
 		return fail(failure)
 	}
-	if changed && m.save(ctx, next.Name, managedState{old.EngineID, next, true}) != nil {
+	if changed && m.save(ctx, next.Name, managedState{EngineID: old.EngineID, Command: next, Installed: true}) != nil {
 		result.Status = "unknown"
 		return fail("cert_result_unknown")
 	}

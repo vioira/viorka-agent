@@ -32,19 +32,8 @@ func SupportsSingboxUsers() bool {
 	return false
 }
 
-func (m *Managed) singboxUnitOwned(dir string, unit []byte, allowLegacy bool) bool {
-	if bytes.Equal(unit, m.managedUnit("sing-box", dir, true)) {
-		return true
-	}
-	if !allowLegacy {
-		return false
-	}
-	legacy := m.unit("sing-box", dir)
-	if bytes.Equal(unit, legacy) {
-		return true
-	}
-	legacy = bytes.Replace(legacy, []byte("run -C "+filepath.Join(dir, "conf.d")), []byte("run -c "+filepath.Join(dir, "config.json")), 1)
-	return bytes.Equal(unit, legacy)
+func (m *Managed) singboxUnitOwned(dir string, unit []byte) bool {
+	return bytes.Equal(unit, m.managedUnit("sing-box", dir, true))
 }
 
 func (m *Managed) installSingboxBootstrap(ctx context.Context, dir string) error {
@@ -359,7 +348,7 @@ func (m *Managed) commitSingboxSwitch(ctx context.Context, dir string, journal *
 			return nil, errSingboxUserState
 		}
 		committed.Last = &singboxBatchReceipt{Digest: p.Digest, Result: observed}
-	} else if err := m.save(ctx, "sing-box", managedState{journal.EngineID, selected.Command, true}); err != nil {
+	} else if err := m.save(ctx, "sing-box", managedState{EngineID: journal.EngineID, Command: selected.Command, Installed: true}); err != nil {
 		return nil, err
 	}
 	if err := committed.save(ctx, dir); err != nil {
@@ -482,7 +471,7 @@ func (m *Managed) executeSingboxBatch(ctx context.Context, dir string, state man
 		return fail("engine_result_unknown")
 	}
 	unit, err := os.ReadFile(m.unitPath("sing-box"))
-	if err != nil || !m.singboxUnitOwned(dir, unit, false) {
+	if err != nil || !m.singboxUnitOwned(dir, unit) {
 		return fail("engine_external")
 	}
 	status, code := m.recoveryStatus(ctx, "sing-box")
@@ -569,7 +558,13 @@ func (m *Managed) executeSingboxBatch(ctx context.Context, dir string, state man
 			p.Rollback = singboxUserConfig{}
 		}
 	}
-	p.Candidate.Generation, err = m.stageSingboxUsers(ctx, dir, p.Candidate.Command, p.Candidate.grants())
+	grants := p.Candidate.grants()
+	if m.engineProfile != "" && len(grants) >= len(journal.Current.grants()) && !singboxProfileFits(p.Candidate.Command, grants) {
+		err = errEngineProfileBudget
+		reportFailure(ctx, err)
+	} else {
+		p.Candidate.Generation, err = m.stageSingboxUsers(ctx, dir, p.Candidate.Command, grants)
+	}
 	if err != nil {
 		p.Candidate = singboxUserConfig{}
 	}
@@ -625,16 +620,8 @@ func (m *Managed) applySingboxSharedBase(ctx context.Context, dir string, state 
 	if errors.Is(err, os.ErrNotExist) {
 		journal = singboxUserJournal{EngineID: state.EngineID, Tails: make(map[uint32]*v1.EngineSingboxCounter)}
 		current, err := singboxGeneration(dir)
-		if err != nil {
+		if err != nil || current == "" && (wasRunning || len(state.Command.Services) != 0) {
 			return fail("engine_config_unavailable")
-		}
-		if current == "" && wasRunning && len(state.Command.Services) != 0 {
-			// Retain a checked immutable equivalent when converting from the legacy
-			// single-file unit. No existing personal grants can be on that unit.
-			current, err = m.stageSingboxUsers(ctx, dir, state.Command, nil)
-			if err != nil {
-				return fail("engine_config_unavailable")
-			}
 		}
 		if current != "" {
 			journal.Current = singboxUserConfig{Generation: current, Command: state.Command, Users: make(map[string]singboxUserRecord)}
@@ -645,17 +632,22 @@ func (m *Managed) applySingboxSharedBase(ctx context.Context, dir string, state 
 	if !c.SingboxMetering && (len(journal.Current.grants()) != 0 || len(journal.Tails) != 0) {
 		return fail("engine_invalid_config")
 	}
-	if _, err := singboxGrantsByService(c, journal.Current.grants()); err != nil {
+	grants := journal.Current.grants()
+	if m.engineProfile != "" && !singboxProfileFits(c, grants) {
+		reportFailure(ctx, errEngineProfileBudget)
 		return fail("engine_invalid_config")
 	}
-	if err := preflight(ctx, effectiveSingboxCommand(c, journal.Current.grants()), effectiveSingboxCommand(state.Command, journal.Current.grants()), wasRunning); err != nil {
+	if _, err := singboxGrantsByService(c, grants); err != nil {
+		return fail("engine_invalid_config")
+	}
+	if err := preflight(ctx, effectiveSingboxCommand(c, grants), effectiveSingboxCommand(state.Command, grants), wasRunning); err != nil {
 		return fail(err.Error())
 	}
 	unit, err := os.ReadFile(m.unitPath("sing-box"))
-	if err != nil || !m.singboxUnitOwned(dir, unit, len(journal.Current.grants()) == 0) {
+	if err != nil || !m.singboxUnitOwned(dir, unit) && (len(journal.Current.grants()) != 0 || !bytes.Equal(unit, m.unit("sing-box", dir))) {
 		return fail("engine_external")
 	}
-	generation, err := m.stageSingboxUsers(ctx, dir, c, journal.Current.grants())
+	generation, err := m.stageSingboxUsers(ctx, dir, c, grants)
 	if err != nil {
 		return fail("engine_invalid_config")
 	}
@@ -749,7 +741,16 @@ func (m *Managed) singboxUserTraffic(ctx context.Context) []*v1.EngineUserTraffi
 	}
 	dir := filepath.Join(m.root, "sing-box")
 	journal, err := loadSingboxUserJournal(dir, state.EngineID)
-	if err != nil || journal.Pending != nil || len(journal.Current.grants()) == 0 {
+	if err != nil || journal.Pending != nil {
+		return nil
+	}
+	var marks []uint32
+	for _, record := range journal.Current.Users {
+		if record.User != nil {
+			marks = append(marks, record.User.Mark)
+		}
+	}
+	if len(marks) == 0 {
 		return nil
 	}
 	before, err := singboxGeneration(dir)
@@ -764,7 +765,6 @@ func (m *Managed) singboxUserTraffic(ctx context.Context) []*v1.EngineUserTraffi
 	if err != nil && !errors.Is(err, errSingboxMeterMissing) {
 		return nil
 	}
-	marks := journal.Current.marks()
 	if err != nil || slices.ContainsFunc(marks, func(mark uint32) bool { return !reading.Counters[mark].Active }) {
 		if err := inspectSingboxSelection(dir, journal.Current); err != nil {
 			return nil
@@ -778,7 +778,7 @@ func (m *Managed) singboxUserTraffic(ctx context.Context) []*v1.EngineUserTraffi
 	if err != nil || again != process {
 		return nil
 	}
-	var out []*v1.EngineUserTraffic
+	out := make([]*v1.EngineUserTraffic, 0, len(marks))
 	epochChanged := false
 	for id, record := range journal.Current.Users {
 		if record.User == nil {
@@ -795,7 +795,8 @@ func (m *Managed) singboxUserTraffic(ctx context.Context) []*v1.EngineUserTraffi
 			journal.Current.Users[id] = record
 			epochChanged = true
 		}
-		out = append(out, &v1.EngineUserTraffic{EngineID: state.EngineID, ServiceID: record.ServiceID, GrantID: id, Version: record.Version, CredentialVersion: &record.CredentialVersion, EngineRevision: &state.Command.Revision, Generation: count.Generation, Uplink: count.Uplink, Downlink: count.Downlink})
+		credentialVersion := record.CredentialVersion
+		out = append(out, &v1.EngineUserTraffic{EngineID: state.EngineID, ServiceID: record.ServiceID, GrantID: id, Version: record.Version, CredentialVersion: &credentialVersion, EngineRevision: &state.Command.Revision, Generation: count.Generation, Uplink: count.Uplink, Downlink: count.Downlink})
 	}
 	if epochChanged && journal.save(ctx, dir) != nil {
 		return nil

@@ -64,7 +64,7 @@ if [ "$FAILURE" = start ] && [ "$2" = start ]; then exit 1; fi
 if [ "$FAILURE" = status ] && [ "$2" = status ]; then exit 1; fi
 exit 0
 ''')
-            for name in ('rc-update', 'supervise-daemon', 'logger'):
+            for name in ('rc-update', 'supervise-daemon'):
                 executable(name, 'exit 0\n')
             service = root / ('etc/systemd/system/viorka-agent.service' if manager == 'systemd' else 'etc/init.d/viorka-agent')
             service.parent.mkdir(parents=True)
@@ -111,7 +111,7 @@ exit 0
             local = root / 'install.sh'
             local.write_text(script)
             calls = root / 'calls'
-            env = dict(os.environ, HOME=str(home), PATH=f'{bin_dir}:' + os.environ['PATH'], CALLS=str(calls), FAILURE=failure, SERVICE=str(service), MARKER=str(root / "restart-failed"))
+            env = dict(os.environ, HOME=str(home), PATH=f'{bin_dir}:' + os.environ['PATH'], CALLS=str(calls), FAILURE=failure, SERVICE=str(service), MARKER=str(root / "restart-failed"), TEST_NATIVE_LOG='0' if failure == 'unsupported-log' else '1')
             result = subprocess.run(['sh', str(local), 'service'], env=env, capture_output=True, timeout=10)
             self.assertEqual((install / 'state/identity.json').read_text(), identity)
             if failure:
@@ -123,7 +123,7 @@ exit 0
                 if failure == 'symlink':
                     self.assertTrue(service.is_symlink())
                     self.assertFalse((root / 'missing').exists())
-                if failure in ('nonroot', 'pending'):
+                if failure in ('nonroot', 'pending', 'unsupported-log'):
                     self.assertFalse(service.exists())
             else:
                 self.assertEqual(result.returncode, 0, result.stderr.decode())
@@ -135,28 +135,43 @@ exit 0
                 self.assertEqual(service.stat().st_mode & 0o777, 0o644 if manager == 'systemd' else 0o755)
                 if manager == 'openrc':
                     current = service.read_text()
-                    self.assertEqual(current.count('logger -t viorka-agent'), 1)
-                    external = re.sub(r'^# Check the active binary.*?^fi\n', 'output_logger="logger -t viorka-agent"\n', current, count=1, flags=re.MULTILINE | re.DOTALL)
-                    self.assertNotEqual(external, current)
-                    for supported, expected in [('1', '1/'), ('0', '/logger -t viorka-agent')]:
-                        cmd = '. "$1"; printf "%s/%s" "$VIORKA_OPENRC_SYSLOG" "$output_logger"'
-                        mode = subprocess.check_output(['sh', '-c', cmd, 'sh', str(service)], env=dict(env, TEST_NATIVE_LOG=supported))
-                        self.assertEqual(mode.decode(), expected)
-                    service.write_text(external)
+                    self.assertNotIn('output_logger=', current)
+                    self.assertIn('export VIORKA_OPENRC_SYSLOG=1', current)
+                    dynamic = current.replace('export VIORKA_OPENRC_SYSLOG=1\n', f'''# Check the active binary so pinned versions and rollback keep their log path.
+if [ "$({agent} version --openrc-syslog 2>/dev/null)" = openrc.syslog.v1 ]; then
+    export VIORKA_OPENRC_SYSLOG=1
+else
+    output_logger="logger -t viorka-agent"
+fi
+''')
+                    service.write_text(dynamic)
+                    saved_digest = install / '.agent-service-sha256'
+                    if signed:
+                        saved_digest.write_text(hashlib.sha256(service.read_bytes()).hexdigest() + '\n')
+                    failure_result = subprocess.run(['sh', str(local), 'service'], env=dict(env, FAILURE='rollback'), capture_output=True, timeout=10)
+                    self.assertNotEqual(failure_result.returncode, 0)
+                    self.assertEqual(service.read_text(), dynamic)
+                    if signed:
+                        self.assertEqual(saved_digest.read_text().strip(), hashlib.sha256(service.read_bytes()).hexdigest())
                     subprocess.run(['sh', str(local), 'service'], env=env, check=True, capture_output=True, timeout=10)
                     self.assertEqual(service.read_text(), current)
+                    external = current.replace('export VIORKA_OPENRC_SYSLOG=1', 'output_logger="logger -t viorka-agent"')
                     target = install / ('viorka-agent-supervisor' if signed else 'viorka-agent')
                     args = 'update-supervisor' if signed else f'run --config {install}/agent.json'
-                    previous = external.replace(f'agent={target}\ncommand=/bin/sh', f'command={target}')
-                    previous = re.sub(r'^command_args=.*$', f'command_args="{args}"',
-                                      previous, flags=re.MULTILINE)
-                    previous = previous.replace('"$agent"', '"$command"').replace(
+                    dual = external.replace(f'agent={target}\ncommand=/bin/sh', f'command={target}')
+                    dual = re.sub(r'^command_args=.*$', f'command_args="{args}"', dual, flags=re.MULTILINE)
+                    dual = dual.replace('"$agent"', '"$command"').replace(
                         'output_logger="logger -t viorka-agent"',
                         'output_logger="logger -t viorka-agent"\nerror_logger="logger -t viorka-agent"')
-                    service.write_text(previous)
-                    subprocess.run(['sh', str(local), 'service'], env=env, check=True,
-                                   capture_output=True, timeout=10)
-                    self.assertEqual(service.read_text(), current)
+                    legacy_end = dual.index('\n}', dual.index('start_pre()')) + 3
+                    prior_calls = calls.read_bytes()
+                    for obsolete in (external, dual, dual[:legacy_end]):
+                        service.write_text(obsolete)
+                        result = subprocess.run(['sh', str(local), 'service'], env=env, capture_output=True, timeout=10)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertEqual(service.read_text(), obsolete)
+                        self.assertEqual(calls.read_bytes(), prior_calls)
+                    service.write_text(current)
                 if signed:
                     supervisor = install / 'viorka-agent-supervisor'
                     self.assertEqual(supervisor.read_bytes(), agent.read_bytes())
@@ -169,15 +184,6 @@ exit 0
                     return
                 if manager == 'openrc':
                     subprocess.run(['sh', '-n', str(service)], check=True)
-                    current = service.read_text()
-                    # The shipped legacy template ends immediately after start_pre.
-                    legacy_end = previous.index('\n}', previous.index('start_pre()')) + 3
-                    service.write_text(previous[:legacy_end])
-                    prior_calls = calls.read_bytes()
-                    subprocess.run(['sh', str(local), 'service'], env=env, check=True,
-                                   capture_output=True, timeout=10)
-                    self.assertEqual(service.read_text(), current)
-                    self.assertEqual(calls.read_bytes(), prior_calls)
                 else:
                     self.assertIn('enable --now viorka-agent.service', calls.read_text())
 
@@ -186,7 +192,7 @@ exit 0
 import hashlib, os, pathlib, sys
 args=sys.argv[1:]
 if os.environ['FAILURE']=='download': sys.exit(22)
-data=b'#!/bin/sh\\n# new release\\n[ "$1" != version ] || echo "viorka-agent 0.1.0 (linux/amd64)"\\nexit 0\\n'
+data=b'#!/bin/sh\\n# new release\\nif [ "$1 $2" = "version --openrc-syslog" ]; then echo openrc.syslog.v1; exit 0; fi\\n[ "$1" != version ] || echo "viorka-agent 0.1.0 (linux/amd64)"\\nexit 0\\n'
 if args[-1].endswith('.sha256'): data=(hashlib.sha256(data).hexdigest()+'\\n').encode()
 pathlib.Path(args[args.index('--output')+1]).write_bytes(data)
 ''')
@@ -285,6 +291,9 @@ pathlib.Path(args[args.index('--output')+1]).write_bytes(data)
                          'occupied', 'linked-file', 'dangling'):
             with self.subTest(log_mode=log_mode):
                 self.exercise('openrc', log_mode=log_mode)
+
+    def test_openrc_rejects_binary_without_native_syslog(self):
+        self.exercise('openrc', failure='unsupported-log')
 
 
 if __name__ == '__main__':

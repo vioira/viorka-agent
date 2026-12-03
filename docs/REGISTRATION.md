@@ -60,14 +60,15 @@ CLI 换钥成功后，按原运行方式启动 Agent。OpenRC 使用 `rc-service
 
 ## 共享短期会话（Challenge-Response）
 
-正式运行期不复用注册令牌，认证由 `internal/connection/session.go` 的 `sessionCoordinator` 统一管理：
+正式运行期使用 `internal/connection/session.go` 的 `sessionCoordinator` 统一管理短期凭证。注册令牌只用于注册。
 
-1. 请求 `POST <trusted>/api/v1/agents/challenge`（附带 `Viorka-Agent-Origin` 请求头），校验响应消息严格匹配格式：
+1. 请求 `POST <trusted>/api/v1/agents/challenge`，附带 `Viorka-Agent-Origin` 请求头，并严格校验返回的签名正文。
    `viorka-agent-session-v1\n<origin>\n<node_id>\n<challenge_id>\n<expires_at>`
    且 `expires_at` 在当前时间之后、不超过 2 分钟。
 2. 用本地 Ed25519 私钥签名并向 `POST /api/v1/agents/session` 换取 64 字符短期 Bearer Token（要求服务端签发有效期大于 30 秒且不超过 16 分钟）。
-3. 进程内管理 WSS 与 Telemetry HTTP POST 共享同一会话令牌，避免并发签发互相踢下线；临近到期前 30 秒自动串行刷新并执行受控 WSS 轮换重连。
-4. 会话凭证仅存内存，重启后重新签名获取。遇到永久身份拒绝（`ErrIdentityRejected`）或 TLS 证书校验失败时立即阻断凭证签发并退出，绝不自动重新注册。
+3. 管理连接单独工作或承载全部 Telemetry v3 时，支持续期的 Panel 会在同一条 WSS 上发送 `system.session.challenge`。Agent 对绑定旧令牌、节点、Origin 和有效期的一次性挑战签名。Panel 校验后替换旧令牌，连接及遥测会话代际继续沿用。
+4. 未完成原地续期的会话在到期前 30 秒轮换连接。若签名回执丢失，重连时重新走 HTTPS 挑战。
+5. Agent 将会话凭证存于内存，重启后重新签名获取。遇到永久身份拒绝（`ErrIdentityRejected`）或 TLS 证书校验失败时停止重试并退出。恢复被撤销的身份需要显式注册。
 
 ## 删除旧节点后注册新节点
 

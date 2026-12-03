@@ -7,18 +7,22 @@ import (
 	"path/filepath"
 	"sort"
 
+	"github.com/vioira/viorka-agent/internal/config"
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
 // Read the exact active, owned files and compare them with the last successful
 // command before returning any content. No draft rendering is exposed as a read.
-func (m *Managed) readEngineConfiguration(dir string, command v1.EngineCommand) (*v1.EngineConfiguration, error) {
+func (m *Managed) readEngineConfiguration(dir string, command v1.EngineCommand, limits *config.EngineSessionLimits) (*v1.EngineConfiguration, error) {
 	var expected map[string][]byte
 	base := dir
-	if command.Name == "sing-box" && activeConfig(dir, command.Name) == filepath.Join(dir, "conf.d") {
+	if command.Name == "sing-box" {
 		generation, err := singboxGeneration(dir)
 		if err != nil {
 			return nil, err
+		}
+		if generation == "" {
+			return nil, os.ErrNotExist
 		}
 		base = filepath.Join(dir, generation)
 		expected, err = renderSingboxFiles(command)
@@ -26,7 +30,7 @@ func (m *Managed) readEngineConfiguration(dir string, command v1.EngineCommand) 
 			return nil, err
 		}
 	} else {
-		data, err := m.renderManaged(dir, command)
+		data, err := m.renderManaged(dir, command, limits)
 		if err != nil {
 			return nil, err
 		}

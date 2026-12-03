@@ -10,7 +10,13 @@ import (
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
+type serviceListenerCache struct{}
+
 func (*Managed) ServiceActivity(context.Context) []*v1.TelemetryEngineServiceActivity { return nil }
+
+func (*Managed) ServiceCounters(context.Context) []*v1.TelemetryEngineServiceActivity { return nil }
+
+func (*Managed) reconcileServiceCounters(context.Context) error { return nil }
 
 func realmUDPSockets(context.Context, string, string) (map[netip.AddrPort]bool, error) {
 	return nil, errors.New("managed Realm requires Linux")

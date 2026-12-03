@@ -10,16 +10,28 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/google/nftables/expr"
+	"github.com/vioira/viorka-agent/internal/config"
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
 // Run only in a disposable network namespace with NET_ADMIN and the pinned
 // Realm. The test does not delete or touch any other nftables table.
 func TestRealmAdmissionIsolatedNamespace(t *testing.T) {
+	exerciseRealmAdmission(t, nil)
+}
+
+func TestRealmSessionLimitsIsolatedNamespace(t *testing.T) {
+	exerciseRealmAdmission(t, &config.EngineSessionLimits{TCPFlowsPerListener: 1, UDPFlowsPerListener: 1, UDPIdleSeconds: 3})
+}
+
+func exerciseRealmAdmission(t *testing.T, limits *config.EngineSessionLimits) {
+	t.Helper()
 	binary := os.Getenv("VIORKA_TEST_REALM_ADMISSION")
 	if binary == "" {
 		t.Skip("VIORKA_TEST_REALM_ADMISSION is unset")
@@ -85,10 +97,22 @@ func TestRealmAdmissionIsolatedNamespace(t *testing.T) {
 			c.Services = append(c.Services, &v1.EngineService{ID: id + proto, Name: id, Protocol: proto, Enabled: true, ListenHost: "127.0.0.1", ListenPort: uint64(port), TargetHost: "127.0.0.1", TargetPort: uint64(dest), ShortIds: []string{}})
 		}
 	}
-	if err = setRelayAdmission(ctx, c, false); err != nil {
+	m := NewManaged()
+	m.root = root
+	if limits != nil {
+		if err = m.save(ctx, "realm", managedState{EngineID: "engine", Command: c, Installed: true, SessionLimits: limits}); err != nil {
+			t.Fatal(err)
+		}
+		if err = storeAdmission(ctx, dir, "engine", c, limits); err != nil {
+			t.Fatal(err)
+		}
+		if err = m.restoreRealmAdmission(ctx); err != nil {
+			t.Fatalf("restore limits before starting Realm: %v", err)
+		}
+	} else if err = setRelayAdmission(ctx, c, false, nil); err != nil {
 		t.Fatalf("baseline: %v", err)
 	}
-	raw, err := Render(c)
+	raw, err := m.renderManaged(dir, c, limits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,8 +157,55 @@ func TestRealmAdmissionIsolatedNamespace(t *testing.T) {
 			time.Sleep(20 * time.Millisecond)
 		}
 	}
-	m := NewManaged()
-	m.root = root
+	if limits != nil {
+		if err := setRelayAdmission(ctx, c, true, limits); err != nil {
+			t.Fatal(err)
+		}
+		for i := range old {
+			fresh, err := dial(i)
+			if err == nil {
+				ok := exchange(fresh, 3)
+				fresh.Close()
+				if ok {
+					t.Fatalf("accepted another flow above listener %d's limit", i)
+				}
+			}
+			if !exchange(old[i], 2) {
+				t.Fatalf("existing flow on listener %d interrupted", i)
+			}
+		}
+		// The two UDP peer associations each own a separate outbound socket.
+		// Observe Realm, not the kernel's independent conntrack hold time.
+		socketCount := func() int {
+			fdDir := filepath.Join("/proc", strconv.Itoa(p.Process.Pid), "fd")
+			entries, err := os.ReadDir(fdDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			n := 0
+			for _, entry := range entries {
+				link, _ := os.Readlink(filepath.Join(fdDir, entry.Name()))
+				if strings.HasPrefix(link, "socket:[") {
+					n++
+				}
+			}
+			return n
+		}
+		active := socketCount()
+		for deadline := time.Now().Add(6 * time.Second); ; {
+			if count := socketCount(); count <= active-2 {
+				if !exchange(old[0], 4) || !exchange(old[2], 4) {
+					t.Fatal("UDP expiry also closed the TCP flows")
+				}
+				t.Log("Realm enforced independent TCP/UDP listener flow ceilings and expired both idle UDP sockets")
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("Realm did not free idle UDP sockets; originally %d, now %d", active, socketCount())
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+	}
 	m.units = t.TempDir()
 	m.openrc = true
 	m.supported = func() bool { return true }
@@ -147,7 +218,7 @@ func TestRealmAdmissionIsolatedNamespace(t *testing.T) {
 	if err = atomicEngineFile(m.unitPath("realm"), m.unit("realm", dir), 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err = m.save(ctx, "realm", managedState{"engine", c, true}); err != nil {
+	if err = m.save(ctx, "realm", managedState{EngineID: "engine", Command: c, Installed: true}); err != nil {
 		t.Fatal(err)
 	}
 	c.Revision++
@@ -164,13 +235,13 @@ func TestRealmAdmissionIsolatedNamespace(t *testing.T) {
 	control()
 	// Emulate loss of kernel state across a boot, then invoke the same
 	// persisted-policy restoration used by the managed service pre-start.
-	if err = setRelayAdmission(ctx, v1.EngineCommand{}, false); err != nil {
+	if err = setRelayAdmission(ctx, v1.EngineCommand{}, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err = m.restoreRealmAdmission(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err = setRelayAdmission(ctx, c, true); err != nil {
+	if err = setRelayAdmission(ctx, c, true, nil); err != nil {
 		t.Fatal(err)
 	}
 	for i := range old {
@@ -210,8 +281,17 @@ func TestRealmAdmissionIsolatedNamespace(t *testing.T) {
 // Keep native/big endian and wildcard matching covered on both Linux targets.
 func TestRealmAdmissionGateShape(t *testing.T) {
 	c := v1.EngineCommand{RunIntent: "running", Services: []*v1.EngineService{{ID: "r", Enabled: true, ListenHost: "::", ListenPort: 8100, AdmissionBlocked: true}}}
-	a := relayAdmissionRules(c)
+	a := relayAdmissionRules(c, nil)
 	if len(a) != 2 || a[1].key != "tcp/[::]:8100" {
 		t.Fatal("admission rule missing")
+	}
+	a = relayAdmissionRules(c, &config.EngineSessionLimits{TCPFlowsPerListener: 4, UDPFlowsPerListener: 2})
+	if len(a) != 4 || a[2].key != "tracked/tcp/[::]:8100" || a[3].key != "limit/tcp/[::]:8100" {
+		t.Fatal("flow-limit or untracked guard missing")
+	}
+	expressions := a[3].exprs
+	limiter, ok := expressions[len(expressions)-2].(*expr.Connlimit)
+	if !ok || limiter.Count != 4 || limiter.Flags != expr.NFT_CONNLIMIT_F_INV {
+		t.Fatal("expected ct count over limit before drop")
 	}
 }

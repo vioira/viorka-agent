@@ -26,6 +26,8 @@ const markerChain = "viorka_agent_counters_v1"
 
 const counterPrefix = "viorka-meter-v1:"
 
+var serviceCounterRules = make(chan struct{}, 1)
+
 type directionCount struct {
 	epoch [16]byte
 	bytes uint64
@@ -96,8 +98,10 @@ func readDirection(conn *nftables.Conn, desired map[[32]byte]serviceListener, ex
 			return nil, errors.New("service byte counter is missing")
 		}
 		if _, ok := desired[key]; !ok {
-			if err := conn.DelRule(rule); err != nil {
-				return nil, err
+			if conn != nil {
+				if err := conn.DelRule(rule); err != nil {
+					return nil, err
+				}
 			}
 			continue
 		}
@@ -125,6 +129,27 @@ func startCounterPair(conn *nftables.Conn, chains [2]*nftables.Chain, listener s
 }
 
 func updateServiceCounters(ctx context.Context, listeners []serviceListener) error {
+	return reconcileCounterRules(ctx, func() error { return serviceCounters(ctx, listeners, true) })
+}
+
+func reconcileCounterRules(ctx context.Context, update func() error) error {
+	select {
+	case serviceCounterRules <- struct{}{}:
+		defer func() { <-serviceCounterRules }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return update()
+}
+
+func readServiceCounters(ctx context.Context, listeners []serviceListener) error {
+	if len(listeners) == 0 {
+		return nil
+	}
+	return serviceCounters(ctx, listeners, false)
+}
+
+func serviceCounters(ctx context.Context, listeners []serviceListener, reconcile bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -145,6 +170,9 @@ func updateServiceCounters(ctx context.Context, listeners []serviceListener) err
 	if create {
 		if len(listeners) == 0 {
 			return nil
+		}
+		if !reconcile {
+			return err
 		}
 		table = conn.CreateTable(&nftables.Table{Name: serviceTable, Family: nftables.TableFamilyINet})
 		conn.AddChain(&nftables.Chain{Name: markerChain, Table: table})
@@ -180,7 +208,11 @@ func updateServiceCounters(ctx context.Context, listeners []serviceListener) err
 			}
 		}
 		chains[i] = chain
-		directions[i], err = readDirection(conn, desired, rules)
+		var ruleWriter *nftables.Conn
+		if reconcile {
+			ruleWriter = conn
+		}
+		directions[i], err = readDirection(ruleWriter, desired, rules)
 		if err != nil {
 			return err
 		}
@@ -190,6 +222,9 @@ func updateServiceCounters(ctx context.Context, listeners []serviceListener) err
 	for key, l := range desired {
 		in, out := directions[0][key], directions[1][key]
 		if in.rule == nil || out.rule == nil || in.epoch != out.epoch {
+			if !reconcile {
+				continue
+			}
 			epoch, err := startCounterPair(conn, chains, l, key, [2]directionCount{in, out})
 			if err != nil {
 				return err
@@ -201,11 +236,16 @@ func updateServiceCounters(ctx context.Context, listeners []serviceListener) err
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := conn.Flush(); err != nil {
-		return err
+	if reconcile {
+		if err := conn.Flush(); err != nil {
+			return err
+		}
 	}
 	for key, l := range desired {
 		in, out := directions[0][key], directions[1][key]
+		if !reconcile && (in.rule == nil || out.rule == nil || in.epoch != out.epoch) {
+			continue
+		}
 		if in.bytes > math.MaxInt64 || out.bytes > math.MaxInt64-in.bytes {
 			continue
 		}

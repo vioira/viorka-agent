@@ -8,13 +8,10 @@ import (
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
-// TCPProbe supplies local timing and targets for Panels without managed settings.
+// TCPProbe supplies a local timeout and targets for Panels without managed settings.
 type TCPProbe struct {
-	Targets []string `json:"targets"`
-	// Deprecated: timing is fixed at 20s / 120s; accepted for existing local config.
-	IntervalSeconds uint64 `json:"interval_seconds"`
-	TimeoutMS       uint64 `json:"timeout_ms"`
-	WindowSeconds   uint64 `json:"window_seconds"`
+	Targets   []string `json:"targets"`
+	TimeoutMS uint64   `json:"timeout_ms"`
 }
 
 func (p TCPProbe) Validate() error {

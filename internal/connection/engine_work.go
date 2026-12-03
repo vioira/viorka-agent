@@ -12,11 +12,15 @@ type engineResult struct {
 	err   error
 }
 
-// One run owns at most one executor, even while no management socket exists.
-// Only a session that received this exact dispatch may forward its result.
+// One run owns at most one task or endpoint backup, even across reconnects.
+// Only a session that received this exact dispatch may forward a task result.
 type engineWork struct {
 	dispatch v1.TaskDispatch
 	result   chan engineResult
+}
+
+func nodeTask(operation string) bool {
+	return operation == "node.inspect" || operation == "traffic.calibrate"
 }
 
 func startEngineWork(ctx context.Context, d v1.TaskDispatch, execute func(context.Context, v1.TaskDispatch) (v1.TaskReply, error)) *engineWork {

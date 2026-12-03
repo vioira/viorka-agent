@@ -40,9 +40,9 @@ func TestTelemetryWindowOwnershipAndLimit(t *testing.T) {
 	if size > telemetryBufferBytes || count > 512 || w.droppedLimit == 0 {
 		t.Fatal("unbounded queue", size, count)
 	}
-	firstSequence := w.pending[0].sequence
+	firstSequence := w.pending.at(0).sequence
 	f := w.take()
-	if f == nil || w.take() != nil || len(w.pending) == 0 {
+	if f == nil || w.take() != nil || w.pending.len() == 0 {
 		t.Fatal("bounded flight ownership")
 	}
 	b.Fast[0].Sequence = 601
@@ -59,7 +59,7 @@ func TestTelemetryWindowOwnershipAndLimit(t *testing.T) {
 	if !w.complete(f, false) || w.release(f) || f.samples != nil {
 		t.Fatal("completion ownership")
 	}
-	if w.pending[0].sequence != unconfirmed {
+	if w.pending.at(0).sequence != unconfirmed {
 		t.Fatal("retry not oldest first")
 	}
 }
@@ -77,7 +77,7 @@ func TestTelemetryWindowFramesRoundTrip(t *testing.T) {
 	}
 	count, batches := 0, 0
 	var previous uint64
-	for len(w.pending) > 0 {
+	for w.pending.len() > 0 {
 		f := w.take()
 		body, err := encodeTelemetryWindow(f.samples, b.NodeID, b.RunID, "http-batch")
 		if err != nil || len(body) > telemetryBatchBytes {
@@ -113,6 +113,7 @@ func TestTelemetryWindowByteBoundAndOversizedFrame(t *testing.T) {
 	for len(b.Fast[0].Interfaces) < 64 {
 		c := *base
 		c.Name = fmt.Sprintf("eth%03d", len(b.Fast[0].Interfaces))
+		c.Ifindex += uint64(len(b.Fast[0].Interfaces))
 		b.Fast[0].Interfaces = append(b.Fast[0].Interfaces, &c)
 	}
 	for i := 1; i <= 300; i++ {
@@ -121,7 +122,7 @@ func TestTelemetryWindowByteBoundAndOversizedFrame(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if w.bytes > telemetryBufferBytes || w.droppedLimit == 0 || len(w.pending) >= 300 {
+	if w.pending.bytes > telemetryBufferBytes || w.droppedLimit == 0 || w.pending.len() >= 300 {
 		t.Fatal("byte bound not enforced")
 	}
 	f := w.take()

@@ -149,6 +149,12 @@ func validFull(f *TelemetryFull) bool {
 	if !validServiceActivity(f.ServiceActivity) || !validUserTraffic(f.UserTraffic) {
 		return false
 	}
+	if f.UserTrafficOnly {
+		return len(f.UserTraffic) > 0 && len(f.Errors) == 0 && f.ElapsedSeconds == 0 &&
+			!anyNumbers(f.Load1, f.Load5, f.Load15) && !anyCounters(f.Processes, f.DiskTotal, f.DiskUsed, f.DiskAvailable) &&
+			f.DiskIo == nil && f.OSID == "" && f.OSName == "" && f.OSVersion == "" &&
+			f.TcpProbes == nil && f.Resources == nil && len(f.ServiceActivity) == 0
+	}
 	unsupported := slices.Contains(f.Errors, "unsupported_platform")
 	failed := func(code string) bool { return unsupported || slices.Contains(f.Errors, code) }
 	if failed("load_unavailable") {

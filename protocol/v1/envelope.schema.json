@@ -68,7 +68,7 @@
           "items": {
             "type": "string"
           },
-          "maxItems": 32,
+          "maxItems": 40,
           "description": "engine.certificate.v1 declares support for certificate.sync, certificate.inspect and versioned panel certificates."
         },
         "os": {
@@ -1321,6 +1321,11 @@
           },
           "maxItems": 96
         },
+        "user_traffic_only": {
+          "type": "boolean",
+          "const": true,
+          "description": "A user counter observation on the full sequence. Excludes host observations."
+        },
         "user_traffic": {
           "type": "array",
           "maxItems": 96,
@@ -1433,6 +1438,14 @@
             "$ref": "#/$defs/TelemetryDailyTraffic"
           },
           "maxItems": 16
+        },
+        "history": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TelemetryHistoryBucket"
+          },
+          "minItems": 1,
+          "maxItems": 16
         }
       },
       "required": [
@@ -1464,6 +1477,11 @@
               "minItems": 1
             }
           }
+        },
+        {
+          "required": [
+            "history"
+          ]
         }
       ]
     },
@@ -1714,6 +1732,10 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "websocket_only": {
+          "type": "boolean",
+          "description": "Requires node.telemetry.wss.v1. Normal and realtime reports share the management connection."
+        },
         "session_generation": {
           "type": "string",
           "minLength": 1,
@@ -1752,6 +1774,9 @@
           "description": "Enables engine.service.activity.v1 for this telemetry session."
         },
         "user_traffic": {
+          "type": "boolean"
+        },
+        "history_replay": {
           "type": "boolean"
         }
       },
@@ -5031,6 +5056,151 @@
             }
           }
         }
+      ]
+    },
+    "TelemetryHistoryBucket": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "start": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775
+        },
+        "first_sampled_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "last_sampled_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "fast_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1024
+        },
+        "full_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1024
+        },
+        "quality": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 7
+        },
+        "metrics": {
+          "$ref": "#/$defs/TelemetryHistoryMetrics"
+        }
+      },
+      "required": [
+        "start",
+        "first_sampled_at",
+        "last_sampled_at",
+        "fast_count",
+        "full_count",
+        "quality",
+        "metrics"
+      ]
+    },
+    "TelemetryHistoryMetrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cpu": {
+          "$ref": "#/$defs/TelemetryHistoryStat"
+        },
+        "ram_used": {
+          "$ref": "#/$defs/TelemetryHistoryStat"
+        },
+        "swap_used": {
+          "$ref": "#/$defs/TelemetryHistoryStat"
+        },
+        "net_in_speed": {
+          "$ref": "#/$defs/TelemetryHistoryStat"
+        },
+        "net_out_speed": {
+          "$ref": "#/$defs/TelemetryHistoryStat"
+        },
+        "tcp_count": {
+          "$ref": "#/$defs/TelemetryHistoryStat"
+        },
+        "udp_count": {
+          "$ref": "#/$defs/TelemetryHistoryStat"
+        },
+        "process_count": {
+          "$ref": "#/$defs/TelemetryHistoryStat"
+        },
+        "load_1": {
+          "$ref": "#/$defs/TelemetryHistoryStat"
+        },
+        "load_5": {
+          "$ref": "#/$defs/TelemetryHistoryStat"
+        },
+        "load_15": {
+          "$ref": "#/$defs/TelemetryHistoryStat"
+        },
+        "disk_read_speed": {
+          "$ref": "#/$defs/TelemetryHistoryStat"
+        },
+        "disk_write_speed": {
+          "$ref": "#/$defs/TelemetryHistoryStat"
+        },
+        "disk_read_iops": {
+          "$ref": "#/$defs/TelemetryHistoryStat"
+        },
+        "disk_write_iops": {
+          "$ref": "#/$defs/TelemetryHistoryStat"
+        },
+        "disk_await": {
+          "$ref": "#/$defs/TelemetryHistoryStat"
+        },
+        "disk_util": {
+          "$ref": "#/$defs/TelemetryHistoryStat"
+        },
+        "ram_percent": {
+          "$ref": "#/$defs/TelemetryHistoryStat"
+        },
+        "swap_percent": {
+          "$ref": "#/$defs/TelemetryHistoryStat"
+        },
+        "disk_percent": {
+          "$ref": "#/$defs/TelemetryHistoryStat"
+        }
+      },
+      "required": []
+    },
+    "TelemetryHistoryStat": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1024
+        },
+        "min": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1e+20
+        },
+        "max": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1e+20
+        },
+        "mean": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1e+20
+        }
+      },
+      "required": [
+        "count",
+        "min",
+        "max",
+        "mean"
       ]
     }
   }

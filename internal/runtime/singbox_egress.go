@@ -115,7 +115,7 @@ func singboxSharedEgress(c v1.EngineCommand, users map[string][]singboxGrant) ma
 	if len(tcpInbounds) > 0 {
 		rules = append(rules, map[string]any{"inbound": tcpInbounds, "network": "udp", "action": "reject"})
 	}
-	if len(tags) > 0 && (c.Routing == nil || c.Routing.Sniff) {
+	if len(tags) > 0 && c.Routing != nil && c.Routing.Sniff {
 		rules = append(rules, map[string]any{"inbound": tags, "action": "sniff", "timeout": "300ms"})
 	}
 	final := "direct"

@@ -29,15 +29,7 @@ func singboxFixture(t *testing.T) (*Managed, string, v1.EngineCommand) {
 	}
 	m.run = func(context.Context, string, ...string) error { return nil }
 	c := renderCommand(t, "sing-box")
-	legacy := strings.Replace(string(m.unit(c.Name, dir)), "run -C "+filepath.Join(dir, "conf.d"), "run -c "+filepath.Join(dir, "config.json"), 1)
-	if err := os.WriteFile(filepath.Join(m.units, "viorka-engine-sing-box.service"), []byte(legacy), 0644); err != nil {
-		t.Fatal(err)
-	}
-	data, err := Render(c)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "config.json"), data, 0600); err != nil {
+	if err := os.WriteFile(m.unitPath(c.Name), m.unit(c.Name, dir), 0644); err != nil {
 		t.Fatal(err)
 	}
 	return m, dir, c
@@ -72,8 +64,16 @@ func TestSingboxFiles(t *testing.T) {
 	if err := json.Unmarshal(files["00-egress.json"], &egress); err != nil {
 		t.Fatal(err)
 	}
-	if egress.Route.Final != "sb-egress-direct" || len(egress.Route.Rules) != 1 || len(egress.Route.Rules[0].Inbound) != 2 {
+	if egress.Route.Final != "sb-egress-direct" || len(egress.Route.Rules) != 0 {
 		t.Fatal(egress)
+	}
+	c.Routing = &v1.EngineRouting{Final: "direct", Sniff: true}
+	explicit, err := renderSingboxFiles(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(explicit["00-egress.json"], &egress); err != nil || len(egress.Route.Rules) != 1 || len(egress.Route.Rules[0].Inbound) != 2 {
+		t.Fatal("explicit sniff rule missing", egress, err)
 	}
 	if strings.Contains(string(files["01-service.json"]), "reality-2") {
 		t.Fatal("mixed services")
@@ -92,22 +92,20 @@ func TestSingboxFiles(t *testing.T) {
 	}
 }
 
-func TestSingboxMigrationAndRollback(t *testing.T) {
+func TestSingboxInitialGenerationAndRollback(t *testing.T) {
 	m, dir, c := singboxFixture(t)
 	unitPath := filepath.Join(m.units, "viorka-engine-sing-box.service")
 	oldUnit, _ := os.ReadFile(unitPath)
 	checked := false
 	m.run = func(_ context.Context, path string, args ...string) error {
-		if path != systemctl() {
-			if len(args) != 3 || args[0] != "check" || args[1] != "-C" {
-				t.Fatal(args)
-			}
-			entries, err := os.ReadDir(args[2])
-			if err != nil || len(entries) != 3 {
-				t.Fatalf("stage %v %v", entries, err)
-			}
-			checked = true
+		if path == systemctl() || len(args) != 3 || args[0] != "check" || args[1] != "-C" {
+			t.Fatal(path, args)
 		}
+		entries, err := os.ReadDir(args[2])
+		if err != nil || len(entries) != 3 {
+			t.Fatalf("stage %v %v", entries, err)
+		}
+		checked = true
 		return nil
 	}
 	rollback, cleanup, code := m.prepareConfig(context.Background(), dir, c)
@@ -132,12 +130,27 @@ func TestSingboxMigrationAndRollback(t *testing.T) {
 	if string(unit) != string(oldUnit) {
 		t.Fatal("unit not restored")
 	}
-	if activeConfig(dir, c.Name) != filepath.Join(dir, "config.json") {
-		t.Fatal("legacy config not restored")
+	if _, err := os.Lstat(activeConfig(dir, c.Name)); !os.IsNotExist(err) {
+		t.Fatal("initial selection was not rolled back", err)
 	}
 	entries, _ := filepath.Glob(filepath.Join(dir, ".conf-*"))
 	if len(entries) != 0 {
 		t.Fatal(entries)
+	}
+}
+
+func TestSingboxLegacySingleFileUnitIsRejected(t *testing.T) {
+	m, dir, c := singboxFixture(t)
+	path := m.unitPath(c.Name)
+	old := strings.Replace(string(m.unit(c.Name, dir)), "run -C "+filepath.Join(dir, "conf.d"), "run -c "+filepath.Join(dir, "config.json"), 1)
+	if err := os.WriteFile(path, []byte(old), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, code := m.prepareConfig(t.Context(), dir, c); code != "engine_external" {
+		t.Fatal(code)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != old {
+		t.Fatal("legacy unit changed", err)
 	}
 }
 
@@ -270,10 +283,19 @@ func TestSingboxRejectsUnmanagedDirectoryAndEscapingLink(t *testing.T) {
 	}
 }
 
-func TestSingboxFailedApplyRestoresLegacy(t *testing.T) {
+func TestSingboxFailedApplyRestoresPriorGeneration(t *testing.T) {
 	m, dir, c := singboxFixture(t)
 	c.Services = nil
 	c.RunIntent = "stopped"
+	_, cleanup, code := m.prepareConfig(t.Context(), dir, c)
+	if code != "" {
+		t.Fatal(code)
+	}
+	cleanup()
+	previous, err := singboxGeneration(dir)
+	if err != nil || previous == "" {
+		t.Fatal(previous, err)
+	}
 	old := managedState{EngineID: "engine", Command: c, Installed: true}
 	if err := m.save(context.Background(), c.Name, old); err != nil {
 		t.Fatal(err)
@@ -293,8 +315,8 @@ func TestSingboxFailedApplyRestoresLegacy(t *testing.T) {
 	if err != nil || r.ErrorCode != "engine_start_failed" {
 		t.Fatalf("%+v %v", r, err)
 	}
-	if activeConfig(dir, c.Name) != filepath.Join(dir, "config.json") {
-		t.Fatal("legacy config not restored")
+	if current, err := singboxGeneration(dir); err != nil || current != previous {
+		t.Fatal("prior configuration not restored", current, err)
 	}
 	state, err := m.state(c.Name)
 	if err != nil || state.Command.Revision != old.Command.Revision {
@@ -331,20 +353,30 @@ func TestSingboxSuccessfulReplacementCleansOldGeneration(t *testing.T) {
 	}
 }
 
-func TestSingboxReloadRollbackFailureReported(t *testing.T) {
-	m, _, c := singboxFixture(t)
+func TestSingboxUnsafeRollbackSelectionReported(t *testing.T) {
+	m, dir, c := singboxFixture(t)
 	c.Services = nil
 	c.RunIntent = "stopped"
 	old := managedState{EngineID: "engine", Command: c, Installed: true}
 	m.run = func(_ context.Context, path string, args ...string) error {
-		if path == systemctl() && args[0] == "daemon-reload" {
-			return errors.New("reload failed")
+		if path == systemctl() && args[0] == "stop" {
+			config := activeConfig(dir, c.Name)
+			if err := os.Remove(config); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(config, 0700); err != nil {
+				t.Fatal(err)
+			}
+			return errors.New("stop failed")
 		}
 		return nil
 	}
 	result, err := m.apply(context.Background(), "engine", c, old, v1.EngineResult{Status: "stopped"})
 	if err != nil || result.ErrorCode != "engine_rollback_failed" || result.Status != "degraded" {
 		t.Fatalf("%+v %v", result, err)
+	}
+	if info, err := os.Lstat(activeConfig(dir, c.Name)); err != nil || !info.IsDir() {
+		t.Fatal("foreign configuration path changed", err)
 	}
 }
 

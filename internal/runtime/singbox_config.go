@@ -48,9 +48,7 @@ func renderSingboxFilesWithUsers(c v1.EngineCommand, grants []singboxGrant) (map
 
 func activeConfig(dir, name string) string {
 	if name == "sing-box" {
-		if _, err := os.Lstat(filepath.Join(dir, "conf.d")); !os.IsNotExist(err) {
-			return filepath.Join(dir, "conf.d")
-		}
+		return filepath.Join(dir, "conf.d")
 	}
 	return filepath.Join(dir, configName(name))
 }
@@ -87,6 +85,9 @@ func syncEngineDir(dir string) error {
 }
 
 func switchSingbox(dir, generation string) error {
+	if _, err := singboxGeneration(dir); err != nil {
+		return err
+	}
 	if generation == "" {
 		if err := os.Remove(filepath.Join(dir, "conf.d")); err != nil && !os.IsNotExist(err) {
 			return err
@@ -195,7 +196,7 @@ func (m *Managed) writeSingboxStage(ctx context.Context, dir, stage string, c v1
 	if err := syncEngineDir(dir); err != nil {
 		return err
 	}
-	if err := m.validate(ctx, dir, c, stage); err != nil {
+	if err := m.validate(ctx, dir, c, stage, nil); err != nil {
 		return fmt.Errorf("%w: %w", errSingboxInvalidConfig, err)
 	}
 	return nil
@@ -213,10 +214,9 @@ func (m *Managed) prepareConfig(ctx context.Context, dir string, c v1.EngineComm
 	if err != nil {
 		return nil, nil, "engine_io_failed"
 	}
-	unitPath := m.unitPath(c.Name)
-	oldUnit, err := os.ReadFile(unitPath)
-	if err != nil || !m.ownsUnit(oldUnit) {
-		return nil, nil, "engine_io_failed"
+	unit, err := os.ReadFile(m.unitPath(c.Name))
+	if err != nil || !bytes.Equal(unit, m.unit(c.Name, dir)) {
+		return nil, nil, "engine_external"
 	}
 	stage, err := os.MkdirTemp(dir, ".conf-")
 	if err != nil {
@@ -243,26 +243,13 @@ func (m *Managed) prepareConfig(ctx context.Context, dir string, c v1.EngineComm
 		}
 		return nil, cleanup, "engine_io_failed"
 	}
-	rollback := func(recovery context.Context) error {
-		if err := switchSingbox(dir, previous); err != nil {
-			return err
-		}
-		if err := atomicEngineFile(unitPath, oldUnit, m.unitMode()); err != nil {
-			return err
-		}
-		return m.ctl(recovery, c.Name, "daemon-reload")
+	rollback := func(context.Context) error {
+		return switchSingbox(dir, previous)
 	}
 	if err := checkpoint(ctx, "apply_config"); err != nil {
 		return nil, cleanup, "engine_io_failed"
 	}
-	err = switchSingbox(dir, next)
-	if err == nil {
-		err = atomicEngineFile(unitPath, m.unit(c.Name, dir), m.unitMode())
-	}
-	if err == nil {
-		err = m.ctl(ctx, c.Name, "daemon-reload")
-	}
-	if err != nil {
+	if err = switchSingbox(dir, next); err != nil {
 		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 		if rollback(recovery) != nil {

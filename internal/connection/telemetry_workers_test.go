@@ -7,6 +7,7 @@ import (
 	"github.com/vioira/viorka-agent/internal/collector"
 	"github.com/vioira/viorka-agent/internal/config"
 	"github.com/vioira/viorka-agent/internal/state"
+	v1 "github.com/vioira/viorka-agent/protocol/v1"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -88,7 +89,7 @@ func TestTelemetryWorkersIsolationAndFinalSave(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if len(window.pending) != 3 {
+	if window.pending.len() != 3 {
 		t.Fatal("fast observations lost")
 	}
 	for _, kind := range []int{1, 2, 3} {
@@ -160,7 +161,7 @@ func TestTelemetrySourcesPreserveCorruptTraffic(t *testing.T) {
 	if err = os.WriteFile(path, original, 0600); err != nil {
 		t.Fatal(err)
 	}
-	sources, err := newTelemetrySources(config.Local{}, store, state.Identity{PanelURL: "https://panel.test", NodeID: "node-test"}, nil, func() bool { return false }, func() bool { return false }, func() bool { return false }, func() bool { return false }, func() bool { return false }, collector.NewPublicIPs())
+	sources, err := newTelemetrySources(config.Local{}, store, state.Identity{PanelURL: "https://panel.test", NodeID: "node-test"}, nil, func() bool { return false }, func() bool { return false }, func() bool { return false }, func() bool { return false }, func() bool { return false }, collector.NewPublicIPs(), nil)
 	if err != nil {
 		t.Fatal("corrupt traffic disabled all collection", err)
 	}
@@ -182,6 +183,47 @@ func TestTelemetrySourcesPreserveCorruptTraffic(t *testing.T) {
 	}
 	if !bytes.Equal(original, actual) {
 		t.Fatal("corrupt ledger overwritten")
+	}
+}
+
+func TestEngineProfileOnlySuppressesInheritedProbeTargets(t *testing.T) {
+	store, err := state.Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	id := state.Identity{PanelURL: "https://panel.example", NodeID: "node"}
+	off := func() bool { return false }
+	global := &v1.TelemetryTCPProbeSettings{UseGlobal: true, Targets: []string{"example.com:443"}}
+	custom := &v1.TelemetryTCPProbeSettings{Targets: []string{"icmp:example.com"}}
+	local := &config.TCPProbe{TimeoutMS: 1000, Targets: []string{"example.org:443"}}
+	for _, tt := range []struct {
+		name string
+		cfg  config.Local
+		on   bool
+	}{
+		{"generic inherits", config.Local{}, true},
+		{"profile defaults to idle", config.Local{Engine: "realm"}, false},
+		{"profile preserves local targets", config.Local{Engine: "realm", TCPProbe: local}, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			sources, err := newTelemetrySources(tt.cfg, store, id, nil, off, off, off, off, off, collector.NewPublicIPs(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sources.configureProbe(global)
+			if sources.probeEnabled() != tt.on {
+				t.Fatal("unexpected inherited probe activation")
+			}
+			sources.configureProbe(custom)
+			if !sources.probeEnabled() {
+				t.Fatal("explicit per-node probe was ignored")
+			}
+			sources.configureProbe(&v1.TelemetryTCPProbeSettings{Targets: []string{}})
+			if sources.probeEnabled() {
+				t.Fatal("explicit per-node disable was ignored")
+			}
+		})
 	}
 }
 

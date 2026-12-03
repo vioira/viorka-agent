@@ -44,6 +44,36 @@ func TestManagedPeerSnapshot(t *testing.T) {
 	}
 }
 
+func TestServiceListenerCacheRefreshesAppliedRevision(t *testing.T) {
+	m := NewManaged()
+	m.root = t.TempDir()
+	if err := os.Mkdir(filepath.Join(m.root, "realm"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cmd := renderCommand(t, "realm")
+	state := managedState{EngineID: "engine-a", Command: cmd, Installed: true}
+	if err := m.save(t.Context(), "realm", state); err != nil {
+		t.Fatal(err)
+	}
+	first, err := m.serviceListeners()
+	if err != nil || len(first) != 1 || first[0].sample.Revision != state.Command.Revision {
+		t.Fatal(first, err)
+	}
+	first[0].sample.Peers = []string{"192.0.2.5"}
+	unchanged, err := m.serviceListeners()
+	if err != nil || len(unchanged) != 1 || len(unchanged[0].sample.Peers) != 0 {
+		t.Fatal(unchanged, err)
+	}
+	state.Command.Revision++
+	if err := m.save(t.Context(), "realm", state); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := m.serviceListeners()
+	if err != nil || len(updated) != 1 || updated[0].sample.Revision != state.Command.Revision {
+		t.Fatal(updated, err)
+	}
+}
+
 // The caller must set up a disposable network namespace and bring loopback up.
 // Guard against touching the host netfilter table in ordinary test runs.
 func TestServiceCountersInPrivateNetwork(t *testing.T) {
@@ -105,7 +135,7 @@ func TestServiceCountersInPrivateNetwork(t *testing.T) {
 	}
 	peer.Close()
 	conn.Close()
-	if err := updateServiceCounters(ctx, listeners); err != nil {
+	if err := readServiceCounters(ctx, listeners); err != nil {
 		t.Fatal(err)
 	}
 	if sample.CounterEpoch != epoch || sample.Bytes == nil || *sample.Bytes <= 15 {
@@ -121,6 +151,10 @@ func TestServiceCountersInPrivateNetwork(t *testing.T) {
 	nf.FlushChain(&nftables.Chain{Name: "service_input", Table: table})
 	if err := nf.Flush(); err != nil {
 		t.Fatal(err)
+	}
+	sample.Bytes, sample.CounterEpoch = nil, ""
+	if err := readServiceCounters(ctx, listeners); err != nil || sample.Bytes != nil || sample.CounterEpoch != "" {
+		t.Fatalf("read-only sampling created a counter: %+v, %v", sample, err)
 	}
 	if err := updateServiceCounters(ctx, listeners); err != nil {
 		t.Fatal(err)

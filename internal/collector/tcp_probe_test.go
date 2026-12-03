@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/vioira/viorka-agent/internal/config"
 	"log/slog"
 	"net"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/vioira/viorka-agent/internal/config"
+	"github.com/vioira/viorka-agent/internal/network"
 )
 
 func probeForTest() *TCPProbes {
@@ -20,6 +22,40 @@ func probeForTest() *TCPProbes {
 		return []net.IPAddr{{IP: net.ParseIP("1.1.1.1")}}, nil
 	}
 	return p
+}
+
+func TestBudgetedTCPProbeKeepsPartialObservations(t *testing.T) {
+	p := NewTCPProbes(&config.TCPProbe{Targets: []string{"one.example:443", "two.example:443"}, TimeoutMS: 1000}, nil).WithBudget(network.NewProbeBudget(1))
+	p.lookup = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		if host == "two.example" {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return []net.IPAddr{{IP: net.ParseIP("1.1.1.1")}}, nil
+	}
+	p.dial = func(context.Context, string, string) (net.Conn, error) {
+		local, peer := net.Pipe()
+		peer.Close()
+		return local, nil
+	}
+	at := time.Now()
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	batch, err := p.Sample(ctx, at)
+	if !errors.Is(err, context.DeadlineExceeded) || batch == nil || len(batch.Targets) != 1 || batch.Targets[0].Target != "one.example:443" || batch.Targets[0].Loss != 0 {
+		t.Fatalf("incomplete round changed observations: %+v %v", batch, err)
+	}
+	var first string
+	p.lookup = func(_ context.Context, host string) ([]net.IPAddr, error) {
+		if first == "" {
+			first = host
+		}
+		return []net.IPAddr{{IP: net.ParseIP("1.1.1.1")}}, nil
+	}
+	batch, err = p.Sample(t.Context(), at.Add(TCPProbeInterval))
+	if err != nil || batch == nil || len(batch.Targets) != 2 || first != "two.example" {
+		t.Fatalf("next round did not prioritize skipped targets: %+v %s %v", batch, first, err)
+	}
 }
 func TestTCPProbeConnectionAndWindow(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -110,8 +146,7 @@ func TestTCPProbeMedianCapacityAndTargetChange(t *testing.T) {
 	if batch.Targets[0].Ping != 30 || batch.Targets[0].Loss != 16 || calls != 6 {
 		t.Fatal("spike/integer loss", batch.Targets[0], calls)
 	}
-	// Fixed timing ignores old local overrides, and count never exceeds six.
-	p.settings.WindowSeconds = 3600
+	// The fixed window never retains more than six samples.
 	for i := 6; i < 200; i++ {
 		clock = at.Add(time.Duration(i) * 20 * time.Second)
 		p.Sample(context.Background(), clock)
@@ -221,12 +256,12 @@ func TestTCPProbeDiagnostics(t *testing.T) {
 					return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}}, nil
 				}
 			}
-			p.measure(ctx, "example.com:443")
+			p.measure(ctx, "example.com:443", 1000)
 			if output.Len() != 0 {
 				t.Fatal("probe logged at info level")
 			}
 			level.Set(slog.LevelDebug)
-			p.measure(ctx, "example.com:443")
+			p.measure(ctx, "example.com:443", 1000)
 			var record map[string]any
 			if err := json.Unmarshal(output.Bytes(), &record); err != nil {
 				t.Fatal(err)

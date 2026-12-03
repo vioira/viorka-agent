@@ -41,37 +41,49 @@ var ErrIdentityRejected = errors.New("agent identity rejected; contact administr
 // Private management WSS close code defined by Panel api/agent/v1.
 const agentStopping = websocket.StatusCode(4001)
 
+const (
+	incomingQueueDepth = 8
+	incomingQueueBytes = 2 * v1.MaxCertificateDispatchBytes
+)
+
+type incomingMessage struct {
+	envelope v1.Envelope
+	bytes    int64
+}
+
 type Client struct {
-	engineWork            *engineWork
-	cpuCores              cpuCoreSample
-	activeOrigin          atomic.Pointer[string]
-	activeSocket          atomic.Pointer[websocket.Conn]
-	dailyReadFailed       bool // owned by the telemetry sender
-	userTrafficSupported  atomic.Bool
-	activitySupported     atomic.Bool
-	resourcesSupported    atomic.Bool
-	slowUptimeSupported   atomic.Bool
-	dailyTrafficSupported atomic.Bool
-	dailyPending          func() ([]*v1.TelemetryDailyTraffic, error)
-	dailyAck              func([]*v1.TelemetryDailyTrafficAck)
-	icmpProbeSupported    atomic.Bool
-	tcpProbeSupported     atomic.Bool
-	trafficCalibrate      func(context.Context, string, v1.TrafficCalibration, time.Time) (*v1.TrafficCalibration, error)
-	lifecycleLogger       *slog.Logger
-	logger                *slog.Logger
-	logLevel              *slog.LevelVar
-	telemetrySource       func() (telemetrySources, error)
-	telemetryEnabled      bool // local telemetry control
-	telemetry             *telemetryRunner
-	telemetryBridge       telemetryWSS
-	sessions              sessionCoordinator
-	cfg                   config.Local
-	http                  *http.Client
-	store                 *state.Store
-	inventory             func(context.Context, time.Duration) v1.NodeInventory
-	runCtx                context.Context
-	assets                *assetSampling
-	addresses             *collector.PublicIPs
+	engineWork             *engineWork
+	cpuCores               cpuCoreSample
+	activeOrigin           atomic.Pointer[string]
+	activeSocket           atomic.Pointer[websocket.Conn]
+	dailyReadFailed        bool // owned by the telemetry sender
+	userTrafficSupported   atomic.Bool
+	activitySupported      atomic.Bool
+	resourcesSupported     atomic.Bool
+	slowUptimeSupported    atomic.Bool
+	historyReplaySupported atomic.Bool
+	dailyTrafficSupported  atomic.Bool
+	dailyPending           func() ([]*v1.TelemetryDailyTraffic, error)
+	dailyAck               func([]*v1.TelemetryDailyTrafficAck)
+	icmpProbeSupported     atomic.Bool
+	tcpProbeSupported      atomic.Bool
+	trafficCalibrate       func(context.Context, string, v1.TrafficCalibration, time.Time) (*v1.TrafficCalibration, error)
+	lifecycleLogger        *slog.Logger
+	logger                 *slog.Logger
+	logLevel               *slog.LevelVar
+	telemetrySource        func() (telemetrySources, error)
+	telemetryEnabled       bool // local telemetry control
+	telemetry              *telemetryRunner
+	telemetryBridge        telemetryWSS
+	sessions               sessionCoordinator
+	cfg                    config.Local
+	http                   *http.Client
+	store                  *state.Store
+	inventory              func(context.Context, time.Duration) v1.NodeInventory
+	runCtx                 context.Context
+	assets                 *assetSampling
+	addresses              *collector.PublicIPs
+	probeBudget            *network.ProbeBudget
 }
 
 func New(cfg config.Local, s *state.Store) (*Client, error) {
@@ -105,8 +117,12 @@ func New(cfg config.Local, s *state.Store) (*Client, error) {
 	}
 	level := new(slog.LevelVar)
 	level.Set(parseLogLevel(cfg.LogLevel))
-	addresses := collector.NewPublicIPs(cfg.DNSFallbackServers...)
-	return &Client{addresses: addresses, logger: slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})), logLevel: level, cfg: cfg, telemetryEnabled: cfg.TelemetryV3, http: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, store: s, inventory: collector.NewInventory(addresses).SampleEvery}, nil
+	var probeBudget *network.ProbeBudget
+	if cfg.Engine != "" {
+		probeBudget = network.NewProbeBudget(2)
+	}
+	addresses := collector.NewPublicIPs(cfg.DNSFallbackServers...).WithBudget(probeBudget)
+	return &Client{addresses: addresses, probeBudget: probeBudget, logger: slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})), logLevel: level, cfg: cfg, telemetryEnabled: cfg.TelemetryV3, http: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, store: s, inventory: collector.NewInventory(addresses).SampleEvery}, nil
 }
 func (c *Client) Close() { c.http.CloseIdleConnections() }
 func (c *Client) post(ctx context.Context, path string, v, out any) error {
@@ -222,6 +238,8 @@ func (c *Client) Run(ctx context.Context) (runErr error) {
 		return err
 	}
 	exec.Logger = c.log()
+	exec.EngineProfile = c.cfg.Engine
+	exec.EngineSessionLimits = c.cfg.EngineSessionLimits
 	// Keep socket I/O alive until the graceful close frame is sent. Canceling
 	// an in-flight websocket.Read first would tear down the transport.
 	runCtx, stopSampling := context.WithCancel(context.WithoutCancel(ctx))
@@ -282,8 +300,16 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 	if err != nil {
 		return connectionError("authentication", "", err)
 	}
-	ctx, endSession := context.WithDeadlineCause(ctx, credential.ExpiresAt.Add(-30*time.Second), errSessionRotation)
-	defer endSession()
+	ctx, endSession := context.WithCancelCause(ctx)
+	defer endSession(context.Canceled)
+	sessionTimer := time.AfterFunc(time.Until(credential.ExpiresAt.Add(-30*time.Second)), func() { endSession(errSessionRotation) })
+	defer sessionTimer.Stop()
+	renewal := managementRenewal{credential: credential}
+	defer func() {
+		if renewal.proofID != "" {
+			c.sessions.retire(credential.Generation, nil)
+		}
+	}()
 	sessionCtx := ctx
 	defer func() {
 		if errors.Is(context.Cause(sessionCtx), errSessionRotation) {
@@ -321,6 +347,9 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 	}
 
 	defer conn.CloseNow()
+	// The upgraded connection is no longer pooled. Release any idle sockets
+	// left by HTTPS challenge and session issuance.
+	c.http.CloseIdleConnections()
 	conn.SetReadLimit(v1.MaxMessageBytes)
 	ctx, cancelCause := context.WithCancelCause(ctx)
 	cancel := func() { cancelCause(context.Canceled) }
@@ -337,7 +366,7 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		}
 		return nil
 	}
-	capabilities := []string{"node.inspect", "node.inventory.v1", v1.OriginMigrationCapability, v1.RealityProbeCapability}
+	capabilities := []string{"node.inspect", "node.inventory.v1", v1.OriginMigrationCapability, v1.RealityProbeCapability, v1.SessionRenewalCapability}
 	if runtime.GOOS == "linux" {
 		capabilities = append(capabilities, "node.cpu_cores.v1")
 		if c.telemetryEnabled {
@@ -352,33 +381,55 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 	if canUpdate {
 		capabilities = append(capabilities, v1.AgentUpdateCapability)
 	}
-	relayAdmission := managed.Supported() && managed.SupportsRelayAdmission()
+	managedEnabled := managed.Supported()
+	engineSelected := func(name string) bool { return c.cfg.Engine == "" || c.cfg.Engine == name }
+	relayEnabled := managedEnabled && engineSelected("realm")
+	proxyEnabled := managedEnabled && (engineSelected("sing-box") || engineSelected("xray"))
+	relayAdmission := relayEnabled && managed.SupportsRelayAdmission()
 	if relayAdmission {
 		capabilities = append(capabilities, v1.EngineRelayAdmissionCapability)
 	}
-	singboxUsers := c.telemetryEnabled && managed.SupportsSingboxUsers()
+	singboxUsers := c.telemetryEnabled && managedEnabled && engineSelected("sing-box") && managed.SupportsSingboxUsers()
 	if singboxUsers {
 		capabilities = append(capabilities, v1.EngineSingboxUserCapability)
 	}
-	quicEnabled := managed.Supported() && managed.SupportsQUIC()
+	udpAvailable := managedEnabled && managed.SupportsQUIC()
+	quicEnabled := proxyEnabled && udpAvailable
 	if quicEnabled {
-		capabilities = append(capabilities, v1.Hysteria2Capability, v1.TUICCapability, v1.CertificateCapability, v1.RealmUDPCapability)
-	}
-	if managed.Supported() {
-		if c.telemetryEnabled {
-			capabilities = append(capabilities, v1.EngineServiceActivityCapability, v1.EngineUserCapability)
+		capabilities = append(capabilities, v1.Hysteria2Capability, v1.CertificateCapability)
+		if engineSelected("sing-box") {
+			capabilities = append(capabilities, v1.TUICCapability)
 		}
-		capabilities = append(capabilities,
-			v1.EngineCapability, v1.EngineEndpointsCapability, v1.EngineRecoveryCapability,
-			v1.ShadowsocksOutboundCapability, v1.ShadowsocksInboundCapability,
-			v1.SOCKS5InboundCapability, v1.HTTPInboundCapability, v1.RelayProbeCapability,
-		)
+	}
+	if relayEnabled && udpAvailable {
+		capabilities = append(capabilities, v1.RealmUDPCapability)
+	}
+	if managedEnabled {
+		capabilities = append(capabilities, v1.EngineCapability, v1.EngineEndpointsCapability, v1.EngineRecoveryCapability)
+		if c.cfg.Engine != "" {
+			capabilities = append(capabilities, "engine.profile."+c.cfg.Engine+".v1")
+		}
+		if c.telemetryEnabled {
+			capabilities = append(capabilities, v1.EngineServiceActivityCapability)
+			if engineSelected("xray") {
+				capabilities = append(capabilities, v1.EngineUserCapability)
+			}
+		}
+		if proxyEnabled {
+			capabilities = append(capabilities, v1.ShadowsocksInboundCapability, v1.SOCKS5InboundCapability, v1.HTTPInboundCapability)
+			if engineSelected("sing-box") {
+				capabilities = append(capabilities, v1.ShadowsocksOutboundCapability)
+			}
+		}
+		if relayEnabled {
+			capabilities = append(capabilities, v1.RelayProbeCapability)
+		}
 	}
 	if c.telemetryEnabled {
 		capabilities = append(capabilities, v1.TrafficCapability, v1.DailyTrafficCapability)
 	}
 	if c.telemetryEnabled {
-		capabilities = append(capabilities, v1.TelemetryCapability, v1.TelemetryActivationCapability, v1.SlowUptimeCapability, v1.TCPProbeCapability, v1.TCPProbeSettingsCapability, v1.ExpandedTCPProbeCapability, v1.ICMPProbeCapability)
+		capabilities = append(capabilities, v1.TelemetryCapability, v1.TelemetryActivationCapability, v1.TelemetryWebSocketCapability, v1.TelemetryHistoryCapability, v1.SlowUptimeCapability, v1.TCPProbeCapability, v1.TCPProbeSettingsCapability, v1.ExpandedTCPProbeCapability, v1.ICMPProbeCapability)
 	}
 	if err = send(v1.Message("system.hello", id.NodeID, ID(), v1.Hello{AgentVersion: version.Version, ProtocolVersions: []string{v1.Version}, Capabilities: capabilities, OS: runtime.GOOS, Arch: runtime.GOARCH})); err != nil {
 		return err
@@ -490,11 +541,14 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 	c.activeSocket.Store(conn)
 	defer c.activeSocket.CompareAndSwap(conn, nil)
 	c.lifecycle().Info("Panel connected; session established", "protocol_version", ack.ProtocolVersion, "heartbeat_seconds", ack.HeartbeatSeconds)
-	incoming := make(chan v1.Envelope, 8)
+	incoming := make(chan incomingMessage, incomingQueueDepth)
+	var incomingBytes atomic.Int64
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		defer cancel()
+		window := time.Now()
+		count := 0
 		for {
 			typ, b, err := conn.Read(ctx)
 			if err != nil {
@@ -508,17 +562,27 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 				cancelCause(connectionError("read", "unexpected_message_type", nil))
 				return
 			}
+			if time.Since(window) >= time.Minute {
+				window, count = time.Now(), 0
+			}
+			count++
+			if count > 120 {
+				cancelCause(connectionError("read", "message_rate_exceeded", nil))
+				return
+			}
+			frameBytes := int64(len(b))
+			if len(incoming) == cap(incoming) || incomingBytes.Add(frameBytes) > incomingQueueBytes {
+				cancelCause(connectionError("read", "incoming_queue_full", nil))
+				return
+			}
 			e, err := v1.ParsePanelMessage(b, id.NodeID, certificates)
 			if err != nil {
 				cancelCause(connectionError("read", "invalid_envelope", err))
 				return
 			}
 			select {
-			case incoming <- e:
+			case incoming <- incomingMessage{envelope: e, bytes: frameBytes}:
 			case <-ctx.Done():
-				return
-			default:
-				cancelCause(connectionError("read", "incoming_queue_full", nil))
 				return
 			}
 		}
@@ -545,10 +609,26 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		defer negotiationTimer.Stop()
 	}
 
-	heartbeat := func() error {
-		pingCtx, stop := context.WithTimeout(ctx, 10*time.Second)
-		err := conn.Ping(pingCtx)
-		stop()
+	workCtx, stopWorkers := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	defer func() { stopWorkers(); workers.Wait() }()
+	pingResults := make(chan error, 1)
+	pingPending := false
+	startPing := func() {
+		if pingPending {
+			return
+		}
+		pingPending = true
+		// Ping writes a WebSocket control frame and waits for the reader to
+		// receive Pong. The library serializes frame writes with the app writer.
+		workers.Go(func() {
+			pingCtx, stop := context.WithTimeout(workCtx, 10*time.Second)
+			defer stop()
+			pingResults <- conn.Ping(pingCtx)
+		})
+	}
+	heartbeat := func(err error) error {
+		pingPending = false
 		if err != nil {
 			return connectionError("heartbeat", "", err)
 		}
@@ -559,12 +639,12 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		}
 		return send(v1.Message("node.heartbeat", id.NodeID, ID(), h))
 	}
-	// Probe workers never write the socket or outlive this session.
-	probeCtx, stopProbes := context.WithCancel(ctx)
-	var workers sync.WaitGroup
-	defer func() { stopProbes(); workers.Wait() }()
 	probeResults := make(chan v1.Envelope, 4)
 	activeProbes := 0
+	maxProbes := cap(probeResults)
+	if c.cfg.Engine != "" {
+		maxProbes = 1
+	}
 
 	var updateTick <-chan time.Time
 	var updateTicker *time.Ticker
@@ -581,18 +661,32 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 	// A reconnect can attach a newer attempt to work already in progress.
 	var observedAttempt uint64
 	var waiting *v1.TaskDispatch
-	acceptEngine := func(d v1.TaskDispatch) error {
-		reply := v1.TaskReply{TaskID: d.TaskID, Attempt: *d.Attempt, ResourceID: d.ResourceID, State: "accepted"}
+	endpoints := make(map[string]v1.EngineEndpointBackup, 3)
+	sendTaskAck := func(d v1.TaskDispatch, attempt uint64) error {
+		reply := v1.TaskReply{TaskID: d.TaskID, Attempt: attempt, ResourceID: d.ResourceID, State: "accepted"}
 		msg := v1.Message("task.ack", id.NodeID, ID(), reply)
 		msg.CorrelationID = d.TaskID
-		if err := send(msg); err != nil {
+		return send(msg)
+	}
+	acceptTask := func(d v1.TaskDispatch) error {
+		if err := context.Cause(ctx); err != nil {
 			return err
+		}
+		if !nodeTask(d.Operation) {
+			if err := sendTaskAck(d, *d.Attempt); err != nil {
+				return err
+			}
 		}
 		observedAttempt = *d.Attempt
 		if c.engineWork == nil {
 			execute := exec.ExecuteEngine
-			if d.Operation == v1.CertificateSyncOperation || d.Operation == v1.CertificateInspectOperation {
+			switch d.Operation {
+			case v1.CertificateSyncOperation, v1.CertificateInspectOperation:
 				execute = exec.ExecuteCertificate
+			case "node.inspect", "traffic.calibrate":
+				// The executor's journal has one owner, even across socket reconnects.
+				exec.Calibrate = c.trafficCalibrate
+				execute = exec.ExecuteContext
 			}
 			c.engineWork = startEngineWork(c.runCtx, d, execute)
 		} else {
@@ -601,20 +695,32 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		return nil
 	}
 	var pendingFrame *telemetryFrameRequest
-	window := time.Now()
-	count := 0
 	for {
 		var engineResults <-chan engineResult
 		if c.engineWork != nil {
 			engineResults = c.engineWork.result
 		} else if waiting != nil {
-			if time.Now().Before(waiting.DeadlineAt) {
-				if err := acceptEngine(*waiting); err != nil {
+			if nodeTask(waiting.Operation) || time.Now().Before(waiting.DeadlineAt) {
+				if err := acceptTask(*waiting); err != nil {
 					return err
 				}
 			}
 			waiting = nil
 			continue
+		} else if ctx.Err() == nil {
+			for name, backup := range endpoints {
+				delete(endpoints, name)
+				c.engineWork = startEngineWork(ctx, v1.TaskDispatch{}, func(ctx context.Context, _ v1.TaskDispatch) (v1.TaskReply, error) {
+					bounded, stop := context.WithTimeout(ctx, 5*time.Second)
+					defer stop()
+					if err := managed.NewManaged(c.log()).StoreEndpointBackup(bounded, backup); err != nil {
+						c.log().Error("Published endpoints could not be saved", "error", err)
+					}
+					return v1.TaskReply{}, nil
+				})
+				engineResults = c.engineWork.result
+				break
+			}
 		}
 		var controls <-chan telemetryControl
 		var runnerDone <-chan struct{}
@@ -636,10 +742,13 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		default:
 		}
 		select {
-		case <-tick.C:
-			if err = heartbeat(); err != nil {
+		case pingErr := <-pingResults:
+			if err = heartbeat(pingErr); err != nil {
 				return err
 			}
+			continue
+		case <-tick.C:
+			startPing()
 			continue
 		default:
 		}
@@ -692,16 +801,25 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 				return err
 			}
 		case completed := <-engineResults:
+			dispatch := c.engineWork.dispatch
 			c.engineWork = nil
+			if dispatch.TaskID == "" {
+				continue
+			}
 			if observedAttempt == 0 {
 				// No re-delivery on this session. A later attempt reads the journal.
 				if completed.err != nil {
-					c.log().Error("Detached engine task failed before recording a result")
+					c.log().Error("Detached task failed before recording a result")
 				}
 				continue
 			}
 			if completed.err != nil {
 				return completed.err
+			}
+			if nodeTask(dispatch.Operation) {
+				if err := sendTaskAck(dispatch, observedAttempt); err != nil {
+					return err
+				}
 			}
 			completed.reply.Attempt = observedAttempt
 			observedAttempt = 0
@@ -720,18 +838,28 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 			if err = send(v1.Message("node.inventory", id.NodeID, ID(), value)); err != nil {
 				return err
 			}
-		case <-tick.C:
-			if err = heartbeat(); err != nil {
+		case pingErr := <-pingResults:
+			if err = heartbeat(pingErr); err != nil {
 				return err
 			}
-		case e := <-incoming:
-			count++
-			if time.Since(window) >= time.Minute {
-				window = time.Now()
-				count = 1
-			}
-			if count > 120 {
-				return connectionError("read", "message_rate_exceeded", nil)
+		case <-tick.C:
+			startPing()
+		case message := <-incoming:
+			incomingBytes.Add(-message.bytes)
+			e := message.envelope
+			if e.Type == v1.SessionRenewalChallengeType || e.Type == v1.SessionRenewedType {
+				if c.telemetryEnabled && (!telemetry.applied || telemetry.awaitingActivation) {
+					return connectionError("session", "unnegotiated_session_renewal", nil)
+				}
+				if e.Type == v1.SessionRenewalChallengeType {
+					err = renewal.challenge(e, id, c.credentialOrigin(credential), send)
+				} else {
+					err = renewal.renewed(e, &c.sessions, sessionTimer)
+				}
+				if err != nil {
+					return err
+				}
+				continue
 			}
 			if handled, handleErr := telemetry.handle(e, send); handled {
 				if telemetry.generation != "" && !telemetry.awaitingActivation && negotiationTimer != nil {
@@ -757,7 +885,7 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 				failure := ""
 				if age := time.Since(e.SentAt); age > time.Minute || age < -time.Minute {
 					failure = "timeout"
-				} else if activeProbes >= 4 {
+				} else if activeProbes >= maxProbes || !c.probeBudget.TryAcquire() {
 					failure = "busy"
 				}
 				if failure != "" {
@@ -768,21 +896,25 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 				}
 				activeProbes++
 				workers.Go(func() {
-					message := reply(realityprobe.Measure(probeCtx, request))
+					defer c.probeBudget.Release()
+					message := reply(realityprobe.Measure(workCtx, request))
 					select {
 					case probeResults <- message:
-					case <-probeCtx.Done():
+					case <-workCtx.Done():
 					}
 				})
 				continue
 			}
 			if e.Type == "engine.endpoints" {
 				var b v1.EngineEndpointBackup
-				if !managed.Supported() || e.Revision != nil || e.CorrelationID != "" || v1.Decode(e.Payload, &b) != nil {
+				if !managedEnabled || e.Revision != nil || e.CorrelationID != "" || v1.Decode(e.Payload, &b) != nil {
 					return errors.New("invalid engine endpoint backup")
 				}
-				if err := managed.NewManaged(c.log()).StoreEndpointBackup(ctx, b); err != nil {
-					c.log().Error("Published endpoints could not be saved", "error", err)
+				switch b.Name {
+				case "sing-box", "xray", "realm":
+					endpoints[b.Name] = b
+				default:
+					return errors.New("invalid engine endpoint backup")
 				}
 				continue
 			}
@@ -791,9 +923,10 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 				return connectionError("task", "invalid_dispatch", nil)
 			}
 			certTask := d.Operation == v1.CertificateSyncOperation || d.Operation == v1.CertificateInspectOperation
+			offProfile := d.Engine != nil && !engineSelected(d.Engine.Name)
 			if certTask && (!certificates || d.ValidateCertificateDispatch(time.Now()) != nil) ||
 				!certTask && (d.CertificateSync != nil || d.CertificateInspect != nil) ||
-				!certificates && d.Engine != nil && d.Engine.UsesPanelCertificate() {
+				!certificates && !offProfile && d.Engine != nil && d.Engine.UsesPanelCertificate() {
 				return connectionError("task", "invalid_certificate_dispatch", nil)
 			}
 			if d.Operation == v1.AgentUpdateOperation {
@@ -835,7 +968,10 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 				return errors.New("unexpected update payload")
 			}
 			if certTask || v1.EngineOperation(d.Operation) {
-				if d.Engine != nil && !relayAdmission {
+				if offProfile && d.Operation != v1.EngineRecoverOperation && d.Operation != "engine.stop" && d.Operation != "engine.uninstall" {
+					return connectionError("task", "engine_profile_mismatch", nil)
+				}
+				if d.Engine != nil && !offProfile && !relayAdmission {
 					if d.Engine.RelayAdmissionOnly {
 						return connectionError("task", "relay_admission_unavailable", nil)
 					}
@@ -845,57 +981,41 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 						}
 					}
 				}
-				if d.Engine != nil && (d.Operation == v1.EngineUserOperation || d.Operation == v1.EngineUserListOperation || d.Engine.UsesSharedUsers()) && (!managed.Supported() || !c.telemetryEnabled) {
+				if d.Engine != nil && !offProfile && (d.Operation == v1.EngineUserOperation || d.Operation == v1.EngineUserListOperation || d.Engine.UsesSharedUsers()) && (!managedEnabled || !c.telemetryEnabled) {
 					return connectionError("task", "shared_users_unavailable", nil)
 				}
-				if d.Engine != nil && d.Engine.Name == "sing-box" && (d.Engine.SingboxMetering || d.Operation == v1.EngineSingboxUserOperation || d.Engine.UsesSharedUsers()) && !singboxUsers {
+				if d.Engine != nil && !offProfile && d.Engine.Name == "sing-box" && (d.Engine.SingboxMetering || d.Operation == v1.EngineSingboxUserOperation || d.Engine.UsesSharedUsers()) && !singboxUsers {
 					return connectionError("task", "singbox_users_unavailable", nil)
 				}
-				if d.Engine != nil && !quicEnabled {
+				if d.Engine != nil && !offProfile {
 					for _, svc := range d.Engine.Services {
-						if svc != nil && svc.Protocol == "udp" {
+						if svc != nil && svc.Protocol == "udp" && !udpAvailable {
 							return connectionError("task", "realm_udp_unavailable", nil)
 						}
-						if svc != nil && v1.IsQUICInbound(svc.Protocol) {
+						if svc != nil && v1.IsQUICInbound(svc.Protocol) && !quicEnabled {
 							return connectionError("task", "quic_inbound_unavailable", nil)
 						}
 					}
 				}
-				if !certTask && (d.Engine == nil || d.Engine.Validate(d.Operation) != nil || d.Attempt == nil || d.Operation == v1.EngineRecoverOperation && d.ResourceID != id.NodeID) {
+				if !certTask && (d.Engine == nil || d.Engine.Validate(d.Operation) != nil || d.Attempt == nil || *d.Attempt == 0 || d.Operation == v1.EngineRecoverOperation && d.ResourceID != id.NodeID) {
 					return connectionError("task", "invalid_engine_task", nil)
 				}
-				if c.engineWork != nil {
-					if !c.engineWork.matches(d) {
-						// Retain one unacknowledged dispatch only on its issuing socket.
-						// The worker may still be finishing an expired task's rollback.
-						if waiting == nil || waiting.TaskID == d.TaskID && *waiting.Attempt < *d.Attempt {
-							waiting = &d
-						}
-						continue
+			} else if err := exec.ValidateNodeTask(d); err != nil {
+				return connectionError("task", "invalid_node_task", err)
+			}
+			if c.engineWork != nil {
+				if !c.engineWork.matches(d) {
+					// Retain one unacknowledged dispatch only on its issuing socket.
+					if waiting == nil || waiting.TaskID == d.TaskID && *waiting.Attempt < *d.Attempt {
+						waiting = &d
 					}
-					if *d.Attempt < *c.engineWork.dispatch.Attempt || *d.Attempt < observedAttempt {
-						continue
-					}
+					continue
 				}
-				if err := acceptEngine(d); err != nil {
-					return err
+				if *d.Attempt < *c.engineWork.dispatch.Attempt || *d.Attempt < observedAttempt {
+					continue
 				}
-				continue
 			}
-			exec.Calibrate = c.trafficCalibrate
-			result, err := exec.Execute(d)
-			if err != nil {
-				return err
-			}
-			accept := v1.TaskReply{TaskID: d.TaskID, Attempt: *d.Attempt, ResourceID: id.NodeID, State: "accepted"}
-			msg := v1.Message("task.ack", id.NodeID, ID(), accept)
-			msg.CorrelationID = d.TaskID
-			if err = send(msg); err != nil {
-				return err
-			}
-			msg = v1.Message("task.result", id.NodeID, ID(), result)
-			msg.CorrelationID = d.TaskID
-			if err = send(msg); err != nil {
+			if err := acceptTask(d); err != nil {
 				return err
 			}
 		}

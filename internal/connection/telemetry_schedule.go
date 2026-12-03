@@ -14,21 +14,24 @@ type telemetrySend struct {
 }
 
 // telemetrySchedule is the single owner of cadence, pending samples, leases,
-// and send ownership. The management writer and HTTP worker execute a returned
-// send; neither may schedule another attempt independently. No method blocks on
-// sampling, HTTP, or a WSS receipt.
+// and send ownership. The management writer executes the returned send. Sampling
+// and WSS receipts do not block this scheduler.
 type telemetrySchedule struct {
-	trafficError                     error
-	cadence                          *telemetryCadence
-	retry                            *telemetryRetry
-	lease                            *telemetryLease
-	workers                          *telemetryWorkers
-	window                           telemetryWindow
-	active                           *telemetrySend
-	ip, save                         time.Time
-	awaitingNetworkBaseline          bool
-	startupFollowup                  time.Time
-	postWanted, liveWanted, fallback bool
+	trafficError                       error
+	cadence                            *telemetryCadence
+	retry                              *telemetryRetry
+	lease                              *telemetryLease
+	workers                            *telemetryWorkers
+	window                             telemetryWindow
+	features                           func() telemetryFeatures
+	setPeerDiagnostics                 func(bool)
+	active                             *telemetrySend
+	ip, save                           time.Time
+	meterNext                          time.Time
+	fullPending                        bool
+	awaitingNetworkBaseline            bool
+	startupFollowup                    time.Time
+	baseWanted, liveWanted, resumeBase bool
 }
 
 func newTelemetrySchedule(ctx context.Context, settings v1.TelemetrySettings, generation uint64, serverGeneration string, now time.Time, sources telemetrySources) (*telemetrySchedule, error) {
@@ -41,7 +44,7 @@ func newTelemetrySchedule(ctx context.Context, settings v1.TelemetrySettings, ge
 		return nil, err
 	}
 	return &telemetrySchedule{
-		trafficError: sources.trafficError, cadence: cadence, retry: retry,
+		trafficError: sources.trafficError, cadence: cadence, retry: retry, setPeerDiagnostics: sources.setPeerDiagnostics,
 		lease: newTelemetryLease(serverGeneration), workers: startTelemetryWorkers(ctx, sources),
 		ip: now, save: now.Add(time.Minute), awaitingNetworkBaseline: true,
 	}, nil
@@ -50,14 +53,19 @@ func (s *telemetrySchedule) mode(now time.Time) {
 	realtime := s.lease.realtime && !s.retry.degraded && !s.retry.blocked && !s.retry.unsupported
 	was := s.cadence.realtime
 	s.cadence.realtimeMode(realtime, now)
+	if was != realtime && s.setPeerDiagnostics != nil {
+		s.setPeerDiagnostics(realtime)
+		if realtime {
+			s.fullPending = true
+		}
+	}
 	if was && !realtime {
 		s.liveWanted = false
-		// Becoming HTTP does not reset the R attempt budget. If already due, the
-		// sender may proceed immediately; begin still enforces lastPOST+R.
-		s.postWanted = true
+		// Returning to ordinary cadence retains the existing R attempt budget.
+		s.baseWanted = true
 	}
 	if !was && realtime {
-		s.postWanted = false
+		s.baseWanted = false
 		s.liveWanted = false
 	}
 }
@@ -70,9 +78,20 @@ func (s *telemetrySchedule) demand(d v1.TelemetryDemand, now time.Time) *v1.Tele
 	return result
 }
 
+// WSS-only metering stages one page at a time. The sender first drains any
+// older FIFO prefix, and the next page waits until this page is acknowledged
+// or abandoned by the bounded window's expiration/capability rules.
+func (s *telemetrySchedule) canCollectMeter() bool {
+	return s.lease.connected && !s.lease.pending && s.active == nil && s.window.pending.meterPages == 0 &&
+		!s.retry.blocked && !s.retry.unsupported
+}
+
 // advance runs once at each deadline, never catches up missed ticks. A real
 // time.Time retains monotonic clock information for leases and retry budgets.
 func (s *telemetrySchedule) advance(now time.Time) *v1.TelemetryDemandResult {
+	if s.features != nil {
+		s.window.historyEnabled = s.features()&telemetryHistoryReplay != 0
+	}
 	s.window.expire(now)
 	s.lease.expire(now)
 	result := s.lease.settle(now, s.active != nil)
@@ -85,7 +104,16 @@ func (s *telemetrySchedule) advance(now time.Time) *v1.TelemetryDemandResult {
 		}
 	}
 	if due.Full {
-		s.workers.submit(1, now)
+		s.fullPending = true
+		if s.meterNext.IsZero() && !s.workers.meterBusy && s.workers.meterEnabled != nil && s.workers.meterEnabled() {
+			s.meterNext = now
+		}
+	}
+	if s.fullPending && s.workers.submit(1, now) {
+		s.fullPending = false
+	}
+	if !s.meterNext.IsZero() && !now.Before(s.meterNext) && s.canCollectMeter() && s.workers.submitMeter(now) {
+		s.meterNext = time.Time{}
 	}
 	if !now.Before(s.ip) {
 		s.workers.submit(2, now)
@@ -95,10 +123,10 @@ func (s *telemetrySchedule) advance(now time.Time) *v1.TelemetryDemandResult {
 		s.workers.submit(3, now)
 		s.save = now.Add(time.Minute)
 	}
-	if due.POST {
-		s.postWanted = true
+	if due.Base {
+		s.baseWanted = true
 	}
-	if due.WSS {
+	if due.Live {
 		s.liveWanted = true
 	}
 	if result != nil && result.State == "applied" && s.lease.current.Enabled && !s.cadence.realtime {
@@ -108,24 +136,20 @@ func (s *telemetrySchedule) advance(now time.Time) *v1.TelemetryDemandResult {
 }
 func (s *telemetrySchedule) collected(result telemetryWorkResult) error {
 	s.workers.complete(result)
-	if page, ok := result.value.(pagedUserTraffic); ok {
-		// Each page is newly sampled. Send it through the already selected
-		// transport before the next page; a large idle population cannot
-		// queue an entire sweep into the bounded telemetry window.
-		result.value = page.sample
-		if page.more {
-			next := page.sample.SampledAt.Add(2 * time.Second)
-			if next.Before(s.cadence.full) {
-				s.cadence.full = next
-			}
-		}
-		if s.cadence.realtime {
-			s.liveWanted = true
-		} else {
-			s.postWanted = true
+	if page, ok := result.value.(userTrafficPage); ok {
+		s.meterNext = page.next
+		result.value = nil
+		if page.sample != nil {
+			result.value = page.sample
 		}
 	}
 	if result.value != nil && result.kind < 3 {
+		// Both kinds of full observations share one wire watermark. Assign the
+		// sequence here so meter pages cannot advance the host collector's
+		// disk baseline or cause the next host observation to look like replay.
+		if full, ok := result.value.(*v1.TelemetryFull); ok && full != nil {
+			full.Sequence = s.window.sequence[1] + 1
+		}
 		if err := s.window.add(result.value); err != nil {
 			return err
 		}
@@ -144,56 +168,75 @@ func (s *telemetrySchedule) collected(result telemetryWorkResult) error {
 
 // take transfers exactly one bounded window. Realtime waits for the fast
 // operation scheduled on this W deadline, so it can send the new observation.
-// HTTP never waits for a slow full/IP worker or forces extra fast collection.
+// Ordinary uploads never wait for a slow full/IP worker or force fast collection.
 func (s *telemetrySchedule) take(now time.Time) *telemetrySend {
-	if s.active != nil {
+	if s.active != nil || !s.lease.connected {
 		return nil
 	}
-	http := !s.cadence.realtime
-	if http {
-		if (!s.postWanted && !s.fallback) || s.lease.pending {
-			return nil
-		}
-	} else if !s.liveWanted || s.workers.busy[0] {
+	base := !s.cadence.realtime
+	normal := base && (s.baseWanted || s.resumeBase) && !s.lease.pending || !base && s.liveWanted && !s.workers.busy[0]
+	meter := !s.lease.pending && s.window.pending.meterPages != 0
+	if !normal && !meter {
 		return nil
 	}
 	s.window.expire(now)
-	if len(s.window.pending) == 0 && (!s.window.restoreLatest || s.window.latest == [3]*telemetrySample{}) {
+	if s.features != nil {
+		s.window.discardUnsupported(s.features())
+	}
+	if s.window.pending.len() == 0 && (!s.window.restoreLatest || s.window.latest == [3]*telemetrySample{}) && !s.window.historyReady(now) {
 		return nil
 	}
-	attempt, ok := s.retry.begin(now, http)
+	var attempt telemetryAttempt
+	var ok bool
+	if normal {
+		attempt, ok = s.retry.begin(now, base)
+	}
+	if !ok && meter && s.window.pending.meterPages != 0 {
+		attempt, ok = s.retry.beginMeter(now)
+	}
 	if !ok {
 		return nil
 	}
-	flight := s.window.take()
+	var flight *telemetryFlight
+	if attempt.meterWSS {
+		flight = s.window.take()
+	} else {
+		flight = s.window.takeWithHistory(now)
+	}
 	if flight == nil {
 		s.retry.active = nil
 		return nil
 	}
 	s.active = &telemetrySend{attempt, flight}
-	if http {
-		s.postWanted = false
-		s.fallback = false
+	if attempt.meterWSS {
+		return s.active
+	}
+	if base {
+		s.baseWanted = false
+		s.resumeBase = false
 	} else {
 		s.liveWanted = false
 	}
 	return s.active
 }
-func (s *telemetrySchedule) finish(send *telemetrySend, now time.Time, code string, retryAfter time.Duration) *v1.TelemetryDemandResult {
+func (s *telemetrySchedule) finish(send *telemetrySend, now time.Time, code string) *v1.TelemetryDemandResult {
 	if send == nil || send != s.active {
 		return nil
 	}
 	s.window.complete(send.flight, code == "")
 	s.window.expire(now)
 	s.active = nil
-	owned := s.retry.finish(send.attempt, now, code, retryAfter)
-	if owned && code != "" && !send.attempt.HTTP {
+	owned := s.retry.finish(send.attempt, now, code)
+	if owned && code != "" && !send.attempt.baseWSS && !send.attempt.meterWSS {
 		// A new demand revision is needed after failed realtime. Duplicate enable
 		// cannot resurrect the invalidated lease. The unconfirmed suffix stays queued.
 		s.lease.realtime = false
 		s.lease.pending = false
 		s.lease.expires = time.Time{}
-		s.fallback = true
+		s.resumeBase = true
+	}
+	if owned && code != "" && send.attempt.baseWSS {
+		s.baseWanted = true
 	}
 	result := s.lease.settle(now, false)
 	s.mode(now)
@@ -203,8 +246,8 @@ func (s *telemetrySchedule) finish(send *telemetrySend, now time.Time, code stri
 	return result
 }
 
-// disconnect revokes only the live lease. An authenticated HTTP upload survives
-// management loss; its token and retry budget remain owned by the same run.
+// Disconnect revokes the realtime lease and pauses transmission. Collection
+// and bounded buffering continue until the next authenticated connection.
 func (s *telemetrySchedule) disconnect(now time.Time) {
 	s.lease.disconnect()
 	s.mode(now)
@@ -216,8 +259,8 @@ func (s *telemetrySchedule) settings(next v1.TelemetrySettings, now time.Time) e
 	if err := s.cadence.change(next, now); err != nil {
 		return err
 	}
-	if next.HttpReportSeconds != old.HttpReportSeconds && !s.cadence.realtime && !s.fallback {
-		s.postWanted = false
+	if next.HttpReportSeconds != old.HttpReportSeconds && !s.cadence.realtime && !s.resumeBase {
+		s.baseWanted = false
 	}
 	if next.WssReportSeconds != old.WssReportSeconds && s.cadence.realtime {
 		s.liveWanted = false
@@ -239,15 +282,23 @@ func (s *telemetrySchedule) nextWake(now time.Time) time.Time {
 		add(s.startupFollowup)
 	}
 	add(s.cadence.full)
-	add(s.cadence.post)
+	if !s.workers.busy[1] && s.canCollectMeter() {
+		add(s.meterNext)
+	}
+	add(s.cadence.base)
 	add(s.cadence.live)
 	add(s.ip)
 	add(s.save)
 	if (s.lease.realtime || s.lease.pending) && s.lease.current.Enabled {
 		add(s.lease.expires)
 	}
-	if s.active == nil && !s.retry.blocked && !s.retry.unsupported && !s.lease.pending {
-		if !s.cadence.realtime && (s.postWanted || s.fallback) {
+	if s.active == nil && !s.retry.blocked && !s.retry.unsupported && !s.lease.pending && s.lease.connected {
+		if s.window.pending.meterPages != 0 {
+			if at := s.retry.earliestMeter(); at.After(now) {
+				add(at)
+			}
+		}
+		if !s.cadence.realtime && (s.baseWanted || s.resumeBase) {
 			at := s.retry.earliest(true)
 			// Eligible sends are handled in the same owner iteration. Only future
 			// throttles belong in the timer; absence of samples must not busy-loop.
@@ -281,10 +332,11 @@ func (s *telemetrySchedule) reconnected(generation uint64, serverGeneration stri
 	s.mode(now)
 	if reconnected {
 		s.window.restoreLatest = true
+		s.window.preferHistory = false
 		// Restore the Panel's volatile snapshot without waiting for the next
 		// cadence tick. take still enforces in-flight ownership and explicit
 		// server throttles; cached groups keep their observation identities.
-		s.postWanted = true
+		s.baseWanted = true
 	}
 	return nil
 }

@@ -63,7 +63,7 @@ Agent 在受支持的 Linux 节点上通过 `internal/runtime`（`Managed` 实�
   - `01-<service_id>.json`：每个启用服务独立渲染入站，支持明文 SOCKS5 和 HTTP 代理、Hysteria2、TUIC v5、Shadowsocks TCP 或 VLESS（`xtls-rprx-vision`）+ REALITY（1–8 个偶数位十六进制 `short_ids`）入站。
   - 共享出口支持：`direct`、**Shadowsocks**（`aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305` 及 SS2022 `2022-blake3-*` Base64 PSK，需同时协商 `engine.outbound.shadowsocks.v1`）、**SOCKS5**（无 TLS）、**HTTP CONNECT**（可选 TLS，禁止作为 `final`，且规则须限定 `network: ["tcp"]`）、**VLESS**（普通 TCP 或 TLS+uTLS+REALITY）。
   - 分流规则：同字段多值为 OR，跨字段使用 `logical: and`；支持 `inbound`、`domain`、`domain_suffix`、`ip_cidr`、`port`、`port_range`、`network`、`geoip`、`geosite` 及 `reject` 动作。`geoip: "private"` 渲染原生 `ip_is_private`，其余 GeoIP/GeoSite 代码引用固定提交的 SagerNet 二进制 `.srs` rule-set（最多 128 个，经 `sb-egress-direct` 拉取）。
-  - 通过受控相对符号链接 `conf.d -> .conf-*` 原子切换整组配置，先执行 `sing-box check -C <stage>` 通过后再切换。
+  - 通过受控相对符号链接 `conf.d -> .conf-*` 原子切换整组配置，先执行 `sing-box check -C <stage>` 通过后再切换。常规应用与回滚只切换配置链接。旧单文件服务会报告 `engine_external`，由运维处理。
 - **`xray`（单文件 `config.json`）**：
   - 支持明文 SOCKS5 和 HTTP 代理、Hysteria2、Shadowsocks TCP 或 VLESS（`xtls-rprx-vision`、`network: "raw"`）+ REALITY 入站与固定 `freedom` 直连出站；使用 `xray run -test -c <staging>` 校验。
 - **`realm`（单文件 `config.toml`）**：
@@ -111,7 +111,7 @@ Agent 同时声明 `engine.certificate.v1`。Panel 在握手确认 `certificate_
 
 Agent 原子保存每份授权的最新意图和撤销版本，并把有效用户合并进当前已发布的 Xray 配置。普通引擎任务结果只返回授权 ID、版本和状态。共享配置的原生文件含多人的 UUID，因此节点拒绝原生配置读取；恢复核对仅提供入口基础配置。上线、轮换、撤销和失败恢复都不需要为某个用户重启共享引擎。
 
-每台 Xray 的本地授权账本最多保存 4096 条记录，撤销版本也占用一条，以拒绝迟到任务。每个完整遥测采样最多带 96 条授权版本的累计双向读数，超出时按序分批，约每两秒重新采集并发送下一页，通过现有传输发送完该轮后恢复常规周期。引擎重启后，节点分批预热缺失的真实计数器，预热有进展时提前采集下一次。若账号的有限额度依赖的数据超过面板新鲜度阈值，对应授权暂停。运行中进程的统计、用户状态和持久文件需要分别核实后才可发布订阅。Linux 上的私有通道和冷启动计量测试可在隔离环境通过 `VIORKA_TEST_SHARED_XRAY` 指向经发布清单校验的原生二进制运行 `go test ./internal/runtime -run TestSharedUserPrivateMeter -v`。
+每台 Xray 的本地授权账本最多保存 4096 条记录，撤销版本也占用一条，以拒绝迟到任务。每轮保留一份有界的授权计数快照，每页最多 96 条累计双向读数，约每两秒交给当前传输队列。续页保留该轮的采样时间和计数代次，完整主机遥测继续按自己的周期采样。引擎重启后，节点分批预热缺失的真实计数器，预热有进展时提前采集下一次。若账号的有限额度依赖的数据超过面板新鲜度阈值，对应授权暂停。运行中进程的统计、用户状态和持久文件需要分别核实后才可发布订阅。Linux 上的私有通道和冷启动计量测试可在隔离环境通过 `VIORKA_TEST_SHARED_XRAY` 指向经发布清单校验的原生二进制运行 `go test ./internal/runtime -run TestSharedUserPrivateMeter -v`。
 
 面板从快照恢复时，通过 `engine.user.list` 按授权标识分页枚举节点的最新授权和撤销记录，每页最多 64 条。分页代次覆盖完整账本。并发更新使旧代次失效，面板须重新枚举。节点只返回内部标识、版本、实际存在状态和持久配置是否待核对。管理员可据此清理快照时间之后才创建的授权，无须知道其 UUID。
 

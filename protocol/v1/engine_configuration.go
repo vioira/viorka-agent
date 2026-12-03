@@ -3,6 +3,7 @@ package v1
 import (
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 )
 
@@ -49,8 +50,22 @@ func ValidateEngineConfiguration(name string, config *EngineConfiguration) error
 			}
 			// Realm's managed format has only network endpoints and fixed log/network
 			// options. Reject anything outside that format at the trust boundary.
+			section := ""
+			seenUDPTimeout := false
 			for _, line := range strings.Split(file.Content, "\n") {
 				line = strings.TrimSpace(line)
+				switch line {
+				case "[log]", "[network]", "[[endpoints]]":
+					section = line
+				}
+				if raw, ok := strings.CutPrefix(line, "udp_timeout = "); ok {
+					timeout, err := strconv.ParseUint(raw, 10, 32)
+					if section != "[network]" || seenUDPTimeout || err != nil || timeout < 1 || timeout > 900 || strconv.FormatUint(timeout, 10) != raw {
+						return errors.New("invalid realm UDP timeout")
+					}
+					seenUDPTimeout = true
+					continue
+				}
 				if line == "" || line == "[log]" || line == "[network]" || line == "[[endpoints]]" || line == `level = "off"` || line == "no_tcp = false" || line == "use_udp = false" || line == "network = { no_tcp = true, use_udp = true }" {
 					continue
 				}

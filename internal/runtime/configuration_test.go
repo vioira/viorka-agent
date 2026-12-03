@@ -39,7 +39,7 @@ func TestReadNativeConfigurationFiles(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			result, err := m.readEngineConfiguration(dir, c)
+			result, err := m.readEngineConfiguration(dir, c, nil)
 			if err != nil || result == nil || len(result.Files) != len(files) {
 				t.Fatalf("read: %+v %v", result, err)
 			}
@@ -54,7 +54,7 @@ func TestReadNativeConfigurationFiles(t *testing.T) {
 				}
 				break
 			}
-			if _, err = m.readEngineConfiguration(dir, c); err == nil {
+			if _, err = m.readEngineConfiguration(dir, c, nil); err == nil {
 				t.Fatal("changed active file accepted")
 			}
 		})

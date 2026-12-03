@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/vioira/viorka-agent/internal/config"
 	"github.com/vioira/viorka-agent/internal/state"
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 	"log/slog"
@@ -20,11 +21,13 @@ type entry struct {
 	Reply       v1.TaskReply           `json:"reply"`
 }
 type Executor struct {
-	Logger    *slog.Logger
-	Calibrate func(context.Context, string, v1.TrafficCalibration, time.Time) (*v1.TrafficCalibration, error)
-	store     *state.Store
-	node      string
-	journal   map[string]entry
+	EngineSessionLimits *config.EngineSessionLimits
+	EngineProfile       string
+	Logger              *slog.Logger
+	Calibrate           func(context.Context, string, v1.TrafficCalibration, time.Time) (*v1.TrafficCalibration, error)
+	store               *state.Store
+	node                string
+	journal             map[string]entry
 }
 
 func New(s *state.Store, node string) (*Executor, error) {
@@ -38,15 +41,29 @@ func New(s *state.Store, node string) (*Executor, error) {
 	}
 	return e, nil
 }
-func (e *Executor) Execute(d v1.TaskDispatch) (v1.TaskReply, error) {
+func (e *Executor) ValidateNodeTask(d v1.TaskDispatch) error {
 	if d.Engine != nil {
-		return v1.TaskReply{}, fmt.Errorf("unexpected engine payload")
+		return fmt.Errorf("unexpected engine payload")
 	}
 	if (d.Operation != "node.inspect" && d.Operation != "traffic.calibrate") || d.ResourceKind != "node" || d.ResourceID != e.node || d.Attempt == nil || *d.Attempt == 0 || len(d.TaskID) < 1 || len(d.TaskID) > 128 || len(d.IdempotencyKey) < 1 || len(d.IdempotencyKey) > 128 || d.ConfigSHA256 != "" || d.DeadlineAt.IsZero() || d.DeadlineAt.After(time.Now().Add(10*time.Minute)) {
-		return v1.TaskReply{}, fmt.Errorf("unsupported or invalid task")
+		return fmt.Errorf("unsupported or invalid task")
 	}
 	if (d.Operation == "traffic.calibrate" && (d.TrafficCalibration == nil || d.TrafficCalibration.Validate() != nil)) || (d.Operation == "node.inspect" && d.TrafficCalibration != nil) {
-		return v1.TaskReply{}, fmt.Errorf("invalid operation payload")
+		return fmt.Errorf("invalid operation payload")
+	}
+	return nil
+}
+
+func (e *Executor) Execute(d v1.TaskDispatch) (v1.TaskReply, error) {
+	return e.ExecuteContext(context.Background(), d)
+}
+
+func (e *Executor) ExecuteContext(ctx context.Context, d v1.TaskDispatch) (v1.TaskReply, error) {
+	if err := e.ValidateNodeTask(d); err != nil {
+		return v1.TaskReply{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return v1.TaskReply{}, err
 	}
 	if old, ok := e.journal[d.IdempotencyKey]; ok {
 		if old.TaskID != d.TaskID || !old.Deadline.Equal(d.DeadlineAt) || !reflect.DeepEqual(old.Calibration, d.TrafficCalibration) {
@@ -54,7 +71,7 @@ func (e *Executor) Execute(d v1.TaskDispatch) (v1.TaskReply, error) {
 		}
 		r := old.Reply
 		if r.State == "running" {
-			return e.calibrate(d)
+			return e.calibrate(ctx, d)
 		}
 		r.Attempt = *d.Attempt
 		return r, nil
@@ -68,7 +85,7 @@ func (e *Executor) Execute(d v1.TaskDispatch) (v1.TaskReply, error) {
 		return v1.TaskReply{}, fmt.Errorf("journal full")
 	}
 	if d.Operation == "traffic.calibrate" {
-		return e.calibrate(d)
+		return e.calibrate(ctx, d)
 	}
 	r := v1.TaskReply{TaskID: d.TaskID, Attempt: *d.Attempt, ResourceID: e.node, State: "succeeded"}
 	if time.Now().After(d.DeadlineAt) {
@@ -92,7 +109,7 @@ func (e *Executor) Execute(d v1.TaskDispatch) (v1.TaskReply, error) {
 	return r, nil
 }
 
-func (e *Executor) calibrate(d v1.TaskDispatch) (v1.TaskReply, error) {
+func (e *Executor) calibrate(ctx context.Context, d v1.TaskDispatch) (v1.TaskReply, error) {
 	r := v1.TaskReply{TaskID: d.TaskID, Attempt: *d.Attempt, ResourceID: e.node, State: "running"}
 	e.journal[d.IdempotencyKey] = entry{TaskID: d.TaskID, Deadline: d.DeadlineAt, Reply: r, Calibration: d.TrafficCalibration}
 	if err := e.store.Write("tasks.json", e.journal); err != nil {
@@ -105,7 +122,7 @@ func (e *Executor) calibrate(d v1.TaskDispatch) (v1.TaskReply, error) {
 		r.State = "failed"
 		r.ErrorCode = "traffic_unavailable"
 	} else {
-		ctx, cancel := context.WithDeadline(context.Background(), d.DeadlineAt)
+		ctx, cancel := context.WithDeadline(ctx, d.DeadlineAt)
 		defer cancel()
 		before, err := e.Calibrate(ctx, d.IdempotencyKey, *d.TrafficCalibration, time.Now())
 		if errors.Is(err, state.ErrTrafficPeriod) {

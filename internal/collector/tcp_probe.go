@@ -32,6 +32,9 @@ type rollingProbeHistory struct{ observations []tcpObservation }
 type TCPProbes struct {
 	logger    *slog.Logger
 	mu        sync.Mutex
+	round     sync.Mutex
+	revision  uint64
+	offset    int
 	settings  config.TCPProbe
 	histories map[string]*rollingProbeHistory
 	next      time.Time
@@ -40,6 +43,7 @@ type TCPProbes struct {
 	lookup    func(context.Context, string) ([]net.IPAddr, error)
 	dial      func(context.Context, string, string) (net.Conn, error)
 	now       func() time.Time
+	budget    *network.ProbeBudget
 }
 
 func NewTCPProbes(settings *config.TCPProbe, servers []string, logger ...*slog.Logger) *TCPProbes {
@@ -51,6 +55,19 @@ func NewTCPProbes(settings *config.TCPProbe, servers []string, logger ...*slog.L
 	return p
 }
 func (p *TCPProbes) Changes() <-chan struct{} { return p.changed }
+
+// WithBudget sets the Agent's diagnostic network budget before sampling starts.
+func (p *TCPProbes) WithBudget(budget *network.ProbeBudget) *TCPProbes {
+	p.budget = budget
+	return p
+}
+
+func (p *TCPProbes) HasTargets() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.settings.Targets) != 0
+}
+
 func (p *TCPProbes) Configure(settings *config.TCPProbe) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -59,7 +76,6 @@ func (p *TCPProbes) Configure(settings *config.TCPProbe) {
 		next = *settings
 		next.Targets = slices.Clone(settings.Targets)
 	}
-	next.IntervalSeconds, next.WindowSeconds = 20, 120
 	if slices.Equal(p.settings.Targets, next.Targets) && p.settings.TimeoutMS == next.TimeoutMS {
 		return
 	}
@@ -70,6 +86,8 @@ func (p *TCPProbes) Configure(settings *config.TCPProbe) {
 		}
 	}
 	p.settings, p.histories = next, histories
+	p.revision++
+	p.offset = 0
 	p.snapshot.Store(nil)
 	p.next = time.Time{}
 	select {
@@ -89,40 +107,61 @@ func (p *TCPProbes) Snapshot(at time.Time) *v1.TelemetryTCPProbeBatch {
 
 // Sample performs one bounded round and publishes all targets atomically.
 func (p *TCPProbes) Sample(ctx context.Context, at time.Time) (*v1.TelemetryTCPProbeBatch, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	if !p.round.TryLock() {
+		return p.Snapshot(at), nil
+	}
+	defer p.round.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if at.Before(p.next) {
-		return p.snapshot.Load(), nil
+	p.mu.Lock()
+	settings, revision, next, offset := p.settings, p.revision, p.next, p.offset
+	p.mu.Unlock()
+	if at.Before(next) || len(settings.Targets) == 0 {
+		return p.Snapshot(at), nil
 	}
-	if len(p.settings.Targets) == 0 {
-		return nil, nil
-	}
-	targets := p.settings.Targets
+	targets := settings.Targets
 	observations := make([]tcpObservation, len(targets))
 	localErrors := make([]error, len(targets))
 	// Keep short rounds serial. Four workers can finish 30 one-second attempts within the round deadline.
 	workers := min(4, (len(targets)+2)/3)
+	if p.budget != nil {
+		workers = min(workers, p.budget.Limit())
+	}
 	var wg sync.WaitGroup
 	for worker := range workers {
 		wg.Go(func() {
-			for i := worker; i < len(targets) && ctx.Err() == nil; i += workers {
-				ms, ok, err := p.measure(ctx, targets[i])
+			for index := worker; index < len(targets) && ctx.Err() == nil; index += workers {
+				i := (index + offset) % len(targets)
+				ms, ok, err := p.measure(ctx, targets[i], settings.TimeoutMS)
+				if ctx.Err() != nil {
+					return
+				}
 				localErrors[i] = err
 				observations[i] = tcpObservation{p.now(), ms, !ok}
 			}
 		})
 	}
 	wg.Wait()
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	roundErr := ctx.Err()
+	if roundErr != nil && (p.budget == nil || !errors.Is(roundErr, context.DeadlineExceeded)) {
+		return nil, roundErr
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if revision != p.revision {
+		return nil, nil
 	}
 	histories := make(map[string]*rollingProbeHistory, len(targets))
 	completed := p.now()
 	batch := &v1.TelemetryTCPProbeBatch{SampledAt: completed.UTC(), Targets: make([]*v1.TelemetryTCPProbe, 0, len(p.settings.Targets))}
 	for i, target := range targets {
+		if observations[i].at.IsZero() {
+			if history := p.histories[target]; history != nil {
+				histories[target] = history
+			}
+			continue
+		}
 		if localErrors[i] != nil {
 			continue
 		}
@@ -155,14 +194,21 @@ func (p *TCPProbes) Sample(ctx context.Context, at time.Time) (*v1.TelemetryTCPP
 		batch.Targets = append(batch.Targets, result)
 	}
 	p.histories = histories
+	p.next = at.Add(TCPProbeInterval)
+	if p.budget != nil {
+		// A timeout should not starve the same targets in every round.
+		p.offset = (offset + workers) % len(targets)
+	}
+	if roundErr != nil && len(batch.Targets) == 0 {
+		return p.Snapshot(at), roundErr
+	}
 	if len(batch.Targets) == 0 {
 		batch = nil
 	}
 	p.snapshot.Store(batch)
-	p.next = at.Add(TCPProbeInterval)
-	return batch, errors.Join(localErrors...)
+	return batch, errors.Join(errors.Join(localErrors...), roundErr)
 }
-func (p *TCPProbes) measure(parent context.Context, target string) (ms float64, ok bool, localErr error) {
+func (p *TCPProbes) measure(parent context.Context, target string, timeoutMS uint64) (ms float64, ok bool, localErr error) {
 	started := p.now()
 	stage := "dns"
 	var probeErr error
@@ -190,18 +236,26 @@ func (p *TCPProbes) measure(parent context.Context, target string) (ms float64, 
 			message, metric = "ICMP probe", "echo_ms"
 		}
 		attrs := []any{"target", target, "resolved_ips", ips, "selected_ip", selectedIP,
-			"stage", stage, "outcome", outcome, "timeout_ms", p.settings.TimeoutMS,
+			"stage", stage, "outcome", outcome, "timeout_ms", timeoutMS,
 			"dns_ms", dnsMS, metric, connectMS, "total_ms", p.now().Sub(started).Seconds() * 1000}
 		if probeErr != nil {
 			attrs = append(attrs, "error", probeErr)
 		}
 		p.logger.DebugContext(parent, message, attrs...)
 	}()
+	if p.budget != nil {
+		if err := p.budget.Acquire(parent); err != nil {
+			stage, probeErr = "budget", err
+			return 0, false, err
+		}
+		defer p.budget.Release()
+		started = p.now()
+	}
 	host, port, _ := net.SplitHostPort(target)
 	if isICMP {
 		host = icmpHost
 	}
-	ctx, cancel := context.WithTimeout(parent, time.Duration(p.settings.TimeoutMS)*time.Millisecond)
+	ctx, cancel := context.WithTimeout(parent, time.Duration(timeoutMS)*time.Millisecond)
 	defer cancel()
 	addresses, probeErr = p.lookup(ctx, host)
 	dnsMS = p.now().Sub(started).Seconds() * 1000

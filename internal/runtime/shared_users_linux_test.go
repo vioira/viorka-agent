@@ -62,11 +62,11 @@ func TestSharedUserPrivateMeter(t *testing.T) {
 	}
 	m := NewManaged()
 	m.root = root
-	state := managedState{"engine", c, true}
+	state := managedState{EngineID: "engine", Command: c, Installed: true}
 	if err = m.save(ctx, "xray", state); err != nil {
 		t.Fatal(err)
 	}
-	b, err := m.renderManaged(dir, c)
+	b, err := m.renderManaged(dir, c, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +113,7 @@ func TestSharedUserPrivateMeter(t *testing.T) {
 		}
 	}
 	apply(update, false)
-	got, _, _ := m.UserTraffic(ctx)
+	got, _ := m.UserTraffic(ctx)
 	if len(got) != 1 || got[0].Uplink != 0 || got[0].Downlink != 0 || got[0].Version != 1 {
 		t.Fatalf("no genuine cold baseline: %+v", got)
 	}
@@ -156,7 +156,7 @@ func TestSharedUserPrivateMeter(t *testing.T) {
 		t.Fatal("meter exchange failed", err)
 	}
 	measured := false
-	actualTraffic, _, _ := m.UserTraffic(ctx)
+	actualTraffic, _ := m.UserTraffic(ctx)
 	for _, sample := range actualTraffic {
 		if sample.Version == 2 && sample.Uplink >= uint64(len(payload)) && sample.Downlink >= uint64(len(payload)) {
 			measured = true
@@ -180,7 +180,7 @@ func TestSharedUserPrivateMeter(t *testing.T) {
 	if err = l.save(dir); err != nil {
 		t.Fatal(err)
 	}
-	disk, err := renderWithGrants(c, dir, l.Grants)
+	disk, err := renderWithGrants(c, dir, l.Grants, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,10 +215,10 @@ func TestSharedUserPrivateMeter(t *testing.T) {
 	if err = l.save(dir); err != nil {
 		t.Fatal(err)
 	}
-	if _, paged, again := m.UserTraffic(ctx); !paged || !again {
+	if _, warmed := m.UserTraffic(ctx); !warmed {
 		t.Fatal("missing cold counters did not schedule another real sample")
 	}
-	warmed, _, _ := m.UserTraffic(ctx)
+	warmed, _ := m.UserTraffic(ctx)
 	found := 0
 	for _, sample := range warmed {
 		if strings.HasPrefix(sample.GrantID, "test") && sample.Uplink == 0 && sample.Downlink == 0 {

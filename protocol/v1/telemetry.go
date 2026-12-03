@@ -12,6 +12,7 @@ import (
 // Neither peer advertises it until storage, transport and scheduling are ready.
 const TelemetryCapability = "node.telemetry.v3"
 const TelemetryActivationCapability = "node.telemetry.activation.v1"
+const TelemetryWebSocketCapability = "node.telemetry.wss.v1"
 const ResourceCapability = "node.resources.v1"
 const SlowUptimeCapability = "node.uptime.slow.v1"
 const TCPProbeCapability = "node.tcp_probe.v2"
@@ -84,8 +85,14 @@ func (b TelemetryBatch) ValidateIdentity(node string, now time.Time, reportSecon
 	if !telemetryID.MatchString(b.NodeID) || b.NodeID != node || !telemetryRunID.MatchString(b.RunID) || !telemetryID.MatchString(b.BatchID) || reportSeconds < 30 || reportSeconds > 180 || now.IsZero() {
 		return errors.New("invalid telemetry batch identity")
 	}
-	if b.Fast == nil || b.Full == nil || b.PublicIp == nil || len(b.Fast) > 300 || len(b.Full) > 8 || len(b.PublicIp) > 2 || len(b.Fast)+len(b.Full)+len(b.PublicIp) == 0 {
+	if b.Fast == nil || b.Full == nil || b.PublicIp == nil || len(b.Fast) > 300 || len(b.Full) > 8 || len(b.PublicIp) > 2 || b.ObservationCount() == 0 {
 		return errors.New("invalid telemetry batch size")
+	}
+	if len(b.History) > 0 {
+		if len(b.DailyTraffic) != 0 || b.ObservationCount() != len(b.History) {
+			return ErrTelemetryPayload
+		}
+		return ValidateTelemetryHistory(b.History, now)
 	}
 	check := func(seq, previous uint64, at time.Time, past time.Duration) bool {
 		return seq > previous && seq <= math.MaxInt64 && !at.IsZero() && !at.Before(now.Add(-past)) && !at.After(now.Add(300*time.Second))

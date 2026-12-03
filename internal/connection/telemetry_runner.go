@@ -28,7 +28,6 @@ type telemetryControl struct {
 type telemetryTransmission struct {
 	send       *telemetrySend
 	credential sessionCredential
-	report     uint64
 }
 type telemetryTransmissionResult struct {
 	send *telemetrySend
@@ -164,7 +163,7 @@ func (r *telemetryRunner) run(ctx context.Context, s *telemetrySchedule, credent
 				operational.send = at
 				// Only take can create active ownership, so this fixed queue is never full.
 				select {
-				case requests <- telemetryTransmission{send, credential, s.cadence.settings.HttpReportSeconds}:
+				case requests <- telemetryTransmission{send, credential}:
 				case <-ctx.Done():
 					return
 				}
@@ -196,12 +195,10 @@ func (r *telemetryRunner) run(ctx context.Context, s *telemetrySchedule, credent
 			publish()
 		case result := <-results:
 			code := ""
-			var retry time.Duration
 			if result.err != nil {
 				var upload *telemetryUploadError
 				if errors.As(result.err, &upload) {
 					code = upload.Code
-					retry = upload.RetryAfter
 				} else {
 					code = "network_error"
 				}
@@ -211,7 +208,7 @@ func (r *telemetryRunner) run(ctx context.Context, s *telemetrySchedule, credent
 				operational.accepted = now()
 			}
 			operational.lastError = code
-			if receipt := s.finish(result.send, now(), code, retry); receipt != nil {
+			if receipt := s.finish(result.send, now(), code); receipt != nil {
 				if !control(telemetryControl{correlation: correlation, demand: receipt}) {
 					return
 				}

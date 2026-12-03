@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/vioira/viorka-agent/internal/config"
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
@@ -27,13 +28,16 @@ const unitRoot = "/etc/systemd/system"
 const unitMarker = "# Managed exclusively by Viorka Agent\n"
 
 type managedState struct {
-	EngineID  string           `json:"engine_id"`
-	Command   v1.EngineCommand `json:"command"`
-	Installed bool             `json:"installed"`
+	EngineID      string                      `json:"engine_id"`
+	Command       v1.EngineCommand            `json:"command"`
+	Installed     bool                        `json:"installed"`
+	SessionLimits *config.EngineSessionLimits `json:"session_limits,omitempty"`
 }
 type Managed struct {
-	trafficMu      sync.Mutex
-	trafficOffset  int
+	counterBoot    sync.Once
+	listenerCache  serviceListenerCache
+	engineProfile  string
+	sessionLimits  *config.EngineSessionLimits
 	logger         *slog.Logger
 	supported      func() bool
 	detectExternal func(string) bool
@@ -62,6 +66,16 @@ func NewManaged(loggers ...*slog.Logger) *Managed {
 		return downloadLogged(ctx, release, dir, m.logger)
 	}
 	m.detectExternal = m.external
+	return m
+}
+
+func (m *Managed) WithEngineProfile(name string) *Managed {
+	m.engineProfile = name
+	return m
+}
+
+func (m *Managed) WithSessionLimits(limits *config.EngineSessionLimits) *Managed {
+	m.sessionLimits = limits
 	return m
 }
 func Supported() bool {
@@ -181,6 +195,9 @@ func readPrivate(path string, v any) error {
 func (m *Managed) state(name string) (managedState, error) {
 	var s managedState
 	err := readPrivate(filepath.Join(m.root, name, "state.json"), &s)
+	if err == nil {
+		err = validateSessionLimits(s.Command, s.SessionLimits)
+	}
 	return s, err
 }
 func (m *Managed) save(ctx context.Context, name string, s managedState) error {
@@ -195,8 +212,14 @@ func (m *Managed) save(ctx context.Context, name string, s managedState) error {
 	err = atomicEngineFile(filepath.Join(m.root, name, "state.json"), b, 0600)
 	if err != nil {
 		m.logger.Error("Engine state persist failed", "error", err)
+		return err
 	}
-	return err
+	if m.root == managedRoot {
+		if err := m.reconcileServiceCounters(ctx); err != nil {
+			m.logger.Debug("Service byte counter reconciliation unavailable", "error", err)
+		}
+	}
+	return nil
 }
 func (m *Managed) external(name string) bool {
 	for _, dir := range []string{"/usr/bin", "/usr/local/bin", "/bin", "/opt"} {
@@ -270,6 +293,27 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 	if c.Validate(operation) != nil || !m.supported() {
 		return fail("engine_unsupported")
 	}
+	if operation == "engine.apply" && !c.RelayAdmissionOnly {
+		if err := validateSessionLimits(c, m.sessionLimits); err != nil {
+			reportFailure(ctx, err)
+			return fail("engine_unsupported")
+		}
+	}
+	if m.engineProfile != "" {
+		if c.Name != m.engineProfile && operation != v1.EngineRecoverOperation && operation != "engine.stop" && operation != "engine.uninstall" {
+			return fail("engine_unsupported")
+		}
+		if (operation == "engine.apply" || operation == "engine.start") && !engineProfileFits(c) {
+			reportFailure(ctx, errEngineProfileBudget)
+			return fail("engine_invalid_config")
+		}
+		if operation == "engine.start" || operation == "engine.apply" && c.RunIntent == "running" && !c.RelayAdmissionOnly {
+			if code, err := m.checkSingleRunningEngine(ctx, c.Name); err != nil {
+				reportFailure(ctx, err)
+				return fail(code)
+			}
+		}
+	}
 	if c.Name == "sing-box" {
 		unlock, err := lockSingboxLifecycle(ctx)
 		if err != nil {
@@ -333,7 +377,7 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 		}
 		if journal.Pending != nil && journal.Pending.BatchID == "" {
 			unit, err := os.ReadFile(m.unitPath("sing-box"))
-			if err != nil || !m.singboxUnitOwned(dir, unit, false) {
+			if err != nil || !m.singboxUnitOwned(dir, unit) {
 				return fail("engine_external")
 			}
 			status, code := m.recoveryStatus(ctx, "sing-box")
@@ -362,7 +406,11 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 		return fail("engine_result_unknown")
 	}
 	unitPath := m.unitPath(c.Name)
-	if unit, err := os.ReadFile(unitPath); err == nil && !m.ownsUnit(unit) {
+	if unit, err := os.ReadFile(unitPath); c.Name == "sing-box" && old.Installed {
+		if err != nil || !bytes.Equal(unit, m.unit(c.Name, dir)) && !m.singboxUnitOwned(dir, unit) {
+			return fail("engine_external")
+		}
+	} else if err == nil && !m.ownsUnit(unit) {
 		return fail("engine_external")
 	}
 	if operation == v1.EngineSingboxUserOperation {
@@ -449,7 +497,7 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			reportFailure(ctx, err)
 			return fail("engine_io_failed")
 		}
-		if err = m.save(ctx, c.Name, managedState{id, c, true}); err != nil {
+		if err = m.save(ctx, c.Name, managedState{EngineID: id, Command: c, Installed: true}); err != nil {
 			reportFailure(ctx, err)
 			return fail("engine_io_failed")
 		}
@@ -526,12 +574,12 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 		next.Version = c.Version
 		next.Revision = c.Revision
 		if enabled(next) > 0 {
-			err = m.validate(ctx, dir, next, activeConfig(dir, c.Name))
+			err = m.validate(ctx, dir, next, activeConfig(dir, c.Name), old.SessionLimits)
 		}
 		if err == nil && r.Status == "running" {
 			err = m.ctl(ctx, c.Name, "restart")
 			if err == nil {
-				err = m.healthy(ctx, next)
+				err = m.healthyWithSessionLimits(ctx, next, old.SessionLimits)
 			}
 		}
 		if err != nil {
@@ -547,7 +595,7 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			if rollback == nil && r.Status == "running" {
 				rollback = m.ctl(recovery, c.Name, "restart")
 				if rollback == nil {
-					rollback = m.healthy(recovery, old.Command)
+					rollback = m.healthyWithSessionLimits(recovery, old.Command, old.SessionLimits)
 				}
 			}
 			if rollback != nil {
@@ -556,7 +604,7 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			}
 			return fail("engine_start_failed")
 		}
-		if err = m.save(ctx, c.Name, managedState{id, next, true}); err != nil {
+		if err = m.save(ctx, c.Name, managedState{EngineID: id, Command: next, Installed: true, SessionLimits: old.SessionLimits}); err != nil {
 			r.Status = "unknown"
 			reportFailure(ctx, err)
 			return fail("engine_io_failed")
@@ -581,11 +629,11 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 				return fail("engine_io_failed")
 			}
 		}
-		if c.Name == "realm" && admissionPolicyExists(dir) {
-			if err := setRelayAdmission(ctx, v1.EngineCommand{}, false); err != nil {
+		if c.Name == "realm" && (admissionPolicyExists(dir) || hasRelayFlowLimits(old.SessionLimits)) {
+			if err := setRelayAdmission(ctx, v1.EngineCommand{}, false, nil); err != nil {
 				return fail("engine_result_unknown")
 			}
-			if err := os.Remove(filepath.Join(dir, "admission.json")); err != nil {
+			if err := os.Remove(filepath.Join(dir, "admission.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return fail("engine_io_failed")
 			}
 		}
@@ -601,7 +649,7 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			reportFailure(ctx, err)
 			return fail("engine_io_failed")
 		}
-		if err = m.save(ctx, c.Name, managedState{id, c, false}); err != nil {
+		if err = m.save(ctx, c.Name, managedState{EngineID: id, Command: c, Installed: false}); err != nil {
 			reportFailure(ctx, err)
 			return fail("engine_io_failed")
 		}
@@ -617,12 +665,12 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 		if err := checkpoint(ctx, "inspect"); err != nil {
 			return fail("engine_io_failed")
 		}
-		if c.Name == "realm" && (admissionPolicyExists(dir) || relayBlocked(old.Command)) && setRelayAdmission(ctx, old.Command, true) != nil {
+		if c.Name == "realm" && (admissionPolicyExists(dir) || relayBlocked(old.Command) || hasRelayFlowLimits(old.SessionLimits)) && setRelayAdmission(ctx, old.Command, true, old.SessionLimits) != nil {
 			return fail("engine_result_unknown")
 		}
-		splitConfig := c.Name == "sing-box" && activeConfig(dir, c.Name) == filepath.Join(dir, "conf.d")
-		if len(old.Command.Services) > 0 || splitConfig {
-			if splitConfig {
+		_, configErr := os.Lstat(activeConfig(dir, c.Name))
+		if len(old.Command.Services) > 0 || c.Name == "sing-box" && !os.IsNotExist(configErr) {
+			if c.Name == "sing-box" {
 				var err error
 				if managedSingbox != nil {
 					err = m.verifySingboxSelection(ctx, dir, managedSingbox.Current, r.Status == "running")
@@ -641,7 +689,7 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 					return fail("engine_config_unavailable")
 				}
 			} else {
-				expected, err := m.renderManaged(dir, old.Command)
+				expected, err := m.renderManaged(dir, old.Command, old.SessionLimits)
 				if err != nil {
 					reportReason(ctx, "无法根据节点保存的状态重建已应用配置", nil)
 					return fail("engine_config_unavailable")
@@ -656,7 +704,7 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 					return fail("engine_config_unavailable")
 				}
 			}
-			if c.RelayProbe == nil && managedSingbox == nil && r.Status == "running" && m.healthy(ctx, old.Command) != nil {
+			if c.RelayProbe == nil && managedSingbox == nil && r.Status == "running" && m.healthyWithSessionLimits(ctx, old.Command, old.SessionLimits) != nil {
 				r.Status = "degraded"
 				return fail("engine_result_unknown")
 			}
@@ -694,7 +742,7 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 				}
 			}
 			if !empty && !old.Command.UsesSharedUsers() {
-				if _, err = m.readEngineConfiguration(dir, old.Command); err != nil {
+				if _, err = m.readEngineConfiguration(dir, old.Command, old.SessionLimits); err != nil {
 					return fail("engine_config_unavailable")
 				}
 			}
@@ -707,7 +755,7 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			r.RecoveryRevision = &old.Command.Revision
 		}
 		if c.IncludeConfig {
-			config, err := m.readEngineConfiguration(dir, old.Command)
+			config, err := m.readEngineConfiguration(dir, old.Command, old.SessionLimits)
 			if err != nil {
 				return fail("engine_config_unavailable")
 			}
@@ -730,17 +778,17 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			return fail("engine_io_failed")
 		}
 		r.Status = "stopped"
-		if c.Name == "realm" && admissionPolicyExists(dir) && m.saveAdmission(ctx, dir, id, current) != nil {
+		if c.Name == "realm" && (admissionPolicyExists(dir) || hasRelayFlowLimits(old.SessionLimits)) && m.saveAdmission(ctx, dir, id, current, old.SessionLimits) != nil {
 			return fail("engine_result_unknown")
 		}
 	} else if operation == "engine.start" {
-		if c.Name == "realm" && admissionPolicyExists(dir) && m.saveAdmission(ctx, dir, id, current) != nil {
+		if c.Name == "realm" && (admissionPolicyExists(dir) || hasRelayFlowLimits(old.SessionLimits)) && m.saveAdmission(ctx, dir, id, current, old.SessionLimits) != nil {
 			return fail("engine_result_unknown")
 		}
 		if enabled(current) == 0 {
 			return fail("engine_invalid_config")
 		}
-		health := func() error { return m.healthy(ctx, current) }
+		health := func() error { return m.healthyWithSessionLimits(ctx, current, old.SessionLimits) }
 		if managedSingbox != nil {
 			health = func() error { return m.verifySingboxSelection(ctx, dir, managedSingbox.Current, true) }
 		}
@@ -756,7 +804,7 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 		}
 		r.Status = "running"
 	}
-	if err = m.save(ctx, c.Name, managedState{id, current, true}); err != nil {
+	if err = m.save(ctx, c.Name, managedState{EngineID: id, Command: current, Installed: true, SessionLimits: old.SessionLimits}); err != nil {
 		reportFailure(ctx, err)
 		return fail("engine_io_failed")
 	}
@@ -777,7 +825,7 @@ func configName(name string) string {
 	}
 	return "config.json"
 }
-func (m *Managed) validate(ctx context.Context, dir string, c v1.EngineCommand, path string) error {
+func (m *Managed) validate(ctx context.Context, dir string, c v1.EngineCommand, path string, limits *config.EngineSessionLimits) error {
 	if err := checkpoint(ctx, "validate"); err != nil {
 		return err
 	}
@@ -789,17 +837,13 @@ func (m *Managed) validate(ctx context.Context, dir string, c v1.EngineCommand, 
 				return err
 			}
 		}
-		flag := "-c"
-		if filepath.Base(path) != "config.json" {
-			flag = "-C"
-		}
-		return m.run(ctx, binary, "check", flag, path)
+		return m.run(ctx, binary, "check", "-C", path)
 	case "xray":
 		return m.run(ctx, binary, "run", "-test", "-c", path)
 	case "realm":
 		// Realm 2.9.6 has no check/test command. Accept only the exact
 		// deterministic config rendered from the validated structured command.
-		expected, err := Render(c)
+		expected, err := m.renderManaged(dir, c, limits)
 		if err != nil {
 			return err
 		}
@@ -815,6 +859,9 @@ func (m *Managed) validate(ctx context.Context, dir string, c v1.EngineCommand, 
 	return errors.New("unsupported engine")
 }
 func (m *Managed) healthy(ctx context.Context, c v1.EngineCommand) error {
+	return m.healthyWithSessionLimits(ctx, c, nil)
+}
+func (m *Managed) healthyWithSessionLimits(ctx context.Context, c v1.EngineCommand, limits *config.EngineSessionLimits) error {
 	if err := checkpoint(ctx, "health"); err != nil {
 		return err
 	}
@@ -825,15 +872,16 @@ func (m *Managed) healthy(ctx context.Context, c v1.EngineCommand) error {
 		}
 	}
 	pending := all
+	limitedTCP := c.Name == "realm" && limits != nil && limits.TCPFlowsPerListener != 0
 	for attempt := 0; attempt < 10; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if m.ctl(ctx, c.Name, "is-active") == nil {
-			failed := m.failedListeners(ctx, pending, nil)
+			failed := m.failedListeners(ctx, pending, nil, limitedTCP)
 			if len(failed) == 0 && len(pending) < len(all) {
 				// A listener that passed an earlier round may have gone down.
-				failed = m.failedListeners(ctx, all, pending)
+				failed = m.failedListeners(ctx, all, pending, limitedTCP)
 			}
 			if len(failed) == 0 {
 				return ctx.Err()
@@ -854,7 +902,7 @@ func (m *Managed) healthy(ctx context.Context, c v1.EngineCommand) error {
 	reportReason(ctx, "引擎进程或监听端口未通过健康检查", nil)
 	return errors.New("health failed")
 }
-func (m *Managed) failedListeners(ctx context.Context, services, checked []*v1.EngineService) []*v1.EngineService {
+func (m *Managed) failedListeners(ctx context.Context, services, checked []*v1.EngineService, limitedTCP bool) []*v1.EngineService {
 	var failed []*v1.EngineService
 	var udpSockets map[netip.AddrPort]bool
 	checkedUDP := false
@@ -869,7 +917,7 @@ func (m *Managed) failedListeners(ctx context.Context, services, checked []*v1.E
 		}
 		host := localProbeHost(service.ListenHost)
 		var err error
-		if service.AdmissionBlocked && service.Protocol != "udp" {
+		if (service.AdmissionBlocked || limitedTCP) && service.Protocol != "udp" {
 			if !checkedTCP {
 				blockedTCP, err = realmListenerSockets(ctx, "/proc", m.root, "tcp", "0A")
 				checkedTCP = true
@@ -927,6 +975,15 @@ func (m *Managed) apply(ctx context.Context, id string, c v1.EngineCommand, old 
 	if err := preflight(ctx, c, old.Command, r.Status == "running"); err != nil {
 		return fail(err.Error())
 	}
+	if c.Name == "realm" && hasRelayFlowLimits(m.sessionLimits) {
+		if err := m.refreshRealmAdmissionHelper(ctx, dir); err != nil {
+			reportFailure(ctx, err)
+			if errors.Is(err, os.ErrPermission) {
+				return fail("engine_external")
+			}
+			return fail("engine_io_failed")
+		}
+	}
 	if err := checkpoint(ctx, "apply_config"); err != nil {
 		return fail("engine_io_failed")
 	}
@@ -955,7 +1012,7 @@ func (m *Managed) apply(ctx context.Context, id string, c v1.EngineCommand, old 
 		}
 		return fail(code)
 	}
-	rollbackAdmission, err := m.stageBaseAdmission(ctx, dir, id, c, old.Command)
+	rollbackAdmission, err := m.stageBaseAdmission(ctx, dir, id, c, old)
 	if err != nil {
 		recoverCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
@@ -966,6 +1023,10 @@ func (m *Managed) apply(ctx context.Context, id string, c v1.EngineCommand, old 
 		if rollbackConfig(recoverCtx) != nil || gateErr != nil {
 			return fail("engine_rollback_failed")
 		}
+		if errors.Is(err, errRelayFlowLimitsUnavailable) {
+			reportFailure(ctx, err)
+			return fail("engine_dependency_missing")
+		}
 		return fail("engine_result_unknown")
 	}
 	running := c.RunIntent == "running" && enabled(c) > 0
@@ -975,7 +1036,7 @@ func (m *Managed) apply(ctx context.Context, id string, c v1.EngineCommand, old 
 			err = m.ctl(ctx, c.Name, "restart")
 		}
 		if err == nil {
-			err = m.healthy(ctx, c)
+			err = m.healthyWithSessionLimits(ctx, c, m.sessionLimits)
 		}
 	} else {
 		err = m.ctl(ctx, c.Name, "disable")
@@ -984,7 +1045,7 @@ func (m *Managed) apply(ctx context.Context, id string, c v1.EngineCommand, old 
 		}
 	}
 	if err == nil && rollbackAdmission != nil {
-		err = setRelayAdmission(ctx, c, false)
+		err = setRelayAdmission(ctx, c, false, m.sessionLimits)
 	}
 	if err != nil {
 		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -1005,7 +1066,7 @@ func (m *Managed) apply(ctx context.Context, id string, c v1.EngineCommand, old 
 		if rollback == nil && r.Status == "running" {
 			rollback = m.ctl(recovery, c.Name, "restart")
 			if rollback == nil {
-				rollback = m.healthy(recovery, old.Command)
+				rollback = m.healthyWithSessionLimits(recovery, old.Command, old.SessionLimits)
 			}
 		} else if rollback == nil {
 			rollback = m.ctl(recovery, c.Name, "stop")
@@ -1023,7 +1084,7 @@ func (m *Managed) apply(ctx context.Context, id string, c v1.EngineCommand, old 
 		}
 		return fail("engine_start_failed")
 	}
-	if err = m.save(ctx, c.Name, managedState{id, c, true}); err != nil {
+	if err = m.save(ctx, c.Name, managedState{EngineID: id, Command: c, Installed: true, SessionLimits: m.sessionLimits}); err != nil {
 		r.Status = "unknown"
 		reportFailure(ctx, err)
 		return fail("engine_io_failed")
@@ -1038,7 +1099,7 @@ func (m *Managed) apply(ctx context.Context, id string, c v1.EngineCommand, old 
 func (m *Managed) prepareSingle(ctx context.Context, dir string, c v1.EngineCommand) (func(context.Context) error, func(), string) {
 	target := filepath.Join(dir, configName(c.Name))
 	staging := filepath.Join(dir, "pending-"+configName(c.Name))
-	data, err := m.renderManaged(dir, c)
+	data, err := m.renderManaged(dir, c, m.sessionLimits)
 	if err != nil {
 		return nil, nil, "engine_invalid_config"
 	}
@@ -1046,7 +1107,7 @@ func (m *Managed) prepareSingle(ctx context.Context, dir string, c v1.EngineComm
 		return nil, nil, "engine_io_failed"
 	}
 	defer os.Remove(staging)
-	if enabled(c) > 0 && m.validate(ctx, dir, c, staging) != nil {
+	if enabled(c) > 0 && m.validate(ctx, dir, c, staging, m.sessionLimits) != nil {
 		return nil, nil, "engine_invalid_config"
 	}
 	if err := checkpoint(ctx, "apply_config"); err != nil {

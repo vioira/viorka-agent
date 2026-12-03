@@ -106,7 +106,7 @@ func TestTelemetryWSSRealSocketReceiptAndControl(t *testing.T) {
 	port := bridge.attach()
 	defer port.close()
 	result := make(chan error, 1)
-	go func() { result <- bridge.delivery()(ctx, frame, "batch-wss", 1) }()
+	go func() { result <- bridge.delivery()(ctx, frame, "batch-wss", 1, nil) }()
 	request := waitFrame(t, port)
 	if err = port.write(request, func(ctx context.Context, raw []byte) error { return conn.Write(ctx, websocket.MessageText, raw) }); err != nil {
 		t.Fatal(err)
@@ -143,7 +143,7 @@ func TestTelemetryWSSPortGenerationAndLateReceipt(t *testing.T) {
 	old := bridge.attach()
 	oldDelivery := bridge.delivery()
 	result := make(chan error, 1)
-	go func() { result <- oldDelivery(ctx, []byte("{}"), "old", 1) }()
+	go func() { result <- oldDelivery(ctx, []byte("{}"), "old", 1, nil) }()
 	request := waitFrame(t, old)
 	if err := old.write(request, func(context.Context, []byte) error { return nil }); err != nil {
 		t.Fatal(err)
@@ -153,10 +153,10 @@ func TestTelemetryWSSPortGenerationAndLateReceipt(t *testing.T) {
 	if err := waitDelivery(t, result); err == nil {
 		t.Fatal("reconnect accepted old frame")
 	}
-	if err := oldDelivery(ctx, []byte("{}"), "next-fragment", 1); err == nil {
+	if err := oldDelivery(ctx, []byte("{}"), "next-fragment", 1, nil); err == nil {
 		t.Fatal("old window crossed new connection")
 	}
-	go func() { result <- bridge.delivery()(ctx, []byte("{}"), "new", 1) }()
+	go func() { result <- bridge.delivery()(ctx, []byte("{}"), "new", 1, nil) }()
 	request = waitFrame(t, next)
 	if err := next.write(request, func(context.Context, []byte) error { return nil }); err != nil {
 		t.Fatal(err)
@@ -185,7 +185,7 @@ func TestTelemetryWSSMalformedAndRejectedReceipt(t *testing.T) {
 		var bridge telemetryWSS
 		port := bridge.attach()
 		result := make(chan error, 1)
-		go func() { result <- bridge.delivery()(ctx, []byte("{}"), "batch", 1) }()
+		go func() { result <- bridge.delivery()(ctx, []byte("{}"), "batch", 1, nil) }()
 		request := waitFrame(t, port)
 		if err := port.write(request, func(context.Context, []byte) error { return nil }); err != nil {
 			t.Fatal(err)
@@ -212,9 +212,10 @@ func TestTelemetryWSSSplitWindowCannotCrossReconnect(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	flight := &telemetryFlight{samples: window.pending}
-	window.pending = nil
-	window.bytes = 0
+	flight := &telemetryFlight{}
+	for window.pending.len() > 0 {
+		flight.add(window.pending.pop())
+	}
 	window.inflight = flight
 	var bridge telemetryWSS
 	port := bridge.attach()
@@ -225,7 +226,7 @@ func TestTelemetryWSSSplitWindowCannotCrossReconnect(t *testing.T) {
 	transmit := client.telemetryTransport(fixture.NodeID, fixture.RunID, bridge.delivery)
 	result := make(chan error, 1)
 	go func() {
-		result <- transmit(ctx, telemetryTransmission{send: &telemetrySend{flight: flight}, credential: sessionCredential{Changed: make(chan struct{})}, report: 60})
+		result <- transmit(ctx, telemetryTransmission{send: &telemetrySend{flight: flight}, credential: sessionCredential{Changed: make(chan struct{})}})
 	}()
 	request := waitFrame(t, port)
 	if request.count >= 300 {
@@ -254,7 +255,7 @@ func TestTelemetryWSSSplitWindowCannotCrossReconnect(t *testing.T) {
 		t.Fatal("partial receipt progress lost", flight.acknowledged, request.count)
 	}
 	window.complete(flight, false)
-	if len(window.pending) == 0 || window.pending[0].sequence != request.count+1 {
+	if window.pending.len() == 0 || window.pending.at(0).sequence != request.count+1 {
 		t.Fatal("confirmed prefix replayed or suffix lost")
 	}
 }
@@ -275,11 +276,11 @@ func TestTelemetryWSSIdentityRejectionBlocksSharedSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	transmit := client.telemetryTransport(fixture.NodeID, fixture.RunID, func() telemetryFrameDelivery {
-		return func(context.Context, []byte, string, uint64) error {
+		return func(context.Context, []byte, string, uint64, []*v1.TelemetryDailyTraffic) error {
 			return &telemetryUploadError{Code: "identity_revoked"}
 		}
 	})
-	err = transmit(context.Background(), telemetryTransmission{send: &telemetrySend{flight: flight}, credential: credential, report: 60})
+	err = transmit(context.Background(), telemetryTransmission{send: &telemetrySend{flight: flight}, credential: credential})
 	var failure *telemetryUploadError
 	if !errors.As(err, &failure) || failure.Code != "identity_revoked" {
 		t.Fatalf("wrong rejection: %v", err)

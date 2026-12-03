@@ -11,6 +11,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/vioira/viorka-agent/internal/config"
 	managed "github.com/vioira/viorka-agent/internal/runtime"
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
@@ -68,7 +69,7 @@ func (e *Executor) ExecuteEngine(ctx context.Context, d v1.TaskDispatch) (reply 
 	if d.Operation == v1.EngineRecoverOperation || d.Operation == v1.EngineUserListOperation ||
 		d.Operation == v1.EngineSingboxUserOperation && (d.Engine.SingboxUsers.Action == "inspect" || d.Engine.SingboxUsers.Action == "collect") {
 		stage = "inspect"
-		return runEngineTask(ctx, d, logger, nil)
+		return runEngineTask(ctx, d, logger, e.EngineProfile, e.EngineSessionLimits, nil)
 	}
 	stage = "journal_read"
 	journal := map[string]engineEntry{}
@@ -112,7 +113,7 @@ func (e *Executor) ExecuteEngine(ctx context.Context, d v1.TaskDispatch) (reply 
 	}
 	logger.Debug("Engine task intent persisted")
 	stage = "runtime"
-	reply, err = runEngineTask(ctx, d, logger, func(next string) error {
+	reply, err = runEngineTask(ctx, d, logger, e.EngineProfile, e.EngineSessionLimits, func(next string) error {
 		item.Stage = next
 		journal[d.IdempotencyKey] = item
 		return e.store.Write("engine-tasks.json", journal)
@@ -130,7 +131,7 @@ func (e *Executor) ExecuteEngine(ctx context.Context, d v1.TaskDispatch) (reply 
 	return reply, nil
 }
 
-func runEngineTask(ctx context.Context, d v1.TaskDispatch, logger *slog.Logger, persist func(string) error) (v1.TaskReply, error) {
+func runEngineTask(ctx context.Context, d v1.TaskDispatch, logger *slog.Logger, engineProfile string, sessionLimits *config.EngineSessionLimits, persist func(string) error) (v1.TaskReply, error) {
 	bounded, cancel := context.WithDeadline(ctx, d.DeadlineAt)
 	defer cancel()
 	bounded, diagnostics := managed.TrackDiagnostics(bounded, persist)
@@ -139,7 +140,7 @@ func runEngineTask(ctx context.Context, d v1.TaskDispatch, logger *slog.Logger, 
 	if bounded.Err() != nil {
 		result = v1.EngineResult{Name: d.Engine.Name, Version: d.Engine.Version, Revision: d.Engine.Revision, Status: "unknown", ErrorCode: "deadline_exceeded"}
 	} else {
-		result, err = managed.NewManaged(logger).Execute(bounded, d.ResourceID, d.Operation, *d.Engine)
+		result, err = managed.NewManaged(logger).WithEngineProfile(engineProfile).WithSessionLimits(sessionLimits).Execute(bounded, d.ResourceID, d.Operation, *d.Engine)
 		if err != nil {
 			return v1.TaskReply{}, err
 		}

@@ -78,7 +78,7 @@ func TestRealmNativeMixedForward(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { process.Process.Kill(); process.Wait() }()
-	for len(managed.failedListeners(ctx, cmd.Services, nil)) > 0 {
+	for len(managed.failedListeners(ctx, cmd.Services, nil, false)) > 0 {
 		select {
 		case <-ctx.Done():
 			t.Fatal("Realm listeners did not become healthy", ctx.Err())

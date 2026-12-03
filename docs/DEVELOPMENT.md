@@ -111,3 +111,17 @@ make release
 
 - 交叉编译通过与 `go test -c` 通过不代表目标发行版已完成真实运行验收。
 - 本地单元测试使用临时目录、procfs/sysfs 夹具与模拟 supervisor；真实 Debian/Ubuntu/Alpine 宿主机上的长稳监控、低内存 cgroup 压测、NAT 网关保活及外部代理客户端穿透连通性须单独开展实机验证并如实记录。
+
+### 低配 NAT VPS 长稳采样
+
+在测试节点的网络命名空间内运行采样器。用实际的 Agent 和代理进程 PID 替换示例值。`--cgroup` 可选，应指向同时覆盖被测进程的 cgroup v2 目录。
+
+```sh
+python3 scripts/nat-resource-sample.py \
+  --process agent=1234 --process proxy=1235 \
+  --duration 86400 --interval 10 > nat-resources.jsonl
+```
+
+从另一台机器经供应商公网映射发送实际代理请求。记录 TCP/UDP 并发、吞吐、失败数，以及跨空闲超时的长连接和静默会话结果。另安排一次只切断 Agent 到 Panel 的管理连接，保留代理流量，重连后核对普通指标回填及原始采样时段。
+
+JSONL 最后一行给出采样峰值和 `complete`。进程数据含 RSS、RSS 高水位、可读取时的 PSS、CPU、线程和 FD；网络数据按网络命名空间统计 TCP、UDP、TIME_WAIT 和可见的 conntrack 条目，包含同命名空间其他进程。供应商 NAT 槽位需从外部连通性或供应商指标核对。RSS 高水位和 cgroup 内存峰值从进程或组创建时累积，10 秒一次的采样可能错过瞬态 FD 和连接峰值。
