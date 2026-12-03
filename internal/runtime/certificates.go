@@ -262,6 +262,12 @@ func (m *Managed) SyncCertificate(ctx context.Context, c *v1.CertificateSyncComm
 		result.ErrorCode = "cert_result_unknown"
 		return result
 	}
+	unlock, err := lockSingboxLifecycle(ctx)
+	if err != nil {
+		result.ErrorCode = "cert_result_unknown"
+		return result
+	}
+	defer unlock()
 	if code := m.stageCertificate(ctx, c); code != "" {
 		result.ErrorCode = code
 		return result
@@ -383,7 +389,7 @@ func (m *Managed) revertCertificate(ctx context.Context, c *v1.CertificateSyncCo
 	if change.rollback(ctx) != nil {
 		return fail()
 	}
-	if old.Status == "running" && (m.ctl(ctx, r.Name, "restart") != nil || m.healthy(ctx, *old.Command) != nil) {
+	if old.Status == "running" && (m.ctl(ctx, r.Name, "restart") != nil || m.healthyCertificateRuntime(ctx, old.EngineID, *old.Command) != nil) {
 		return fail()
 	}
 	if old.Status == "stopped" {
@@ -440,7 +446,12 @@ func (m *Managed) rotateCertificate(ctx context.Context, c *v1.CertificateSyncCo
 	}
 	change.previous = old
 	if changed {
-		change.rollback, change.cleanup, code = m.prepareConfig(ctx, filepath.Join(m.root, next.Name), next)
+		dir := filepath.Join(m.root, next.Name)
+		if next.Name == "sing-box" && singboxUserJournalExists(dir) {
+			change.rollback, change.cleanup, code = m.stageSingboxCertificate(ctx, dir, old.EngineID, next)
+		} else {
+			change.rollback, change.cleanup, code = m.prepareConfig(ctx, dir, next)
+		}
 		if code != "" {
 			if code == "engine_rollback_failed" {
 				result.Status = "degraded"
@@ -457,7 +468,7 @@ func (m *Managed) rotateCertificate(ctx context.Context, c *v1.CertificateSyncCo
 		if changed && m.ctl(ctx, next.Name, "restart") != nil {
 			failure = "cert_apply_failed"
 		}
-		if failure == "" && m.healthy(ctx, next) != nil {
+		if failure == "" && m.healthyCertificateRuntime(ctx, old.EngineID, next) != nil {
 			failure = "cert_handshake_mismatch"
 		}
 	}

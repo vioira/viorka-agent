@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
@@ -31,6 +32,7 @@ type managedState struct {
 	Installed bool             `json:"installed"`
 }
 type Managed struct {
+	trafficMu      sync.Mutex
 	trafficOffset  int
 	logger         *slog.Logger
 	supported      func() bool
@@ -228,11 +230,17 @@ func (m *Managed) external(name string) bool {
 	return false
 }
 func (m *Managed) unit(name, dir string) []byte {
+	return m.managedUnit(name, dir, false)
+}
+func (m *Managed) managedUnit(name, dir string, singboxBootstrapEnabled bool) []byte {
 	binary := filepath.Join(dir, name)
 	config := filepath.Join(dir, "config.json")
 	args := "run -c " + config
 	if name == "sing-box" {
 		args = "run -C " + filepath.Join(dir, "conf.d")
+		if singboxBootstrapEnabled {
+			binary, args = filepath.Join(dir, singboxBootstrap), "singbox-start"
+		}
 	}
 	if name == "realm" {
 		config = filepath.Join(dir, "config.toml")
@@ -261,6 +269,13 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 	}
 	if c.Validate(operation) != nil || !m.supported() {
 		return fail("engine_unsupported")
+	}
+	if c.Name == "sing-box" {
+		unlock, err := lockSingboxLifecycle(ctx)
+		if err != nil {
+			return fail("deadline_exceeded")
+		}
+		defer unlock()
 	}
 	if operation == v1.EngineRecoverOperation {
 		if err := checkpoint(ctx, "inspect"); err != nil {
@@ -310,12 +325,48 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 	} else {
 		r.Status = "not_installed"
 	}
-	if operation != v1.EngineUserOperation && operation != v1.EngineUserListOperation && old.Command.Revision >= c.Revision && !c.RecoveryCheck {
+	reconciledBase := false
+	if c.Name == "sing-box" && old.Installed && (operation == "engine.apply" || operation == "engine.inspect") && singboxUserJournalExists(dir) {
+		journal, err := loadSingboxUserJournal(dir, id)
+		if err != nil {
+			return fail("engine_config_unavailable")
+		}
+		if journal.Pending != nil && journal.Pending.BatchID == "" {
+			unit, err := os.ReadFile(m.unitPath("sing-box"))
+			if err != nil || !m.singboxUnitOwned(dir, unit, false) {
+				return fail("engine_external")
+			}
+			status, code := m.recoveryStatus(ctx, "sing-box")
+			if code != "" {
+				return fail(code)
+			}
+			_, running, err := m.reconcileSingboxSwitch(ctx, dir, &journal, status == "running")
+			if err != nil {
+				return fail("engine_result_unknown")
+			}
+			old, err = m.state(c.Name)
+			if err != nil {
+				return fail("engine_io_failed")
+			}
+			r.Status = "stopped"
+			if running {
+				r.Status = "running"
+			}
+			reconciledBase = true
+			if operation == "engine.apply" && old.Command.Revision == c.Revision && singboxDigest(old.Command) == singboxDigest(c) {
+				return r, nil
+			}
+		}
+	}
+	if operation != v1.EngineUserOperation && operation != v1.EngineUserListOperation && operation != v1.EngineSingboxUserOperation && old.Command.Revision >= c.Revision && !c.RecoveryCheck && !(reconciledBase && operation == "engine.inspect") {
 		return fail("engine_result_unknown")
 	}
 	unitPath := m.unitPath(c.Name)
 	if unit, err := os.ReadFile(unitPath); err == nil && !m.ownsUnit(unit) {
 		return fail("engine_external")
+	}
+	if operation == v1.EngineSingboxUserOperation {
+		return m.executeSingboxBatch(ctx, dir, old, c, r), nil
 	}
 	if operation == v1.EngineUserOperation || operation == v1.EngineUserListOperation {
 		if !old.Installed || old.Command.Revision != c.Revision || old.Command.Version != c.Version || old.EngineID != id {
@@ -352,6 +403,9 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 		if old.Installed || m.detectExternal(c.Name) {
 			return fail("engine_external")
 		}
+		if c.SingboxMetering && probeSingboxMeter(ctx) != nil {
+			return fail("engine_dependency_missing")
+		}
 		binary, err := m.download(ctx, release, dir)
 		if err != nil {
 			code := err.Error()
@@ -382,8 +436,11 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 				return fail("engine_io_failed")
 			}
 		}
+		if c.SingboxMetering && m.installSingboxBootstrap(ctx, dir) != nil {
+			return fail("engine_io_failed")
+		}
 		m.logger.Debug("Engine service install", "openrc", m.openrc)
-		if err = atomicEngineFile(unitPath, m.unit(c.Name, dir), m.unitMode()); err != nil {
+		if err = atomicEngineFile(unitPath, m.managedUnit(c.Name, dir, c.SingboxMetering), m.unitMode()); err != nil {
 			m.logger.Error("Engine service install failed", "error", err)
 			reportFailure(ctx, err)
 			return fail("engine_io_failed")
@@ -414,6 +471,28 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			return r, nil
 		}
 		return fail("engine_unsupported")
+	}
+	var managedSingbox *singboxUserJournal
+	if c.Name == "sing-box" && singboxUserJournalExists(dir) {
+		journal, err := loadSingboxUserJournal(dir, id)
+		if err != nil {
+			return fail("engine_config_unavailable")
+		}
+		if journal.Pending != nil {
+			// Stopping is safe when a transition has no verifiable outcome.
+			// Preserve the original revision fence for batch reconciliation.
+			if operation == "engine.stop" {
+				if m.ctl(ctx, c.Name, "disable") != nil || m.ctl(ctx, c.Name, "stop") != nil {
+					return fail("engine_io_failed")
+				}
+				r.Status = "stopped"
+			}
+			return fail("engine_result_unknown")
+		}
+		managedSingbox = &journal
+		if operation == "engine.uninstall" && (len(journal.Current.grants()) != 0 || len(journal.Tails) != 0) || operation == "engine.upgrade" && old.Command.SingboxMetering {
+			return fail("engine_invalid_config")
+		}
 	}
 	if operation == "engine.upgrade" {
 		if old.Command.Version == c.Version {
@@ -489,6 +568,19 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			reportFailure(ctx, err)
 			return fail("engine_io_failed")
 		}
+		if managedSingbox != nil {
+			if dropSingboxMeter(ctx) != nil {
+				return fail("engine_result_unknown")
+			}
+			previous := managedSingbox.Current.Generation
+			managedSingbox.Current, managedSingbox.Last = singboxUserConfig{}, nil
+			if managedSingbox.save(ctx, dir) != nil || selectSingboxLink(dir, "") != nil {
+				return fail("engine_io_failed")
+			}
+			if previous != "" && os.RemoveAll(filepath.Join(dir, previous)) != nil {
+				return fail("engine_io_failed")
+			}
+		}
 		if c.Name == "realm" && admissionPolicyExists(dir) {
 			if err := setRelayAdmission(ctx, v1.EngineCommand{}, false); err != nil {
 				return fail("engine_result_unknown")
@@ -531,7 +623,13 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 		splitConfig := c.Name == "sing-box" && activeConfig(dir, c.Name) == filepath.Join(dir, "conf.d")
 		if len(old.Command.Services) > 0 || splitConfig {
 			if splitConfig {
-				if err := inspectSingbox(dir, old.Command); err != nil {
+				var err error
+				if managedSingbox != nil {
+					err = m.verifySingboxSelection(ctx, dir, managedSingbox.Current, r.Status == "running")
+				} else {
+					err = inspectSingbox(dir, old.Command)
+				}
+				if err != nil {
 					switch {
 					case errors.Is(err, errSingboxConfigMismatch):
 						reportReason(ctx, "sing-box 配置文件与最后应用的配置不一致", nil)
@@ -558,7 +656,7 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 					return fail("engine_config_unavailable")
 				}
 			}
-			if c.RelayProbe == nil && r.Status == "running" && m.healthy(ctx, old.Command) != nil {
+			if c.RelayProbe == nil && managedSingbox == nil && r.Status == "running" && m.healthy(ctx, old.Command) != nil {
 				r.Status = "degraded"
 				return fail("engine_result_unknown")
 			}
@@ -618,6 +716,9 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 		return r, nil
 	}
 	if operation == "engine.apply" {
+		if c.Name == "sing-box" && (c.SingboxMetering || old.Command.SingboxMetering || managedSingbox != nil) {
+			return m.applySingboxSharedBase(ctx, dir, old, c, r), nil
+		}
 		return m.apply(ctx, id, c, old, r)
 	}
 	current := old.Command
@@ -639,7 +740,11 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 		if enabled(current) == 0 {
 			return fail("engine_invalid_config")
 		}
-		if m.ctl(ctx, c.Name, "enable") != nil || m.ctl(ctx, c.Name, "start") != nil || m.healthy(ctx, current) != nil {
+		health := func() error { return m.healthy(ctx, current) }
+		if managedSingbox != nil {
+			health = func() error { return m.verifySingboxSelection(ctx, dir, managedSingbox.Current, true) }
+		}
+		if m.ctl(ctx, c.Name, "enable") != nil || m.ctl(ctx, c.Name, "start") != nil || health() != nil {
 			recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			defer cancel()
 			if m.ctl(recovery, c.Name, "disable") != nil || m.ctl(recovery, c.Name, "stop") != nil {
@@ -815,6 +920,9 @@ func (m *Managed) apply(ctx context.Context, id string, c v1.EngineCommand, old 
 	dir := filepath.Join(m.root, c.Name)
 	if err := checkpoint(ctx, "preflight"); err != nil {
 		return fail("engine_io_failed")
+	}
+	if c.SingboxMetering && probeSingboxMeter(ctx) != nil {
+		return fail("engine_dependency_missing")
 	}
 	if err := preflight(ctx, c, old.Command, r.Status == "running"); err != nil {
 		return fail(err.Error())

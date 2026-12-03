@@ -93,7 +93,16 @@ func (m *Managed) observeManaged(ctx context.Context, name string, checkHealth b
 			expected = m.unit(name, dir)
 		}
 	}
-	if !bytes.Equal(unit, expected) {
+	var singbox *singboxUserJournal
+	if name == "sing-box" && singboxUserJournalExists(dir) {
+		journal, err := loadSingboxUserJournal(dir, state.EngineID)
+		if err != nil || journal.Pending != nil {
+			return nil, "engine_result_unknown"
+		}
+		singbox = &journal
+	}
+	wrapped := name == "sing-box" && (state.Command.SingboxMetering || singbox != nil) && m.singboxUnitOwned(dir, unit, false)
+	if !wrapped && !bytes.Equal(unit, expected) {
 		return nil, "engine_external"
 	}
 
@@ -122,7 +131,11 @@ func (m *Managed) observeManaged(ctx context.Context, name string, checkHealth b
 	}
 	if !snapshot.Unconfigured {
 		if name == "sing-box" && config == filepath.Join(dir, "conf.d") {
-			if err := inspectSingbox(dir, command); err != nil {
+			if singbox != nil {
+				if !wrapped || inspectSingboxWithUsers(dir, command, singbox.Current.grants()) != nil || checkHealth && m.verifySingboxSelection(ctx, dir, singbox.Current, snapshot.Status == "running") != nil {
+					return nil, "engine_config_unavailable"
+				}
+			} else if err := inspectSingbox(dir, command); err != nil {
 				return nil, "engine_config_unavailable"
 			}
 		} else {
@@ -136,7 +149,7 @@ func (m *Managed) observeManaged(ctx context.Context, name string, checkHealth b
 				return nil, "engine_config_unavailable"
 			}
 		}
-		if checkHealth && snapshot.Status == "running" && m.healthy(ctx, command) != nil {
+		if checkHealth && singbox == nil && snapshot.Status == "running" && m.healthy(ctx, command) != nil {
 			return nil, "engine_result_unknown"
 		}
 		if err := m.loadEndpointBackup(snapshot); err != nil {

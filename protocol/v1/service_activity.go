@@ -38,6 +38,9 @@ func validUserTraffic(samples []*EngineUserTraffic) bool {
 			return false
 		}
 		key := sampleKey{sample.EngineID, sample.ServiceID, sample.GrantID, sample.Version}
+		if (sample.CredentialVersion == nil) != (sample.EngineRevision == nil) || sample.CredentialVersion != nil && *sample.CredentialVersion > sample.Version {
+			return false
+		}
 		if _, ok := seen[key]; ok {
 			return false
 		}

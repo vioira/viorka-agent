@@ -4,7 +4,9 @@ import (
 	"crypto/ecdh"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"math"
 	"net/netip"
 	"regexp"
 	"strings"
@@ -69,6 +71,156 @@ const EngineCapability = "engine.manage.v8"
 const EngineUserCapability = "engine.user.xray.v1"
 const EngineUserListOperation = "engine.user.list"
 const EngineUserOperation = "engine.user.change"
+const EngineSingboxUserCapability = "engine.user.singbox.v1"
+const EngineSingboxUserOperation = "engine.singbox.users"
+
+const MaxSingboxUserChanges = 96
+const MaxSingboxActiveGrants = 256
+
+// Leave room for the management envelope, task metadata and engine revision.
+const MaxSingboxUserBatchBytes = 56 << 10
+
+var singboxBatchID = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+// SingboxSharedServiceSupported is the pinned engine's personal credential matrix.
+// VLESS REALITY uses the implicit protocol in EngineService.
+func SingboxSharedServiceSupported(protocol, method string) bool {
+	switch protocol {
+	case "", "hysteria2", "tuic", "socks5", "http":
+		return method == ""
+	case "shadowsocks":
+		return ShadowsocksKeySize(method) >= 0 && method != "2022-blake3-chacha20-poly1305"
+	}
+	return false
+}
+
+// ValidSingboxSharedCredentials checks the credential against the published
+// service after the Agent has verified the batch and found the service.
+func ValidSingboxSharedCredentials(service *EngineService, grant *EngineSingboxGrantChange) bool {
+	if service == nil || grant == nil || !service.SharedUsers || !SingboxSharedServiceSupported(service.Protocol, service.Method) {
+		return false
+	}
+	user, password, uuid := grant.Username, grant.Password, grant.Uuid
+	if service.Protocol == "socks5" || service.Protocol == "http" {
+		return uuid == "" && plainProxyCredential.MatchString(user) && !strings.Contains(user, ":") && plainProxyCredential.MatchString(password)
+	}
+	if user != "" {
+		return false
+	}
+	switch service.Protocol {
+	case "":
+		return password == "" && tuicUUID.MatchString(uuid)
+	case "hysteria2":
+		return uuid == "" && len(password) > 0 && len(password) <= 1024
+	case "tuic":
+		return tuicUUID.MatchString(uuid) && len(password) > 0 && len(password) <= 1024
+	case "shadowsocks":
+		return uuid == "" && ValidShadowsocksPassword(service.Method, password) && password != service.Password
+	}
+	return false
+}
+
+func validSingboxUserBatch(batch *EngineSingboxUserBatch) bool {
+	if !singboxBatchID.MatchString(batch.BatchID) {
+		return false
+	}
+	switch batch.Action {
+	case "inspect", "collect":
+		return len(batch.Changes) == 0 && len(batch.Settled) == 0
+	case "settle":
+		return len(batch.Changes) == 0 && len(batch.Settled) > 0 && validSingboxCounters(batch.Settled)
+	case "sync":
+	default:
+		return false
+	}
+	if len(batch.Settled) != 0 || len(batch.Changes) == 0 || len(batch.Changes) > MaxSingboxUserChanges {
+		return false
+	}
+	seen := make(map[string]bool, len(batch.Changes))
+	for _, grant := range batch.Changes {
+		if grant == nil || !relayRuleID.MatchString(grant.GrantID) || seen[grant.GrantID] || !relayRuleID.MatchString(grant.ServiceID) ||
+			grant.Version == 0 || grant.Version > 1<<53-1 || grant.CredentialVersion == 0 || grant.CredentialVersion > grant.Version {
+			return false
+		}
+		seen[grant.GrantID] = true
+		switch grant.Action {
+		case "ensure":
+			if grant.Uuid == "" && grant.Password == "" || grant.Uuid != "" && !tuicUUID.MatchString(grant.Uuid) ||
+				len(grant.Password) > 1024 || grant.Username != "" && (!plainProxyCredential.MatchString(grant.Username) || strings.Contains(grant.Username, ":")) {
+				return false
+			}
+		case "revoke":
+			if grant.Uuid != "" || grant.Username != "" || grant.Password != "" {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	encoded, err := json.Marshal(batch)
+	return err == nil && len(encoded) <= MaxSingboxUserBatchBytes
+}
+
+func ValidSingboxCounter(sample *EngineSingboxCounter) bool {
+	return sample != nil && relayRuleID.MatchString(sample.ServiceID) && relayRuleID.MatchString(sample.GrantID) &&
+		sample.CredentialVersion > 0 && sample.CredentialVersion <= 1<<53-1 && singboxBatchID.MatchString(sample.Generation) &&
+		sample.Uplink <= math.MaxInt64 && sample.Downlink <= math.MaxInt64 && (!sample.Missing || sample.Uplink == 0 && sample.Downlink == 0)
+}
+
+func validSingboxCounters(samples []*EngineSingboxCounter) bool {
+	if len(samples) > MaxSingboxUserChanges {
+		return false
+	}
+	type identity struct {
+		grant, generation string
+		credential        uint64
+	}
+	seen := make(map[identity]bool, len(samples))
+	for _, sample := range samples {
+		if !ValidSingboxCounter(sample) {
+			return false
+		}
+		key := identity{sample.GrantID, sample.Generation, sample.CredentialVersion}
+		if seen[key] {
+			return false
+		}
+		seen[key] = true
+	}
+	return true
+}
+
+// ValidSingboxBatchResult checks reply shape. The receiver also matches every
+// result to the authenticated node, dispatched attempt and persisted intent.
+func ValidSingboxBatchResult(result *EngineSingboxBatchResult) bool {
+	if result == nil || !singboxBatchID.MatchString(result.BatchID) {
+		return false
+	}
+	switch result.State {
+	case "absent", "pending", "settled":
+		return len(result.Grants) == 0 && len(result.Counters) == 0
+	case "collected":
+		return len(result.Grants) == 0 && validSingboxCounters(result.Counters)
+	case "applied", "rolled_back":
+	default:
+		return false
+	}
+	if len(result.Counters) != 0 || len(result.Grants) > MaxSingboxUserChanges {
+		return false
+	}
+	seen := make(map[string]bool, len(result.Grants))
+	for _, grant := range result.Grants {
+		if grant == nil || !relayRuleID.MatchString(grant.ServiceID) || !relayRuleID.MatchString(grant.GrantID) || seen[grant.GrantID] ||
+			grant.Version == 0 || grant.Version > 1<<53-1 || grant.CredentialVersion == 0 || grant.CredentialVersion > grant.Version || grant.Present != (grant.Meter != nil) {
+			return false
+		}
+		if meter := grant.Meter; meter != nil && (!ValidSingboxCounter(meter) || meter.Missing || meter.ServiceID != grant.ServiceID ||
+			meter.GrantID != grant.GrantID || meter.CredentialVersion != grant.CredentialVersion) {
+			return false
+		}
+		seen[grant.GrantID] = true
+	}
+	return true
+}
 
 type EngineUserTraffic = TelemetryEngineUserTraffic
 
@@ -86,7 +238,7 @@ func (c EngineCommand) UsesSharedUsers() bool {
 
 func EngineOperation(op string) bool {
 	switch op {
-	case "engine.install", "engine.upgrade", "engine.start", "engine.stop", "engine.uninstall", "engine.apply", "engine.inspect", EngineRecoverOperation, EngineUserOperation, EngineUserListOperation:
+	case "engine.install", "engine.upgrade", "engine.start", "engine.stop", "engine.uninstall", "engine.apply", "engine.inspect", EngineRecoverOperation, EngineUserOperation, EngineUserListOperation, EngineSingboxUserOperation:
 		return true
 	}
 	return false
@@ -94,6 +246,16 @@ func EngineOperation(op string) bool {
 func (c EngineCommand) Validate(operation string) error {
 	bad := errors.New("invalid engine command")
 	if c.RelayAdmissionOnly && (operation != "engine.apply" || c.Name != "realm" || c.Version != EngineVersion("realm")) {
+		return bad
+	}
+	pinnedSingbox := c.Name == "sing-box" && c.Version == EngineVersion("sing-box")
+	if c.SingboxMetering && (!pinnedSingbox || operation != "engine.install" && operation != "engine.apply") {
+		return bad
+	}
+	if (operation == EngineSingboxUserOperation) != (c.SingboxUsers != nil) {
+		return bad
+	}
+	if batch := c.SingboxUsers; batch != nil && (!pinnedSingbox || c.Revision == 0 || c.AllowUnreachable || !validSingboxUserBatch(batch)) {
 		return bad
 	}
 	if (operation == EngineUserListOperation) != (c.UserList != nil) {
@@ -181,14 +343,32 @@ func (c EngineCommand) Validate(operation string) error {
 		if s.AdmissionBlocked && c.Name != "realm" {
 			return bad
 		}
-		if s.SharedUsers && (c.Name != "xray" || c.Version != EngineVersion("xray") || s.Protocol != "" || s.Uuid != "") {
-			return bad
+		if s.SharedUsers {
+			switch c.Name {
+			case "xray":
+				if c.Version != EngineVersion("xray") || s.Protocol != "" || s.Uuid != "" {
+					return bad
+				}
+			case "sing-box":
+				if !pinnedSingbox || !c.SingboxMetering || !SingboxSharedServiceSupported(s.Protocol, s.Method) || s.Username != "" || s.Uuid != "" {
+					return bad
+				}
+				if s.Protocol == "shadowsocks" && ShadowsocksKeySize(s.Method) > 0 {
+					if !ValidShadowsocksPassword(s.Method, s.Password) {
+						return bad
+					}
+				} else if s.Password != "" {
+					return bad
+				}
+			default:
+				return bad
+			}
 		}
 		if !s.validCertificateReference() {
 			return bad
 		}
 		if IsPlainProxyInbound(s.Protocol) {
-			if c.Name == "realm" || !validPlainProxyCredentials(s) ||
+			if c.Name == "realm" || !s.SharedUsers && !validPlainProxyCredentials(s) ||
 				s.Method != "" || s.CertificateID != "" || s.TargetHost != "" || s.TargetPort != 0 ||
 				s.ServerName != "" || s.PrivateKey != "" || s.Uuid != "" || len(s.ShortIds) != 0 {
 				return bad
@@ -199,7 +379,8 @@ func (c EngineCommand) Validate(operation string) error {
 			return bad
 		}
 		if IsQUICInbound(s.Protocol) {
-			if c.Name == "realm" || s.Protocol == "tuic" && c.Name != "sing-box" || !relayRuleID.MatchString(s.CertificateID) || !engineHost(s.ServerName) || s.Method != "" || s.TargetHost != "" || s.TargetPort != 0 || s.PrivateKey != "" || len(s.ShortIds) != 0 || len(s.Password) == 0 || len(s.Password) > 1024 || s.Protocol == "tuic" && !tuicUUID.MatchString(s.Uuid) || s.Protocol == "hysteria2" && s.Uuid != "" {
+			if c.Name == "realm" || s.Protocol == "tuic" && c.Name != "sing-box" || !relayRuleID.MatchString(s.CertificateID) || !engineHost(s.ServerName) || s.Method != "" || s.TargetHost != "" || s.TargetPort != 0 || s.PrivateKey != "" || len(s.ShortIds) != 0 ||
+				!s.SharedUsers && (len(s.Password) == 0 || len(s.Password) > 1024 || s.Protocol == "tuic" && !tuicUUID.MatchString(s.Uuid) || s.Protocol == "hysteria2" && s.Uuid != "") {
 				return bad
 			}
 			if _, err := netip.ParseAddr(s.ServerName); err == nil {
@@ -211,7 +392,7 @@ func (c EngineCommand) Validate(operation string) error {
 			return bad
 		}
 		if s.Protocol == "shadowsocks" {
-			if c.Name == "realm" || !ValidShadowsocksPassword(s.Method, s.Password) || s.TargetHost != "" || s.TargetPort != 0 || s.ServerName != "" || s.PrivateKey != "" || s.Uuid != "" || len(s.ShortIds) != 0 {
+			if c.Name == "realm" || !s.SharedUsers && !ValidShadowsocksPassword(s.Method, s.Password) || s.TargetHost != "" || s.TargetPort != 0 || s.ServerName != "" || s.PrivateKey != "" || s.Uuid != "" || len(s.ShortIds) != 0 {
 				return bad
 			}
 			continue

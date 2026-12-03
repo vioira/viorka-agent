@@ -356,6 +356,10 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 	if relayAdmission {
 		capabilities = append(capabilities, v1.EngineRelayAdmissionCapability)
 	}
+	singboxUsers := c.telemetryEnabled && managed.SupportsSingboxUsers()
+	if singboxUsers {
+		capabilities = append(capabilities, v1.EngineSingboxUserCapability)
+	}
 	quicEnabled := managed.Supported() && managed.SupportsQUIC()
 	if quicEnabled {
 		capabilities = append(capabilities, v1.Hysteria2Capability, v1.TUICCapability, v1.CertificateCapability, v1.RealmUDPCapability)
@@ -843,6 +847,9 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 				}
 				if d.Engine != nil && (d.Operation == v1.EngineUserOperation || d.Operation == v1.EngineUserListOperation || d.Engine.UsesSharedUsers()) && (!managed.Supported() || !c.telemetryEnabled) {
 					return connectionError("task", "shared_users_unavailable", nil)
+				}
+				if d.Engine != nil && d.Engine.Name == "sing-box" && (d.Engine.SingboxMetering || d.Operation == v1.EngineSingboxUserOperation || d.Engine.UsesSharedUsers()) && !singboxUsers {
+					return connectionError("task", "singbox_users_unavailable", nil)
 				}
 				if d.Engine != nil && !quicEnabled {
 					for _, svc := range d.Engine.Services {

@@ -45,6 +45,17 @@ func Main(args []string, out, errOut io.Writer) int {
 		}
 	}
 	switch args[0] {
+	case "singbox-start":
+		if len(args) != 1 || runtime.GOOS != "linux" || os.Geteuid() != 0 {
+			return 1
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		if err := managed.LaunchManagedSingbox(ctx); err != nil {
+			fmt.Fprintln(errOut, "受管 sing-box 配置或计量恢复失败")
+			return 1
+		}
+		return 0
 	case "realm-admission":
 		if len(args) != 1 || runtime.GOOS != "linux" || os.Geteuid() != 0 {
 			return 1

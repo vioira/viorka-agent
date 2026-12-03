@@ -17,6 +17,13 @@ func Render(c v1.EngineCommand) ([]byte, error) {
 }
 
 func renderWithGrants(c v1.EngineCommand, dir string, grants map[string]v1.EngineUserChange) ([]byte, error) {
+	if c.Name == "sing-box" {
+		config, err := renderSingboxNative(c, nil)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(config)
+	}
 	if err := c.Validate("engine.apply"); err != nil {
 		return nil, err
 	}
@@ -43,13 +50,7 @@ func renderWithGrants(c v1.EngineCommand, dir string, grants map[string]v1.Engin
 		} else if v1.IsPlainProxyInbound(s.Protocol) {
 			inbounds = append(inbounds, plainProxyInbound(c.Name, s))
 		} else if s.Protocol == "shadowsocks" {
-			if c.Name == "sing-box" {
-				inbounds = append(inbounds, map[string]any{"type": s.Protocol, "tag": s.ID, "listen": s.ListenHost, "listen_port": s.ListenPort, "network": "tcp", "method": s.Method, "password": s.Password})
-			} else {
-				inbounds = append(inbounds, map[string]any{"protocol": s.Protocol, "tag": s.ID, "listen": s.ListenHost, "port": s.ListenPort, "settings": map[string]any{"network": "tcp", "method": s.Method, "password": s.Password}})
-			}
-		} else if c.Name == "sing-box" {
-			inbounds = append(inbounds, map[string]any{"type": "vless", "tag": s.ID, "listen": s.ListenHost, "listen_port": s.ListenPort, "users": []any{map[string]any{"uuid": s.Uuid, "flow": "xtls-rprx-vision"}}, "tls": map[string]any{"enabled": true, "server_name": s.ServerName, "reality": map[string]any{"enabled": true, "private_key": s.PrivateKey, "short_id": s.ShortIds, "handshake": map[string]any{"server": s.TargetHost, "server_port": s.TargetPort}}}})
+			inbounds = append(inbounds, map[string]any{"protocol": s.Protocol, "tag": s.ID, "listen": s.ListenHost, "port": s.ListenPort, "settings": map[string]any{"network": "tcp", "method": s.Method, "password": s.Password}})
 		} else {
 			var clients any = []any{map[string]any{"id": s.Uuid, "flow": "xtls-rprx-vision"}}
 			if s.SharedUsers {
@@ -57,12 +58,6 @@ func renderWithGrants(c v1.EngineCommand, dir string, grants map[string]v1.Engin
 			}
 			inbounds = append(inbounds, map[string]any{"tag": s.ID, "listen": s.ListenHost, "port": s.ListenPort, "protocol": "vless", "settings": map[string]any{"decryption": "none", "clients": clients}, "streamSettings": map[string]any{"network": "raw", "security": "reality", "realitySettings": map[string]any{"show": false, "target": net.JoinHostPort(s.TargetHost, strconv.FormatUint(s.TargetPort, 10)), "serverNames": []string{s.ServerName}, "privateKey": s.PrivateKey, "shortIds": s.ShortIds}}})
 		}
-	}
-	if c.Name == "sing-box" {
-		config := singboxEgress(c)
-		config["log"] = map[string]any{"disabled": true}
-		config["inbounds"] = inbounds
-		return json.Marshal(config)
 	}
 	config := map[string]any{"log": map[string]any{"access": "none", "error": "none", "loglevel": "none"}, "inbounds": inbounds, "outbounds": []any{map[string]any{"protocol": "freedom", "tag": "direct"}}}
 	if c.UsesSharedUsers() {

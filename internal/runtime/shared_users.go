@@ -426,24 +426,58 @@ func primeUserCounter(ctx context.Context, dir string, g v1.EngineUserChange) er
 }
 
 func (m *Managed) UserTraffic(ctx context.Context) ([]*v1.EngineUserTraffic, bool, bool) {
+	xray, warmed := m.xrayUserTraffic(ctx)
+	singbox := m.singboxUserTraffic(ctx)
+	// Interleave the two producers before pagination so a large set from one
+	// engine cannot starve the other or the Xray warm-up continuation.
+	samples := make([]*v1.EngineUserTraffic, 0, len(xray)+len(singbox))
+	for i := 0; i < max(len(xray), len(singbox)); i++ {
+		if i < len(xray) {
+			samples = append(samples, xray[i])
+		}
+		if i < len(singbox) {
+			samples = append(samples, singbox[i])
+		}
+	}
+	m.trafficMu.Lock()
+	defer m.trafficMu.Unlock()
+	const pageSize = 96
+	if len(samples) <= pageSize {
+		m.trafficOffset = 0
+		return samples, warmed, warmed
+	}
+	offset := m.trafficOffset
+	if offset >= len(samples) {
+		offset = 0
+	}
+	end := min(offset+pageSize, len(samples))
+	more := end < len(samples)
+	m.trafficOffset = 0
+	if more {
+		m.trafficOffset = end
+	}
+	return samples[offset:end], true, more || warmed
+}
+
+func (m *Managed) xrayUserTraffic(ctx context.Context) ([]*v1.EngineUserTraffic, bool) {
 	sharedUserMutex.Lock()
 	defer sharedUserMutex.Unlock()
 	dir := filepath.Join(m.root, "xray")
 	state, err := m.state("xray")
 	if err != nil || !state.Installed || !state.Command.UsesSharedUsers() {
-		return nil, false, false
+		return nil, false
 	}
 	ledger, err := loadGrants(dir)
 	if err != nil || ledger.EngineID != state.EngineID {
-		return nil, false, false
+		return nil, false
 	}
 	before, err := xrayGeneration(dir)
 	if err != nil {
-		return nil, false, false
+		return nil, false
 	}
 	counters, err := xrayCounters(ctx, dir, "user>>>vu.")
 	if err != nil {
-		return nil, false, false
+		return nil, false
 	}
 	// A restarted process has no counters for idle identities. Warm a bounded
 	// group and request another real measurement whenever we made progress.
@@ -462,7 +496,7 @@ func (m *Managed) UserTraffic(ctx context.Context) ([]*v1.EngineUserTraffic, boo
 	stop()
 	after, err := xrayGeneration(dir)
 	if err != nil || before != after {
-		return nil, false, false
+		return nil, false
 	}
 	samples := make([]*v1.EngineUserTraffic, 0, len(counters))
 	for label, p := range counters {
@@ -484,22 +518,7 @@ func (m *Managed) UserTraffic(ctx context.Context) ([]*v1.EngineUserTraffic, boo
 		a, b := samples[i], samples[j]
 		return a.GrantID < b.GrantID || a.GrantID == b.GrantID && a.Version < b.Version
 	})
-	const pageSize = 96
-	if len(samples) <= pageSize {
-		m.trafficOffset = 0
-		return samples, warmed > 0, warmed > 0
-	}
-	offset := m.trafficOffset
-	if offset >= len(samples) {
-		offset = 0
-	}
-	end := min(offset+pageSize, len(samples))
-	more := end < len(samples)
-	m.trafficOffset = 0
-	if more {
-		m.trafficOffset = end
-	}
-	return samples[offset:end], true, more || warmed > 0
+	return samples, warmed > 0
 }
 
 // Alias-free sorted pagination lets a restored Panel discover identities which

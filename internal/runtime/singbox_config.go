@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,28 +16,25 @@ import (
 
 // Each service ID is validated by the protocol before becoming a filename.
 func renderSingboxFiles(c v1.EngineCommand) (map[string][]byte, error) {
-	data, err := Render(c)
+	return renderSingboxFilesWithUsers(c, nil)
+}
+
+func renderSingboxFilesWithUsers(c v1.EngineCommand, grants []singboxGrant) (map[string][]byte, error) {
+	config, err := renderSingboxNative(c, grants)
 	if err != nil {
 		return nil, err
 	}
-	var full struct {
-		Inbounds []json.RawMessage `json:"inbounds"`
+	log := map[string]any{"level": "warn", "timestamp": true}
+	if c.UsesSharedUsers() {
+		log = config["log"].(map[string]any)
 	}
-	if err = json.Unmarshal(data, &full); err != nil {
-		return nil, err
+	docs := map[string]map[string]any{
+		"00-base.json":   {"log": log, "outbounds": []any{map[string]any{"type": "direct", "tag": "direct"}}},
+		"00-egress.json": {"outbounds": config["outbounds"], "dns": config["dns"], "route": config["route"]},
 	}
-	docs := map[string]any{
-		"00-base.json": map[string]any{"log": map[string]any{"level": "warn", "timestamp": true}, "outbounds": []any{map[string]any{"type": "direct", "tag": "direct"}}},
+	for _, inbound := range config["inbounds"].([]map[string]any) {
+		docs["01-"+inbound["tag"].(string)+".json"] = map[string]any{"inbounds": []map[string]any{inbound}}
 	}
-	index := 0
-	for _, service := range c.Services {
-		if !service.Enabled {
-			continue
-		}
-		docs["01-"+service.ID+".json"] = map[string]any{"inbounds": []json.RawMessage{full.Inbounds[index]}}
-		index++
-	}
-	docs["00-egress.json"] = singboxEgress(c)
 	files := make(map[string][]byte, len(docs))
 	for name, doc := range docs {
 		b, err := json.MarshalIndent(doc, "", "  ")
@@ -114,6 +112,10 @@ func switchSingbox(dir, generation string) error {
 var errSingboxConfigMismatch = errors.New("sing-box configuration differs from applied state")
 
 func inspectSingbox(dir string, c v1.EngineCommand) error {
+	return inspectSingboxWithUsers(dir, c, nil)
+}
+
+func inspectSingboxWithUsers(dir string, c v1.EngineCommand, grants []singboxGrant) error {
 	generation, err := singboxGeneration(dir)
 	if err != nil {
 		return err
@@ -121,7 +123,11 @@ func inspectSingbox(dir string, c v1.EngineCommand) error {
 	if generation == "" {
 		return os.ErrNotExist
 	}
-	expected, err := renderSingboxFiles(c)
+	return inspectSingboxGeneration(dir, generation, c, grants)
+}
+
+func inspectSingboxGeneration(dir, generation string, c v1.EngineCommand, grants []singboxGrant) error {
+	expected, err := renderSingboxFilesWithUsers(c, grants)
 	if err != nil {
 		return err
 	}
@@ -156,6 +162,41 @@ func inspectSingbox(dir string, c v1.EngineCommand) error {
 		if !bytes.Equal(want, actual) {
 			return errSingboxConfigMismatch
 		}
+	}
+	return nil
+}
+
+var errSingboxInvalidConfig = errors.New("invalid sing-box configuration")
+
+// stageSingboxUsers checks a private candidate without selecting it. The caller
+// owns the generation after success and may activate it only after the meter
+// and durable withdrawal fence are ready.
+func (m *Managed) stageSingboxUsers(ctx context.Context, dir string, c v1.EngineCommand, grants []singboxGrant) (string, error) {
+	files, err := renderSingboxFilesWithUsers(c, grants)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", errSingboxInvalidConfig, err)
+	}
+	stage, err := os.MkdirTemp(dir, ".conf-")
+	if err != nil {
+		return "", err
+	}
+	if err = m.writeSingboxStage(ctx, dir, stage, c, files); err != nil {
+		return "", errors.Join(err, os.RemoveAll(stage))
+	}
+	return filepath.Base(stage), nil
+}
+
+func (m *Managed) writeSingboxStage(ctx context.Context, dir, stage string, c v1.EngineCommand, files map[string][]byte) error {
+	for name, data := range files {
+		if err := atomicEngineFile(filepath.Join(stage, name), data, 0600); err != nil {
+			return err
+		}
+	}
+	if err := syncEngineDir(dir); err != nil {
+		return err
+	}
+	if err := m.validate(ctx, dir, c, stage); err != nil {
+		return fmt.Errorf("%w: %w", errSingboxInvalidConfig, err)
 	}
 	return nil
 }
@@ -196,16 +237,11 @@ func (m *Managed) prepareConfig(ctx context.Context, dir string, c v1.EngineComm
 			_ = os.RemoveAll(stage)
 		}
 	}
-	for name, data := range files {
-		if err = atomicEngineFile(filepath.Join(stage, name), data, 0600); err != nil {
-			return nil, cleanup, "engine_io_failed"
+	if err = m.writeSingboxStage(ctx, dir, stage, c, files); err != nil {
+		if errors.Is(err, errSingboxInvalidConfig) {
+			return nil, cleanup, "engine_invalid_config"
 		}
-	}
-	if err = syncEngineDir(dir); err != nil {
 		return nil, cleanup, "engine_io_failed"
-	}
-	if err = m.validate(ctx, dir, c, stage); err != nil {
-		return nil, cleanup, "engine_invalid_config"
 	}
 	rollback := func(recovery context.Context) error {
 		if err := switchSingbox(dir, previous); err != nil {
