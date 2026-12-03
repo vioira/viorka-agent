@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -255,6 +256,77 @@ func TestStoppedSingboxInspectReportsConfigurationMismatch(t *testing.T) {
 	}
 }
 
+func TestSingboxStartReportsFailureBeforeRollback(t *testing.T) {
+	for _, tc := range []struct{ stage, message, operations string }{
+		{"enable", "权限不足，无法完成操作", "enable,disable,stop"},
+		{"start", "权限不足，无法完成操作", "enable,start,disable,stop"},
+		{"health", "操作失败，请查看节点运行日志", "enable,start,disable,stop"},
+	} {
+		t.Run(tc.stage, func(t *testing.T) {
+			m, dir, applied := singboxFixture(t)
+			m.openrc, m.supported = false, func() bool { return true }
+			if err := os.Chmod(m.root, 0700); err != nil {
+				t.Fatal(err)
+			}
+			applied.RunIntent = "stopped"
+			applied.SingboxMetering = true
+			generation, err := m.stageSingboxUsers(t.Context(), dir, applied, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := selectSingboxLink(dir, generation); err != nil {
+				t.Fatal(err)
+			}
+			journal := singboxUserJournal{EngineID: "engine", Current: singboxUserConfig{Generation: generation, Command: applied}}
+			if err := journal.save(t.Context(), dir); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(m.unitPath(applied.Name), m.managedUnit(applied.Name, dir, true), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.save(t.Context(), applied.Name, managedState{EngineID: "engine", Command: applied, Installed: true}); err != nil {
+				t.Fatal(err)
+			}
+			binary := filepath.Join(dir, applied.Name)
+			var operations []string
+			m.run = func(_ context.Context, path string, args ...string) error {
+				if path == binary && len(args) == 1 && args[0] == "version" {
+					return nil
+				}
+				if path != systemctl() || len(args) != 2 {
+					t.Fatalf("unexpected command during start: %s %v", path, args)
+				}
+				if args[0] == "is-active" {
+					return errors.New("inactive")
+				}
+				operations = append(operations, args[0])
+				if args[0] == tc.stage {
+					return os.ErrPermission
+				}
+				return nil
+			}
+			m.readSupervisor = func(context.Context, io.Writer, string, ...string) error { return os.ErrPermission }
+			ctx, diagnostics := TrackDiagnostics(t.Context(), nil)
+			start := v1.EngineCommand{Name: applied.Name, Version: applied.Version, Revision: applied.Revision + 1, RunIntent: "running"}
+			result, err := m.Execute(ctx, "engine", "engine.start", start)
+			if err != nil || result.Status != "stopped" || result.ErrorCode != "engine_start_failed" {
+				t.Fatalf("failed start: %+v, %v", result, err)
+			}
+			diagnostic := diagnostics.Result(result.ErrorCode)
+			if diagnostic == nil || !v1.ValidEngineDiagnostic(diagnostic) || diagnostic.Stage != tc.stage || diagnostic.Message != tc.message {
+				t.Fatalf("lost supervisor failure: %+v", diagnostic)
+			}
+			if got := strings.Join(operations, ","); got != tc.operations {
+				t.Fatalf("expected rollback after supervisor failure, got %s", got)
+			}
+			state, err := m.state(applied.Name)
+			if err != nil || state.Command.Revision != applied.Revision || state.Command.RunIntent != "stopped" {
+				t.Fatalf("failed start changed the applied state: %+v, %v", state, err)
+			}
+		})
+	}
+}
+
 func TestSingboxRejectsUnmanagedDirectoryAndEscapingLink(t *testing.T) {
 	for _, kind := range []string{"directory", "link", "dangling"} {
 		t.Run(kind, func(t *testing.T) {
@@ -311,9 +383,13 @@ func TestSingboxFailedApplyRestoresPriorGeneration(t *testing.T) {
 		}
 		return nil
 	}
-	r, err := m.apply(context.Background(), "engine", c, old, v1.EngineResult{Status: "stopped"})
+	ctx, diagnostics := TrackDiagnostics(t.Context(), nil)
+	r, err := m.apply(ctx, "engine", c, old, v1.EngineResult{Status: "stopped"})
 	if err != nil || r.ErrorCode != "engine_start_failed" {
 		t.Fatalf("%+v %v", r, err)
+	}
+	if diagnostic := diagnostics.Result(r.ErrorCode); diagnostic == nil || !v1.ValidEngineDiagnostic(diagnostic) || diagnostic.Stage != "stop" {
+		t.Fatalf("lost supervisor failure: %+v", diagnostic)
 	}
 	if current, err := singboxGeneration(dir); err != nil || current != previous {
 		t.Fatal("prior configuration not restored", current, err)

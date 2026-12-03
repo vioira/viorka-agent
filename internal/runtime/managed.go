@@ -790,9 +790,22 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 		}
 		health := func() error { return m.healthyWithSessionLimits(ctx, current, old.SessionLimits) }
 		if managedSingbox != nil {
-			health = func() error { return m.verifySingboxSelection(ctx, dir, managedSingbox.Current, true) }
+			health = func() error {
+				if err := checkpoint(ctx, "health"); err != nil {
+					return err
+				}
+				return m.verifySingboxSelection(ctx, dir, managedSingbox.Current, true)
+			}
 		}
-		if m.ctl(ctx, c.Name, "enable") != nil || m.ctl(ctx, c.Name, "start") != nil || health() != nil {
+		err := m.ctl(ctx, c.Name, "enable")
+		if err == nil {
+			err = m.ctl(ctx, c.Name, "start")
+		}
+		if err == nil {
+			err = health()
+		}
+		if err != nil {
+			reportUnrecordedFailure(ctx, err)
 			recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			defer cancel()
 			if m.ctl(recovery, c.Name, "disable") != nil || m.ctl(recovery, c.Name, "stop") != nil {
@@ -1048,6 +1061,7 @@ func (m *Managed) apply(ctx context.Context, id string, c v1.EngineCommand, old 
 		err = setRelayAdmission(ctx, c, false, m.sessionLimits)
 	}
 	if err != nil {
+		reportUnrecordedFailure(ctx, err)
 		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 		m.logger.Warn("Engine configuration rollback started")

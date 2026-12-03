@@ -703,6 +703,7 @@ func (m *Managed) applySingboxSharedBase(ctx context.Context, dir string, state 
 		}
 		return r
 	}
+	reportUnrecordedFailure(ctx, err)
 	fallback, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	if p.Rollback.Generation == "" && !wasRunning {

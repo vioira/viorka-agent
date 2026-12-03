@@ -63,6 +63,13 @@ func reportFailure(ctx context.Context, err error) {
 	}
 }
 
+func reportUnrecordedFailure(ctx context.Context, err error) {
+	d, _ := ctx.Value(diagnosticKey{}).(*Diagnostics)
+	if d != nil && d.failure == nil {
+		reportFailure(ctx, err)
+	}
+}
+
 func safeFailure(err error) string {
 	var exit *exec.ExitError
 	var network net.Error
