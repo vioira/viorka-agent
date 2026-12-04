@@ -156,3 +156,55 @@ func TestTelemetryRunnerOrdinaryWSSThenRealtime(t *testing.T) {
 		t.Fatal("live frame timeout")
 	}
 }
+
+func TestGrantMeterWakeCoalescesDuringCollection(t *testing.T) {
+	at := time.Now()
+	settings := v1.DefaultTelemetrySettings()
+	noop := func(context.Context, time.Time) (any, error) { return nil, nil }
+	started := make(chan struct{}, 2)
+	release := make(chan struct{}, 2)
+	sources := telemetrySources{fast: noop, full: noop, ip: noop, save: func(context.Context, time.Time, bool) error { return nil },
+		meterEnabled: func() bool { return true },
+		meter: func(ctx context.Context, _ time.Time) (any, error) {
+			started <- struct{}{}
+			select {
+			case <-release:
+				return userTrafficPage{}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+	}
+	s, err := newTelemetrySchedule(t.Context(), settings, 1, "session", at, sources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.cadence.full = at.Add(time.Minute)
+	r := startTelemetryRunner(t.Context(), s, sessionCredential{}, &telemetrySettings{current: &settings}, nil, func() time.Time { return at }, false)
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := r.stop(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
+	wait := func() {
+		t.Helper()
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("meter waited for periodic deadline")
+		}
+	}
+	r.requestMeter()
+	wait()
+	for range 20 {
+		r.requestMeter()
+	}
+	release <- struct{}{}
+	wait()
+	if len(r.meterWake) != 0 {
+		t.Fatal("burst scheduled more than one follow-up")
+	}
+	release <- struct{}{}
+}

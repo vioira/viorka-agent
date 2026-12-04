@@ -45,6 +45,7 @@ type telemetryDiagnostics struct {
 }
 type telemetryRunner struct {
 	diagnostics chan telemetryDiagnostics
+	meterWake   chan struct{}
 	events      chan telemetryEvent
 	controls    chan telemetryControl
 	done        chan struct{}
@@ -52,9 +53,18 @@ type telemetryRunner struct {
 	err         error // published by closing done
 }
 
+// requestMeter follows the successful task.result write on the management
+// socket. Bursts need just one fresh snapshot after the last grant change.
+func (r *telemetryRunner) requestMeter() {
+	select {
+	case r.meterWake <- struct{}{}:
+	default:
+	}
+}
+
 func startTelemetryRunner(parent context.Context, s *telemetrySchedule, credential sessionCredential, settings *telemetrySettings, transmit telemetryTransmit, now func() time.Time, awaitActivation bool) *telemetryRunner {
 	ctx, cancel := context.WithCancel(parent)
-	r := &telemetryRunner{diagnostics: make(chan telemetryDiagnostics, 1), events: make(chan telemetryEvent, 8), controls: make(chan telemetryControl, 8), done: make(chan struct{}), cancel: cancel}
+	r := &telemetryRunner{meterWake: make(chan struct{}, 1), diagnostics: make(chan telemetryDiagnostics, 1), events: make(chan telemetryEvent, 8), controls: make(chan telemetryControl, 8), done: make(chan struct{}), cancel: cancel}
 	go r.run(ctx, s, credential, settings, transmit, now, awaitActivation)
 	return r
 }
@@ -182,7 +192,17 @@ func (r *telemetryRunner) run(ctx context.Context, s *telemetrySchedule, credent
 			}
 		}
 		timer.Reset(delay)
+		// Leave a request queued while an older snapshot is being collected
+		// or paged. Its remaining pages cannot include a newer grant.
+		var meterWake <-chan struct{}
+		if !s.workers.meterBusy && s.meterNext.IsZero() {
+			meterWake = r.meterWake
+		}
 		select {
+		case <-meterWake:
+			if s.workers.meterEnabled != nil && s.workers.meterEnabled() {
+				s.meterNext = now()
+			}
 		case <-ctx.Done():
 			return
 		case <-timer.C:

@@ -828,6 +828,11 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 			if err = send(msg); err != nil {
 				return err
 			}
+			if dispatch.Operation == v1.EngineUserOperation && completed.reply.State == "succeeded" &&
+				completed.reply.Engine != nil && completed.reply.Engine.UserState != nil && !completed.reply.Engine.UserState.PersistencePending &&
+				c.telemetry != nil && c.userTrafficSupported.Load() {
+				c.telemetry.requestMeter()
+			}
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		case <-inventory:
