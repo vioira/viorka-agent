@@ -369,6 +369,10 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 	} else {
 		r.Status = "not_installed"
 	}
+	if old.Installed && c.IncludeConfig && old.Command.UsesSharedUsers() {
+		reportReason(ctx, "运行配置包含个人凭据，无法导出。可核对引擎状态。", nil)
+		return fail("engine_config_unavailable")
+	}
 	reconciledBase := false
 	if c.Name == "sing-box" && old.Installed && (operation == "engine.apply" || operation == "engine.inspect") && singboxUserJournalExists(dir) {
 		journal, err := loadSingboxUserJournal(dir, id)

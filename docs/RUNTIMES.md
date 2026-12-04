@@ -84,7 +84,7 @@ SOCKS5 与 HTTP 入口分别要求协商 `engine.inbound.socks5.v1` 和 `engine.
 ## 5. 只读检查、诊断与线路探测
 
 - **任务阶段诊断**。写入 `engine-tasks.json` 的引擎任务会更新执行阶段（`prepare`、`verify_binary`、`install_dependencies`、`download`、`checksum`、`extract`、`install_binary`、`install_service`、`backup`、`validate`、`preflight`、`apply_config`、`start`、`stop`、`enable`、`disable`、`inspect`、`health`、`rollback`、`persist_state`）。任务失败时返回脱敏诊断（阶段、分类原因、可选 HTTP 状态码或退出码）。若进程在任务中途异常中断，重投时直接返回 `engine_result_unknown`（`interrupted: true`）并拒绝重复执行副作用。
-- **读取生效配置（`include_config=true`）**：验证文件 `0600`、总大小不超过 32 KiB（JSON 编码上限 48 KiB）且与最后成功渲染结果字节一致后返回原生配置正文。
+- **读取生效配置（`include_config=true`）**要求文件权限为 `0600`，总大小不超过 32 KiB（JSON 编码上限 48 KiB），且与最后成功渲染结果字节一致。配置了个人凭据入口的引擎会为原生配置读取返回 `engine_config_unavailable`，常规检查仍可核对状态。
 - **Realm TCP 线路检查（`engine.relay.probe.v1`）**：在 `engine.inspect` 中携带 `relay_probe` 与 `applied_revision`，仅当受管 Realm 运行中、TCP 规则启用且本地修订匹配时，从本地 `state.json` 读取规则监听和目标地址执行限时 3 秒 TCP 拨号并分别回报结果（`passed`/`timeout`/`dns`/`refused`/`unreachable`），不接受请求中注入任意探测地址。
 
 ## 6. 当前未实现与验收边界

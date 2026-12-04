@@ -14,6 +14,10 @@ import (
 // Read the exact active, owned files and compare them with the last successful
 // command before returning any content. No draft rendering is exposed as a read.
 func (m *Managed) readEngineConfiguration(dir string, command v1.EngineCommand, limits *config.EngineSessionLimits) (*v1.EngineConfiguration, error) {
+	// Native files for shared services can contain every customer's credentials.
+	if command.UsesSharedUsers() {
+		return nil, os.ErrPermission
+	}
 	var expected map[string][]byte
 	base := dir
 	if command.Name == "sing-box" {
@@ -67,11 +71,6 @@ func (m *Managed) readEngineConfiguration(dir string, command v1.EngineCommand, 
 		total += len(data)
 		if total > v1.MaxEngineConfigurationBytes || !bytes.Equal(data, expected[name]) {
 			return nil, os.ErrInvalid
-		}
-		if command.UsesSharedUsers() {
-			// Native files include every customer's UUID. Configuration inspection
-			// must not hand them to a management caller.
-			return nil, os.ErrPermission
 		}
 		result.Files = append(result.Files, &v1.EngineConfigFile{Name: name, Content: string(data)})
 	}
