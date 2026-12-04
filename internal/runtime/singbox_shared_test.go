@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +17,98 @@ import (
 
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
+
+func TestSingboxMeterCleanupPrecedesDisable(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		metering bool
+	}{
+		{"enabled", true},
+		{"disabled_with_residual_counters", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			m, dir, base := singboxFixture(t)
+			m.openrc, m.supported = false, func() bool { return true }
+			if err := os.Chmod(m.root, 0700); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"sing-box", singboxBootstrap} {
+				if err := os.WriteFile(filepath.Join(dir, name), nil, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m.run = func(_ context.Context, path string, args ...string) error {
+				if path == systemctl() && args[0] == "is-active" {
+					return errors.New("inactive")
+				}
+				return nil
+			}
+			m.readSupervisor = func(_ context.Context, out io.Writer, _ string, _ ...string) error {
+				_, err := fmt.Fprintf(out, "ActiveState=inactive\nFragmentPath=%s\nDropInPaths=\nNeedDaemonReload=no\n", m.unitPath("sing-box"))
+				return err
+			}
+			base.Services, base.RunIntent, base.Revision, base.SingboxMetering = []*v1.EngineService{}, "stopped", 2, tc.metering
+			generation, err := m.stageSingboxUsers(ctx, dir, base, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := switchSingbox(dir, generation); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(m.unitPath("sing-box"), m.managedUnit("sing-box", dir, true), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.save(ctx, "sing-box", managedState{EngineID: "engine", Command: base, Installed: true}); err != nil {
+				t.Fatal(err)
+			}
+			journal := singboxUserJournal{EngineID: "engine", Current: singboxUserConfig{Generation: generation, Command: base}}
+			if err := journal.save(ctx, dir); err != nil {
+				t.Fatal(err)
+			}
+
+			dropCount := 0
+			m.dropUserMeter = func(context.Context) error {
+				dropCount++
+				if dropCount == 1 {
+					return errSingboxMeterCounters
+				}
+				return nil
+			}
+			disabled := base
+			disabled.Revision, disabled.SingboxMetering = 3, false
+			tracked, diagnostics := TrackDiagnostics(ctx, nil)
+			result, err := m.Execute(tracked, "engine", "engine.apply", disabled)
+			if err != nil || result.ErrorCode != "engine_meter_counters_remaining" || result.Status != "stopped" {
+				t.Fatalf("expected recoverable cleanup failure: %+v %v", result, err)
+			}
+			if d := diagnostics.Result(result.ErrorCode); d.Stage != "apply_config" || !strings.Contains(d.Message, "viorka_singbox_meter") {
+				t.Fatalf("missing counter diagnostic: %+v", d)
+			}
+			state, err := m.state("sing-box")
+			if err != nil || state.Command.Revision != base.Revision || state.Command.SingboxMetering != base.SingboxMetering {
+				t.Fatalf("failed cleanup changed installed revision or metering: %+v %v", state, err)
+			}
+			observed, err := loadSingboxUserJournal(dir, "engine")
+			if err != nil || observed.Pending != nil || observed.Current.Generation != generation {
+				t.Fatalf("failed cleanup changed the user journal: %+v %v", observed, err)
+			}
+			if active, err := singboxGeneration(dir); err != nil || active != generation {
+				t.Fatalf("failed cleanup changed active generation: %q %v", active, err)
+			}
+
+			disabled.Revision++
+			result, err = m.Execute(ctx, "engine", "engine.apply", disabled)
+			if err != nil || result.ErrorCode != "" || result.Status != "stopped" || dropCount != 2 {
+				t.Fatalf("could not retry after processing counters: %+v %v", result, err)
+			}
+			state, err = m.state("sing-box")
+			if err != nil || state.Command.Revision != disabled.Revision || state.Command.SingboxMetering {
+				t.Fatalf("retry did not finalize metering disable: %+v %v", state, err)
+			}
+		})
+	}
+}
 
 func sharedSingboxFixture(t *testing.T, protocol, method string) (v1.EngineCommand, singboxGrant) {
 	t.Helper()

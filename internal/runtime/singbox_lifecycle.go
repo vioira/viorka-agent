@@ -272,12 +272,17 @@ func baselineSingboxUsers(ctx context.Context, selected *singboxUserConfig) erro
 // Read-only proof after a start. A new epoch may be valid after host reboot,
 // but the baseline from a previous enrollment is never overwritten by replay.
 func verifySingboxUserMarks(ctx context.Context, selected singboxUserConfig) error {
+	_, err := readSingboxUserMarks(ctx, selected)
+	return err
+}
+
+func readSingboxUserMarks(ctx context.Context, selected singboxUserConfig) (singboxMeterReading, error) {
 	if len(selected.grants()) == 0 {
-		return nil
+		return singboxMeterReading{}, nil
 	}
 	reading, err := readSingboxMeter(ctx)
 	if err != nil {
-		return err
+		return singboxMeterReading{}, err
 	}
 	for _, record := range selected.Users {
 		if record.User == nil {
@@ -285,10 +290,10 @@ func verifySingboxUserMarks(ctx context.Context, selected singboxUserConfig) err
 		}
 		count := reading.Counters[record.User.Mark]
 		if !count.Active || !v1.ValidSingboxCounter(counterForUser(record, count)) || record.Meter != nil && record.Meter.Generation == count.Generation && (count.Uplink < record.Meter.Uplink || count.Downlink < record.Meter.Downlink) {
-			return errSingboxUserState
+			return singboxMeterReading{}, errSingboxUserState
 		}
 	}
-	return nil
+	return reading, nil
 }
 
 func singboxObserveBatch(p *singboxUserSwitch, selected singboxUserConfig, applied bool) *v1.EngineSingboxBatchResult {
@@ -647,6 +652,20 @@ func (m *Managed) applySingboxSharedBase(ctx context.Context, dir string, state 
 	if err != nil || !m.singboxUnitOwned(dir, unit) && (len(journal.Current.grants()) != 0 || !bytes.Equal(unit, m.unit("sing-box", dir))) {
 		return fail("engine_external")
 	}
+	// An empty local ledger does not rule out counters left after a reinstall.
+	// Confirm cleanup before publishing the disabled setting or changing revision.
+	if !c.SingboxMetering {
+		if err := checkpoint(ctx, "apply_config"); err != nil {
+			return fail("engine_io_failed")
+		}
+		if err := m.dropUserMeter(ctx); err != nil {
+			if errors.Is(err, errSingboxMeterCounters) {
+				return fail("engine_meter_counters_remaining")
+			}
+			reportFailure(ctx, err)
+			return fail("engine_io_failed")
+		}
+	}
 	generation, err := m.stageSingboxUsers(ctx, dir, c, grants)
 	if err != nil {
 		return fail("engine_invalid_config")
@@ -657,7 +676,13 @@ func (m *Managed) applySingboxSharedBase(ctx context.Context, dir string, state 
 	candidate := journal.Current
 	candidate.Generation, candidate.Command = generation, c
 	candidate.Users = maps.Clone(journal.Current.Users)
-	p := &singboxUserSwitch{Candidate: candidate, Rollback: journal.Current}
+	rollback := journal.Current
+	if rollback.Generation != "" {
+		// The selected generation survives upgrades and lifecycle operations.
+		// Preserve their installed version, revision and run intent on rollback.
+		rollback.Command = state.Command
+	}
+	p := &singboxUserSwitch{Candidate: candidate, Rollback: rollback}
 	journal.Pending = p
 	if err := journal.save(ctx, dir); err != nil {
 		return fail("engine_io_failed")
@@ -692,9 +717,6 @@ func (m *Managed) applySingboxSharedBase(ctx context.Context, dir string, state 
 	}
 	if err == nil {
 		if _, err = m.commitSingboxSwitch(ctx, dir, &journal, true, wantRunning); err != nil {
-			return fail("engine_result_unknown")
-		}
-		if !c.SingboxMetering && dropSingboxMeter(ctx) != nil {
 			return fail("engine_result_unknown")
 		}
 		r.Status = "stopped"

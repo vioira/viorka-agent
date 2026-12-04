@@ -49,10 +49,11 @@ type Managed struct {
 	checkVersion   func(context.Context, string, v1.EngineCommand) error
 	readSupervisor func(context.Context, io.Writer, string, ...string) error
 	download       func(context.Context, v1.EngineRelease, string) (string, error)
+	dropUserMeter  func(context.Context) error
 }
 
 func NewManaged(loggers ...*slog.Logger) *Managed {
-	m := &Managed{checkVersion: checkBinaryVersion, hostRoot: "/", root: managedRoot, units: unitRoot, run: runControlled, download: Download, readSupervisor: runControlledOutput, supported: Supported}
+	m := &Managed{checkVersion: checkBinaryVersion, hostRoot: "/", root: managedRoot, units: unitRoot, run: runControlled, download: Download, readSupervisor: runControlledOutput, supported: Supported, dropUserMeter: dropSingboxMeter}
 	m.openrc = serviceManager("/") == "openrc"
 	if m.openrc {
 		m.units = "/etc/init.d"
@@ -549,74 +550,9 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 		}
 	}
 	if operation == "engine.upgrade" {
-		if old.Command.SingboxMetering {
-			return fail("engine_invalid_config")
-		}
-		if v1.CompareEngineVersions(c.Version, old.Command.Version) <= 0 {
-			return fail("engine_unsupported")
-		}
-		binary, err := m.downloadRelease(ctx, c, dir)
-		if err != nil {
-			return fail(err.Error())
-		}
-		defer os.Remove(binary)
-		if code := m.verifyBinary(ctx, binary, c, true); code != "" {
-			return fail(code)
-		}
-		path := filepath.Join(dir, c.Name)
-		previous := filepath.Join(dir, "previous-binary")
-		if err := checkpoint(ctx, "backup"); err != nil {
-			return fail("engine_io_failed")
-		}
-		if err = copyEngineBinary(ctx, previous, path); err != nil {
-			reportFailure(ctx, err)
-			return fail("engine_io_failed")
-		}
-		if err := checkpoint(ctx, "install_binary"); err != nil {
-			return fail("engine_io_failed")
-		}
-		if err = publishEngineBinary(path, binary); err != nil {
-			reportFailure(ctx, err)
-			return fail("engine_io_failed")
-		}
-		next := old.Command
-		next.Version = c.Version
-		next.Revision = c.Revision
-		if enabled(next) > 0 {
-			err = m.validate(ctx, dir, next, activeConfig(dir, c.Name), old.SessionLimits)
-		}
-		if err == nil && r.Status == "running" {
-			err = m.ctl(ctx, c.Name, "restart")
-			if err == nil {
-				err = m.healthyWithSessionLimits(ctx, next, old.SessionLimits)
-			}
-		}
-		if err != nil {
-			recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-			defer cancel()
-			rollback := checkpoint(recovery, "rollback")
-			if rollback == nil {
-				rollback = copyEngineBinary(recovery, path, previous)
-			}
-			if rollback != nil {
-				reportFailure(recovery, rollback)
-			}
-			if rollback == nil && r.Status == "running" {
-				rollback = m.ctl(recovery, c.Name, "restart")
-				if rollback == nil {
-					rollback = m.healthyWithSessionLimits(recovery, old.Command, old.SessionLimits)
-				}
-			}
-			if rollback != nil {
-				r.Status = "degraded"
-				return fail("engine_rollback_failed")
-			}
-			return fail("engine_start_failed")
-		}
-		if err = m.save(ctx, c.Name, managedState{EngineID: id, Command: next, Installed: true, SessionLimits: old.SessionLimits}); err != nil {
-			r.Status = "unknown"
-			reportFailure(ctx, err)
-			return fail("engine_io_failed")
+		r = m.upgrade(ctx, dir, old, c, r, managedSingbox)
+		if r.ErrorCode != "" {
+			return fail(r.ErrorCode)
 		}
 		return r, nil
 	}

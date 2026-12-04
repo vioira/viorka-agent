@@ -9,6 +9,7 @@ var (
 	errSingboxMeterUnavailable  = errors.New("sing-box requires nftables, connection tracking, and socket mark support")
 	errSingboxMeterConflict     = errors.New("sing-box metering mark range conflicts with policy routing")
 	errSingboxMeterInconsistent = errors.New("sing-box meter table has unexpected state")
+	errSingboxMeterCounters     = errors.New("sing-box meter table still contains unsettled counters")
 )
 
 type singboxMeterCounter struct {

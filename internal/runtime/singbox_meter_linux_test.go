@@ -167,8 +167,8 @@ func TestSingboxMeterNative(t *testing.T) {
 	if err := removeSingboxMarks(ctx, []uint32{alice}); err == nil {
 		t.Fatal("removed active counter")
 	}
-	if err := dropSingboxMeter(ctx); err == nil {
-		t.Fatal("removed table with counters")
+	if err := dropSingboxMeter(ctx); !errors.Is(err, errSingboxMeterCounters) {
+		t.Fatalf("table with counters did not block deletion: %v", err)
 	}
 	tail, err := retireSingboxMarks(ctx, []uint32{alice})
 	if err != nil || tail.Counters[alice].Active || tail.Counters[alice].Uplink != beforeBob.Counters[alice].Uplink {

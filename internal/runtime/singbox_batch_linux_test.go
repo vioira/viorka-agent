@@ -331,4 +331,77 @@ func TestSingboxManagedBatchLifecycle(t *testing.T) {
 	if len(lost) != 1 || !lost[0].Missing || lost[0].Generation != cold[0].Generation || lost[0].GrantID != bob.GrantID {
 		t.Fatalf("second rebuild lost correct epoch: %+v", lost)
 	}
+
+	assertCarolAuthorized := func() {
+		t.Helper()
+		conn, err := dial(carol)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		const payload = "upgrade traffic"
+		if _, err := io.WriteString(conn, payload); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, len(payload))
+		if _, err := io.ReadFull(conn, buf); err != nil || string(buf) != payload {
+			t.Fatal("echo failed", err)
+		}
+	}
+	assertCarolAuthorized()
+	before := m.singboxUserTraffic(ctx)
+	if len(before) != 1 || before[0].GrantID != carol.GrantID || before[0].Uplink == 0 || before[0].Downlink == 0 {
+		t.Fatalf("missing pre-upgrade counters: %+v", before)
+	}
+	assertMeterContinuity := func(revision uint64) {
+		t.Helper()
+		after := m.singboxUserTraffic(ctx)
+		if len(after) != 1 || after[0].GrantID != carol.GrantID || *after[0].EngineRevision != revision || after[0].Generation != before[0].Generation || after[0].Uplink < before[0].Uplink || after[0].Downlink < before[0].Downlink {
+			t.Fatalf("upgrade changed the active meter: before=%+v after=%+v", before, after)
+		}
+		before = after
+		assertCarolAuthorized()
+		if conn, err := dial(bob); err == nil {
+			conn.Close()
+			t.Fatal("upgrade revived a revoked user")
+		}
+	}
+	upgrade := testCommand
+	upgrade.Revision++
+	upgrade.Version = "1.14.6"
+	upgrade = mockSingboxUpgradeRelease(t, upgrade)
+	// Run the real, catalog-pinned executable with a separately staged inode.
+	// A mocked version check exposes it as a newer release to the upgrade task.
+	native, err := os.ReadFile(binary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.download = func(_ context.Context, _ v1.EngineRelease, dir string) (string, error) {
+		return stageBinaryFixture(dir, native)
+	}
+	m.checkVersion = func(ctx context.Context, path string, c v1.EngineCommand) error {
+		if c.Version == upgrade.Version {
+			c.Version = base.Version
+		}
+		return checkBinaryVersion(ctx, path, c)
+	}
+	failStart = true
+	out, err = m.Execute(ctx, "engine", "engine.upgrade", upgrade)
+	if err != nil || out.ErrorCode != "engine_start_failed" || out.Status != "running" || restarts != 7 {
+		t.Fatalf("upgrade rollback failed: %+v %v restarts=%d", out, err, restarts)
+	}
+	assertMeterContinuity(testCommand.Revision)
+	out, err = m.Execute(ctx, "engine", "engine.upgrade", upgrade)
+	if err != nil || out.ErrorCode != "" || out.Status != "running" || restarts != 8 {
+		t.Fatalf("running shared sing-box upgrade failed: %+v %v restarts=%d", out, err, restarts)
+	}
+	assertMeterContinuity(upgrade.Revision)
+	testCommand.Version, testCommand.Revision = upgrade.Version, upgrade.Revision
+	retained := want(batch('2', "collect", nil, nil), "collected", 8).Counters
+	if len(retained) != 1 || *retained[0] != *lost[0] {
+		t.Fatalf("upgrade changed the unsettled meter tail: %+v", retained)
+	}
 }

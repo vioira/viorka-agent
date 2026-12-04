@@ -161,7 +161,7 @@ func startSingboxMeterEcho(t *testing.T) string {
 		defer close(done)
 		var clients sync.WaitGroup
 		defer clients.Wait()
-		for range 2 {
+		for {
 			conn, err := listener.Accept()
 			if err != nil {
 				return

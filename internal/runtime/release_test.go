@@ -1,9 +1,12 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +21,25 @@ import (
 type releaseTransport func(*http.Request) (*http.Response, error)
 
 func (rt releaseTransport) RoundTrip(r *http.Request) (*http.Response, error) { return rt(r) }
+
+func mockSingboxUpgradeRelease(t *testing.T, c v1.EngineCommand) v1.EngineCommand {
+	t.Helper()
+	c.ReleaseSHA256 = strings.Repeat("c", 64)
+	previousClient := officialReleases
+	t.Cleanup(func() { officialReleases = previousClient })
+	repo, asset, _ := v1.EngineReleaseAsset(c.Name, c.Version, runtime.GOARCH)
+	tag := "v" + c.Version
+	url := "https://github.com/" + repo + "/releases/download/" + tag + "/" + asset
+	officialReleases = &http.Client{Transport: releaseTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/repos/"+repo+"/releases/tags/"+tag {
+			t.Fatal(r.URL)
+		}
+		w := httptest.NewRecorder()
+		err := json.NewEncoder(w).Encode(map[string]any{"tag_name": tag, "assets": []map[string]string{{"name": asset, "browser_download_url": url, "digest": "sha256:" + c.ReleaseSHA256}}})
+		return w.Result(), err
+	})}
+	return c
+}
 
 func TestReleaseResolution(t *testing.T) {
 	c := v1.EngineCommand{Name: "realm", Version: "2.10.0", ReleaseSHA256: strings.Repeat("b", 64)}
@@ -87,19 +109,7 @@ func TestUpgradeSingbox(t *testing.T) {
 	if err != nil || r.ErrorCode != "" || r.Version != "1.14.5" {
 		t.Fatalf("inspected requested version instead of installed: %+v, %v", r, err)
 	}
-	c.ReleaseSHA256 = strings.Repeat("c", 64)
-	previousClient := officialReleases
-	t.Cleanup(func() { officialReleases = previousClient })
-	repo, asset, _ := v1.EngineReleaseAsset(c.Name, c.Version, runtime.GOARCH)
-	url := "https://github.com/" + repo + "/releases/download/v" + c.Version + "/" + asset
-	officialReleases = &http.Client{Transport: releaseTransport(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Path != "/repos/"+repo+"/releases/tags/v1.14.6" {
-			t.Fatal(r.URL)
-		}
-		w := httptest.NewRecorder()
-		err := json.NewEncoder(w).Encode(map[string]any{"tag_name": "v1.14.6", "assets": []map[string]string{{"name": asset, "browser_download_url": url, "digest": "sha256:" + strings.Repeat("c", 64)}}})
-		return w.Result(), err
-	})}
+	c = mockSingboxUpgradeRelease(t, c)
 	m.download = func(_ context.Context, _ v1.EngineRelease, dir string) (string, error) {
 		return stageBinaryFixture(dir, oldBinary)
 	}
@@ -150,4 +160,106 @@ func TestUpgradeSingbox(t *testing.T) {
 			t.Fatalf("accepted upgrade to %s: %+v, %v", target, r, err)
 		}
 	}
+}
+
+func TestUpgradeStoppedSingboxPreservesSharedUsers(t *testing.T) {
+	ctx := t.Context()
+	m, dir, _ := singboxFixture(t)
+	if err := os.Chmod(m.root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	m.openrc, m.supported = false, func() bool { return true }
+	m.checkVersion = checkBinaryVersion
+	command, grant := sharedSingboxFixture(t, "socks5", "")
+	command.RunIntent = "stopped"
+	var checked string
+	m.run = func(_ context.Context, path string, args ...string) error {
+		if path == systemctl() {
+			if args[0] != "is-active" {
+				t.Fatalf("changed service state while upgrading stopped sing-box: %v", args)
+			}
+			return errors.New("inactive")
+		}
+		if args[0] == "check" {
+			checked = args[2]
+		}
+		return nil
+	}
+	m.readSupervisor = func(_ context.Context, out io.Writer, _ string, _ ...string) error {
+		_, err := fmt.Fprintf(out, "ActiveState=inactive\nFragmentPath=%s\nDropInPaths=\nNeedDaemonReload=no\n", m.unitPath("sing-box"))
+		return err
+	}
+	if err := os.WriteFile(m.unitPath("sing-box"), m.managedUnit("sing-box", dir, true), 0644); err != nil {
+		t.Fatal(err)
+	}
+	oldBinary := []byte("#!/bin/sh\necho 'sing-box version " + command.Version + "'\n")
+	path := filepath.Join(dir, "sing-box")
+	if err := os.WriteFile(path, oldBinary, 0700); err != nil {
+		t.Fatal(err)
+	}
+	generation, err := m.stageSingboxUsers(ctx, dir, command, []singboxGrant{grant})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := selectSingboxLink(dir, generation); err != nil {
+		t.Fatal(err)
+	}
+	tail := &v1.EngineSingboxCounter{ServiceID: grant.ServiceID, GrantID: "revoked", CredentialVersion: 1, Generation: strings.Repeat("a", 32), Uplink: 123, Downlink: 456}
+	record := singboxUserRecord{ServiceID: grant.ServiceID, User: &grant, Version: 2, CredentialVersion: 2}
+	record.Meter = counterForUser(record, singboxMeterCounter{Generation: strings.Repeat("b", 32), Uplink: 100, Downlink: 200})
+	journal := singboxUserJournal{
+		EngineID: "id", Serial: (grant.Mark >> 8) + 1,
+		Current: singboxUserConfig{Generation: generation, Command: command, Users: map[string]singboxUserRecord{grant.GrantID: record}},
+		Tails:   map[uint32]*v1.EngineSingboxCounter{grant.Mark + 0x100: tail},
+	}
+	if err := journal.save(ctx, dir); err != nil {
+		t.Fatal(err)
+	}
+	journalPath := filepath.Join(dir, singboxUserFile)
+	before, err := os.ReadFile(journalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.save(ctx, "sing-box", managedState{EngineID: "id", Command: command, Installed: true}); err != nil {
+		t.Fatal(err)
+	}
+	upgrade := mockSingboxUpgradeRelease(t, v1.EngineCommand{Name: "sing-box", Version: "1.14.6", Revision: command.Revision + 1, RunIntent: "stopped"})
+	newBinary := []byte("#!/bin/sh\necho 'sing-box version " + upgrade.Version + "'\n")
+	m.download = func(_ context.Context, _ v1.EngineRelease, dir string) (string, error) {
+		return stageBinaryFixture(dir, newBinary)
+	}
+	assertState := func(revision uint64, version string, binary []byte) {
+		t.Helper()
+		state, err := m.state("sing-box")
+		if err != nil || state.Command.Revision != revision || state.Command.Version != version || !state.Command.SingboxMetering || !state.Command.UsesSharedUsers() {
+			t.Fatalf("upgrade changed installed configuration: %+v %v", state, err)
+		}
+		data, err := os.ReadFile(journalPath)
+		if err != nil || !bytes.Equal(data, before) {
+			t.Fatalf("upgrade changed the user ledger: %v", err)
+		}
+		data, err = os.ReadFile(path)
+		if err != nil || !bytes.Equal(data, binary) {
+			t.Fatalf("unexpected installed binary: %v", err)
+		}
+		if active, err := singboxGeneration(dir); err != nil || active != generation || checked != filepath.Join(dir, generation) {
+			t.Fatalf("upgrade did not use the existing generation: active=%s checked=%s error=%v", active, checked, err)
+		}
+	}
+	persistFailure, _ := TrackDiagnostics(ctx, func(stage string) error {
+		if stage == "persist_state" {
+			return errors.New("injected persistence failure")
+		}
+		return nil
+	})
+	result, err := m.Execute(persistFailure, "id", "engine.upgrade", upgrade)
+	if err != nil || result.ErrorCode != "engine_io_failed" || result.Status != "stopped" {
+		t.Fatalf("upgrade did not roll back after the persistence failure: %+v %v", result, err)
+	}
+	assertState(command.Revision, command.Version, oldBinary)
+	result, err = m.Execute(ctx, "id", "engine.upgrade", upgrade)
+	if err != nil || result.ErrorCode != "" || result.Status != "stopped" {
+		t.Fatalf("stopped shared sing-box upgrade failed: %+v %v", result, err)
+	}
+	assertState(upgrade.Revision, upgrade.Version, newBinary)
 }

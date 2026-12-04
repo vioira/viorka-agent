@@ -25,14 +25,14 @@ Panel 在目标节点支持的架构和版本范围内选择正式版，任务�
 | `xray` | `>=26.10.31, <27.0.0` | `linux/amd64`、`linux/arm64`（`.zip`） | `/var/lib/viorka-engines/xray`、`viorka-engine-xray` |
 | `realm` | `>=2.9.6, <3.0.0` | `linux/amd64`、`linux/arm64`（`.tar.gz` musl） | `/var/lib/viorka-engines/realm`、`viorka-engine-realm` |
 
-每种引擎每节点最多管理一个受管实例。引擎任务和本地托管状态均须满足表中版本范围。升级的目标必须高于本机已安装版本。启用 sing-box 用户计量时须先解除现有计量保护，才可升级。
+每种引擎每节点最多管理一个受管实例。引擎任务和本地托管状态均须满足表中版本范围。升级的目标必须高于本机已安装版本。sing-box 可以在共享开户和按用户计量开启时升级。升级和回滚沿用同一套授权配置、计量计数器和未结算尾量。
 
 ## 2. 支持的引擎任务与安全隔离
 
 `internal/executor/engines.go` 仅接受以下白名单操作，并要求 `config_sha256` 与结构化 `EngineCommand` 规范序列化摘要完全一致：
 
 - `engine.install`：下载、校验并安装二进制与服务模板（安装后默认不启动）。
-- `engine.upgrade` 备份现有二进制为 `previous-binary`，替换后按需校验现有配置。原服务运行时还会重启并检查健康状态。校验、重启或健康检查失败时尝试回滚。
+- `engine.upgrade` 备份现有二进制为 `previous-binary` 并按需校验现有配置。启用 sing-box 共享开户时，先用待升级的二进制校验当前配置目录。原服务运行时还会重启并检查健康状态。校验、重启或健康检查失败时按需恢复原二进制。
 - `engine.apply` 先预检，再渲染、校验并原子切换结构化配置，按目标运行意愿启停。目标为运行时执行健康检查。
 - `engine.start` / `engine.stop`：验证二进制与归属后执行服务启停与开机自启配置（停止意愿同步取消自启）。
 - `engine.uninstall` 停止并禁用托管服务，移除服务文件与引擎二进制，并在 `state.json` 中写入 `installed: false`。引擎目录、现有配置文件与状态文件会保留。
@@ -79,11 +79,12 @@ SOCKS5 与 HTTP 入口分别要求协商 `engine.inbound.socks5.v1` 和 `engine.
    - OpenRC：`/etc/init.d/viorka-engine-<name>`（`0755`），基于 `supervise-daemon`，同样配置 10s/3 次/120s 崩溃恢复、`umask=0077` 与 `/dev/null` 输出。
 3. **健康检查**：最多轮询 10 次（间隔 300ms），服务管理器报告 active 后，核对启用的每个监听。TCP 执行本地拨号（超时 300ms），QUIC 入站验证本地握手与证书，Realm UDP 核对进程持有的监听套接字。失败时优先重试尚未就绪的监听；成功前同轮复核其他监听。重新进入非活动状态会清除本轮进程的已通过记录。
 4. **切换与回滚**。`apply` 切换配置后，服务操作或健康检查失败会触发回滚。`upgrade` 替换二进制后，配置校验、重启或健康检查失败会触发回滚。Agent 在独立于任务取消的 30 秒窗口内尝试恢复旧配置或二进制及原运行状态。回滚失败返回 `engine_rollback_failed`（`degraded`）。
-5. **保存修订**。服务操作和适用的健康检查完成后，Agent 才把新修订写入 `state.json`。`apply` 目标为停止时，停止服务后即可保存修订。若 `apply` 或 `upgrade` 在最后写入状态时失败，任务返回 `engine_io_failed`，此时新配置或二进制可能已经生效。
+5. **保存修订**。服务操作和适用的健康检查完成后，Agent 才把新修订写入 `state.json`。`apply` 目标为停止时，停止服务后即可保存修订。升级写入修订失败时，Agent 尝试恢复原二进制、运行状态和修订。
 
 ## 5. 只读检查、诊断与线路探测
 
 - **任务阶段诊断**。写入 `engine-tasks.json` 的引擎任务会更新执行阶段（`prepare`、`verify_binary`、`install_dependencies`、`download`、`checksum`、`extract`、`install_binary`、`install_service`、`backup`、`validate`、`preflight`、`apply_config`、`start`、`stop`、`enable`、`disable`、`inspect`、`health`、`rollback`、`persist_state`）。任务失败时返回脱敏诊断（阶段、分类原因、可选 HTTP 状态码或退出码）。若进程在任务中途异常中断，重投时直接返回 `engine_result_unknown`（`interrupted: true`）并拒绝重复执行副作用。
+- **关闭 sing-box 共享开户与按用户计量**。Agent 在发布配置前核对授权账本和待结算尾量，并清理空的计量表。收到 `engine_meter_counters_remaining` 时，节点保留现有配置和修订。可在节点执行 `nft list table inet viorka_singbox_meter` 核对遗留计数器，核对历史用量并处理残留后，在 Panel 使用「重试同步」确认关闭。
 - **读取生效配置（`include_config=true`）**要求文件权限为 `0600`，总大小不超过 32 KiB（JSON 编码上限 48 KiB），且与最后成功渲染结果字节一致。配置了个人凭据入口的引擎会为原生配置读取返回 `engine_config_unavailable`，常规检查仍可核对状态。
 - **Realm TCP 线路检查（`engine.relay.probe.v1`）**：在 `engine.inspect` 中携带 `relay_probe` 与 `applied_revision`，仅当受管 Realm 运行中、TCP 规则启用且本地修订匹配时，从本地 `state.json` 读取规则监听和目标地址执行限时 3 秒 TCP 拨号并分别回报结果（`passed`/`timeout`/`dns`/`refused`/`unreachable`），不接受请求中注入任意探测地址。
 

@@ -123,6 +123,7 @@ func (d *Diagnostics) Result(code string) *v1.EngineDiagnostic {
 		"engine_start_failed":              "引擎启动或健康检查失败",
 		"engine_rollback_failed":           "恢复上一版本失败",
 		"engine_io_failed":                 "文件或服务操作失败",
+		"engine_meter_counters_remaining":  "节点的 nftables 计量表 viorka_singbox_meter 仍有残留计数器，请核对并处理后重试同步",
 		"engine_result_unknown":            "执行结果无法确认",
 		"deadline_exceeded":                "任务已超过截止时间",
 	}[code]
