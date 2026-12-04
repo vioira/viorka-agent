@@ -28,8 +28,8 @@ func TestSingboxManagedBatchLifecycle(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 70*time.Second)
 	defer cancel()
-	if data, err := exec.CommandContext(ctx, binary, "version").Output(); err != nil || !strings.HasPrefix(string(data), "sing-box version 1.14.4\n") {
-		t.Fatal("requires sing-box 1.14.4", err)
+	if data, err := exec.CommandContext(ctx, binary, "version").Output(); err != nil || !strings.HasPrefix(string(data), "sing-box version "+v1.EngineMinimumVersion("sing-box")+"\n") {
+		t.Fatal("requires sing-box", v1.EngineMinimumVersion("sing-box"), err)
 	}
 	if _, err := readSingboxMeter(ctx); !errors.Is(err, errSingboxMeterMissing) {
 		t.Fatal("meter namespace is not clean", err)
@@ -44,6 +44,7 @@ func TestSingboxManagedBatchLifecycle(t *testing.T) {
 		}
 	})
 	m, dir, c := singboxFixture(t)
+	m.checkVersion = checkBinaryVersion
 	if err := os.Chmod(m.root, 0700); err != nil {
 		t.Fatal(err)
 	}

@@ -91,7 +91,7 @@ func TestOpenRCInstallAndConfigRollback(t *testing.T) {
 	m.runlevels = t.TempDir()
 	c.Services = nil
 	c.Revision = 1
-	r, err := m.Execute(context.Background(), "engine", "engine.install", c)
+	r, err := m.Execute(context.Background(), "engine", "engine.install", installFixtureCommand(t, c))
 	if err != nil || r.ErrorCode != "" || r.Status != "installed" {
 		t.Fatalf("install: %+v %v", r, err)
 	}
@@ -152,7 +152,7 @@ func TestOpenRCRejectForeignService(t *testing.T) {
 	if err := os.WriteFile(m.unitPath(c.Name), []byte("#!/sbin/openrc-run\ncommand=/usr/bin/sing-box\n"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	r, err := m.Execute(context.Background(), "engine", "engine.install", c)
+	r, err := m.Execute(context.Background(), "engine", "engine.install", installFixtureCommand(t, c))
 	if err != nil || r.ErrorCode != "engine_external" {
 		t.Fatalf("foreign service: %+v %v", r, err)
 	}

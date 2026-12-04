@@ -59,8 +59,7 @@ func loadGrants(dir string) (grantLedger, error) {
 		return ledger, os.ErrInvalid
 	}
 	for id, g := range ledger.Grants {
-		c := v1.EngineCommand{Name: "xray", Version: v1.EngineVersion("xray"), Revision: 1, RunIntent: "running", UserChange: &g}
-		if g.GrantID != id || g.Action == "inspect" || c.Validate(v1.EngineUserOperation) != nil {
+		if g.GrantID != id || g.Action == "inspect" || !g.Valid() {
 			return ledger, os.ErrInvalid
 		}
 	}

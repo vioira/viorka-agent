@@ -4,9 +4,9 @@ Agent 在受支持的 Linux 节点上通过 `internal/runtime`（`Managed` 实�
 
 > 注：`internal/runtime/engine.go` 中的 `Engine` 接口及 `internal/runtime/{singbox,xray,realm}`、`internal/supervisor` 子目录当前仅为占位定义；全部实际引擎管理逻辑位于 `internal/runtime/*.go`。
 
-## 1. 支持范围与固定发行清单
+## 1. 支持范围与版本选择
 
-仅当主机同时满足以下条件时，Agent 才在 `system.hello` 中声明 `engine.manage.v8`（及配套 `engine.endpoints.v1`、`engine.recovery.v1`、`engine.outbound.shadowsocks.v1`、`engine.inbound.shadowsocks.v1`、`engine.relay.probe.v1`）：
+仅当主机同时满足以下条件时，Agent 才在 `system.hello` 中声明 `engine.manage.v9`（及配套 `engine.endpoints.v1`、`engine.recovery.v1`、`engine.outbound.shadowsocks.v1`、`engine.inbound.shadowsocks.v1`、`engine.relay.probe.v1`）：
 
 - 操作系统：`linux`
 - 架构：`amd64` 或 `arm64`
@@ -15,17 +15,17 @@ Agent 在受支持的 Linux 节点上通过 `internal/runtime`（`Managed` 实�
 
 非 root、非 Linux 或无受支持服务管理器的节点不声明引擎管理能力（无前景/非 root 引擎监管模式）。
 
-### 固定版本清单（`protocol/v1/engine-releases.json`）
+### 可安装版本
 
-引擎二进制仅从同步自 Panel `api/agent/v1/engine-releases.json` 的固定官方 HTTPS 清单下载，不接受任务参数传入任意 URL：
+Panel 在目标节点支持的架构和版本范围内选择正式版，任务提交时锁定具体版本和安装包 SHA-256。双方内置最低支持版本的官方安装包信息。其他版本由 Agent 独立向固定的 GitHub 官方仓库查询该标签，核对正式发布状态、架构文件名、下载地址和摘要。
 
-| 引擎 | 固定版本 | 平台与归档 | 服务目录与服务名 |
+| 引擎 | 可安装版本 | 平台与归档 | 服务目录与服务名 |
 | --- | --- | --- | --- |
-| `sing-box` | `1.14.4` | `linux/amd64`、`linux/arm64`（`.tar.gz`） | `/var/lib/viorka-engines/sing-box`、`viorka-engine-sing-box` |
-| `xray` | `26.10.31` | `linux/amd64`、`linux/arm64`（`.zip`） | `/var/lib/viorka-engines/xray`、`viorka-engine-xray` |
-| `realm` | `2.9.6` | `linux/amd64`、`linux/arm64`（`.tar.gz` musl） | `/var/lib/viorka-engines/realm`、`viorka-engine-realm` |
+| `sing-box` | `>=1.14.5, <2.0.0` | `linux/amd64`、`linux/arm64`（`.tar.gz`） | `/var/lib/viorka-engines/sing-box`、`viorka-engine-sing-box` |
+| `xray` | `>=26.10.31, <27.0.0` | `linux/amd64`、`linux/arm64`（`.zip`） | `/var/lib/viorka-engines/xray`、`viorka-engine-xray` |
+| `realm` | `>=2.9.6, <3.0.0` | `linux/amd64`、`linux/arm64`（`.tar.gz` musl） | `/var/lib/viorka-engines/realm`、`viorka-engine-realm` |
 
-每种引擎每节点最多管理一个受管实例。
+每种引擎每节点最多管理一个受管实例。引擎任务和本地托管状态均须满足表中版本范围。升级的目标必须高于本机已安装版本。启用 sing-box 用户计量时须先解除现有计量保护，才可升级。
 
 ## 2. 支持的引擎任务与安全隔离
 
@@ -49,7 +49,7 @@ Agent 在受支持的 Linux 节点上通过 `internal/runtime`（`Managed` 实�
 
 - **下载约束**：HTTPS 直连，最多 5 次重定向且仅允许跳转到 `github.com`、`release-assets.githubusercontent.com`、`objects.githubusercontent.com`，超时 5 分钟；归档上限 128 MiB，解压二进制上限 256 MiB，最多 1024 个归档成员。
 - **低内存流式落盘**：归档直接暂存于目标引擎私有目录 `.archive-*` 并同步计算 SHA-256，校验通过后以 32 KiB 固定缓冲区解压至 `.binary-*`，核验 ELF 魔数与 `0700` 权限后原子替换，避免占用 `/tmp`（常见 tmpfs）。
-- **二进制验证与 Alpine 3.21 修复**：发布前及每次启动/应用/检查前执行 `<binary> version`（Realm 为 `--version`，超时 20 秒、固定最小环境变量）。若执行返回 `ENOENT`，解析 ELF `PT_INTERP` 识别缺失 glibc 加载器（`/lib/ld-linux-aarch64.so.1` 或 `/lib64/ld-linux-x86-64.so.2`）。仅在 **Alpine 3.21** 且为可变操作时，通过临时仓库文件指向官方 `https://dl-cdn.alpinelinux.org/alpine/v3.21/main`，带 APK 签名校验安装固定版本 `gcompat=1.1.0-r4`（超时 20 秒）并再次验证；只读检查仅上报 `engine_dependency_missing`。已安装的系统兼容包在回滚或卸载引擎时不自动移除。
+- **二进制验证与 Alpine 3.21 修复**：发布前及每次启动/应用/检查前执行 `<binary> version`（Realm 为 `--version`，超时 20 秒、固定最小环境变量），核对该引擎输出的准确版本。若执行返回 `ENOENT`，解析 ELF `PT_INTERP` 识别缺失 glibc 加载器（`/lib/ld-linux-aarch64.so.1` 或 `/lib64/ld-linux-x86-64.so.2`）。仅在 **Alpine 3.21** 且为可变操作时，通过临时仓库文件指向官方 `https://dl-cdn.alpinelinux.org/alpine/v3.21/main`，带 APK 签名校验安装固定版本 `gcompat=1.1.0-r4`（超时 20 秒）并再次验证；只读检查仅上报 `engine_dependency_missing`。已安装的系统兼容包在回滚或卸载引擎时不自动移除。
 
 ## 4. 配置渲染、分流与预检
 
@@ -89,7 +89,7 @@ SOCKS5 与 HTTP 入口分别要求协商 `engine.inbound.socks5.v1` 和 `engine.
 
 ## 6. 当前未实现与验收边界
 
-- **未实现**：引擎业务流量统计采集（`Engine.Stats` 仅为未实现接口）、被动持续发现第三方代理实例、同引擎多实例托管、非 root/foreground 引擎监管、在线查看代理业务日志，以及同引擎多版本并存切换（目前每引擎固定一个清单版本）。
+- **未实现**：引擎业务流量统计采集（`Engine.Stats` 仅为未实现接口）、被动持续发现第三方代理实例、同引擎多实例托管、非 root/foreground 引擎监管、在线查看代理业务日志，以及同引擎多版本并存切换。
 - **验收边界**：CI 已包含 Alpine 3.21 `amd64`/`arm64` 真实 OpenRC 进程生命周期测试（使用本地进程夹具），且支持设置 `VIORKA_TEST_SINGBOX` 运行原生 `sing-box` 配置校验与本地转发夹具测试；但尚不能替代真实公网 Linux 主机上外部客户端对 VLESS REALITY、Shadowsocks 与 Realm 的端到端业务验收。
 
 ## QUIC 入站证书
@@ -105,7 +105,7 @@ Agent 同时声明 `engine.certificate.v1`。Panel 在握手确认 `certificate_
 
 ## Xray VLESS REALITY 共享用户
 
-固定 Xray 26.10.31 支持在一个已发布入站上为不同账号在线增删 VLESS 身份。Linux Agent 启用了受管引擎和遥测时，通告 `engine.user.xray.v1`。共享服务的基础配置保留监听、REALITY 和传输参数，客户列表初始为空。私有 `engine.user.change` 任务以实际基础配置修订、服务、授权及版本定位目标，通过节点本机 Xray 管理接口在线操作。节点拒绝过期版本、同一版本的冲突修改，以及与其他身份冲突的凭据。
+受支持的 Xray 26.x 支持在一个已发布入站上为不同账号在线增删 VLESS 身份。Linux Agent 启用了受管引擎和遥测时，通告 `engine.user.xray.v1`。共享服务的基础配置保留监听、REALITY 和传输参数，客户列表初始为空。私有 `engine.user.change` 任务以实际基础配置修订、服务、授权及版本定位目标，通过节点本机 Xray 管理接口在线操作。节点拒绝过期版本、同一版本的冲突修改，以及与其他身份冲突的凭据。
 
 管理接口和计量测试入口都使用引擎私有目录内权限 0600 的 Unix 域套接字。为新用户开通前，Agent 在只允许发往 blackhole 的计量入口用临时身份完成一次无载荷握手，并读取两个实际创建的方向计数器。统计接口不可读时暂停开户。撤销生效后，旧凭据发起的新认证会被拒绝，已经通过认证的连接可以继续传输。同一个引擎代次内，旧版本连接产生的字节继续归原授权和原版本。
 

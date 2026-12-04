@@ -55,7 +55,7 @@ func TestSharedUserPrivateMeter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := v1.EngineCommand{Name: "xray", Version: v1.EngineVersion("xray"), Revision: 4, RunIntent: "running", Services: []*v1.EngineService{{ID: "service", Name: "edge", Enabled: true, SharedUsers: true, ListenHost: "127.0.0.1", ListenPort: uint64(port), TargetHost: "127.0.0.1", TargetPort: 9, ServerName: "edge.test", PrivateKey: base64.RawURLEncoding.EncodeToString(key.Bytes()), ShortIds: []string{"01"}}}}
+	c := v1.EngineCommand{Name: "xray", Version: v1.EngineMinimumVersion("xray"), Revision: 4, RunIntent: "running", Services: []*v1.EngineService{{ID: "service", Name: "edge", Enabled: true, SharedUsers: true, ListenHost: "127.0.0.1", ListenPort: uint64(port), TargetHost: "127.0.0.1", TargetPort: 9, ServerName: "edge.test", PrivateKey: base64.RawURLEncoding.EncodeToString(key.Bytes()), ShortIds: []string{"01"}}}}
 	l := grantLedger{"engine", map[string]v1.EngineUserChange{}}
 	if err = l.save(dir); err != nil {
 		t.Fatal(err)

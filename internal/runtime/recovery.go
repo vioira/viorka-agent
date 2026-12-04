@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	goruntime "runtime"
 	"strings"
 	"syscall"
 
@@ -68,7 +67,7 @@ func (m *Managed) observeManaged(ctx context.Context, name string, checkHealth b
 		return nil, "engine_unsupported"
 	}
 	command := state.Command
-	if _, ok := v1.EngineReleaseFor(name, command.Version, goruntime.GOARCH); !ok {
+	if !v1.EngineVersionSupported(name, command.Version) {
 		return nil, "engine_unsupported"
 	}
 	snapshot := &v1.EngineRecovery{EngineID: state.EngineID, Command: &command, Status: "stopped"}

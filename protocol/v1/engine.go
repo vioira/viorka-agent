@@ -67,7 +67,7 @@ const ShadowsocksInboundCapability = "engine.inbound.shadowsocks.v1"
 
 const ShadowsocksOutboundCapability = "engine.outbound.shadowsocks.v1"
 
-const EngineCapability = "engine.manage.v8"
+const EngineCapability = "engine.manage.v9"
 const EngineUserCapability = "engine.user.xray.v1"
 const EngineUserListOperation = "engine.user.list"
 const EngineUserOperation = "engine.user.change"
@@ -243,26 +243,51 @@ func EngineOperation(op string) bool {
 	}
 	return false
 }
+
+func (u EngineUserChange) Valid() bool {
+	if !relayRuleID.MatchString(u.GrantID) || !relayRuleID.MatchString(u.ServiceID) || u.Version == 0 || u.Version > 1<<53-1 {
+		return false
+	}
+	switch u.Action {
+	case "ensure":
+		return tuicUUID.MatchString(u.Uuid)
+	case "revoke", "inspect":
+		return u.Uuid == ""
+	}
+	return false
+}
+
+func (c EngineCommand) InspectInstalledRevision(operation string) bool {
+	return operation == "engine.inspect" && !c.IncludeConfig && !c.RecoveryCheck && c.RelayProbe == nil
+}
+
 func (c EngineCommand) Validate(operation string) error {
 	bad := errors.New("invalid engine command")
-	if c.RelayAdmissionOnly && (operation != "engine.apply" || c.Name != "realm" || c.Version != EngineVersion("realm")) {
+	if !EngineVersionSupported(c.Name, c.Version) {
 		return bad
 	}
-	pinnedSingbox := c.Name == "sing-box" && c.Version == EngineVersion("sing-box")
-	if c.SingboxMetering && (!pinnedSingbox || operation != "engine.install" && operation != "engine.apply") {
+	download := operation == "engine.install" || operation == "engine.upgrade"
+	if download && !ValidEngineReleaseDigest(c.ReleaseSHA256) || !download && c.ReleaseSHA256 != "" {
+		return bad
+	}
+	if c.RelayAdmissionOnly && (operation != "engine.apply" || c.Name != "realm") {
+		return bad
+	}
+	singbox := c.Name == "sing-box"
+	if c.SingboxMetering && (!singbox || operation != "engine.install" && operation != "engine.apply") {
 		return bad
 	}
 	if (operation == EngineSingboxUserOperation) != (c.SingboxUsers != nil) {
 		return bad
 	}
-	if batch := c.SingboxUsers; batch != nil && (!pinnedSingbox || c.Revision == 0 || c.AllowUnreachable || !validSingboxUserBatch(batch)) {
+	if batch := c.SingboxUsers; batch != nil && (!singbox || c.Revision == 0 || c.AllowUnreachable || !validSingboxUserBatch(batch)) {
 		return bad
 	}
 	if (operation == EngineUserListOperation) != (c.UserList != nil) {
 		return bad
 	}
 	if l := c.UserList; l != nil {
-		if c.Name != "xray" || c.Version != EngineVersion("xray") || c.Revision == 0 || c.RunIntent != "running" || c.AllowUnreachable || (l.After == "") != (l.Generation == "") {
+		if c.Name != "xray" || c.Revision == 0 || c.RunIntent != "running" || c.AllowUnreachable || (l.After == "") != (l.Generation == "") {
 			return bad
 		}
 		if l.After != "" && (!relayRuleID.MatchString(l.After) || len(l.Generation) != 32 || strings.ToLower(l.Generation) != l.Generation) {
@@ -275,23 +300,8 @@ func (c EngineCommand) Validate(operation string) error {
 	if (operation == EngineUserOperation) != (c.UserChange != nil) {
 		return bad
 	}
-	if u := c.UserChange; u != nil {
-		if c.Name != "xray" || c.Version != EngineVersion("xray") || c.Revision == 0 || c.RunIntent != "running" || c.AllowUnreachable ||
-			!relayRuleID.MatchString(u.GrantID) || !relayRuleID.MatchString(u.ServiceID) || u.Version == 0 || u.Version > 1<<53-1 {
-			return bad
-		}
-		switch u.Action {
-		case "ensure":
-			if !tuicUUID.MatchString(u.Uuid) {
-				return bad
-			}
-		case "revoke", "inspect":
-			if u.Uuid != "" {
-				return bad
-			}
-		default:
-			return bad
-		}
+	if c.UserChange != nil && (c.Name != "xray" || c.Revision == 0 || c.RunIntent != "running" || c.AllowUnreachable || !c.UserChange.Valid()) {
+		return bad
 	}
 	if operation == EngineRecoverOperation && (c.Revision != 0 || c.RunIntent != "running" || c.AllowUnreachable) {
 		return bad
@@ -305,7 +315,7 @@ func (c EngineCommand) Validate(operation string) error {
 	if err := c.ValidateRouting(operation); err != nil {
 		return err
 	}
-	if !EngineOperation(operation) || (c.Name != "sing-box" && c.Name != "xray" && c.Name != "realm") || len(c.Version) < 1 || len(c.Version) > 64 || c.Revision > 1<<53-1 || (c.RunIntent != "running" && c.RunIntent != "stopped") || len(c.Services) > 32 {
+	if !EngineOperation(operation) || c.Revision > 1<<53-1 || (c.RunIntent != "running" && c.RunIntent != "stopped") || len(c.Services) > 32 {
 		return bad
 	}
 	if operation != "engine.apply" && len(c.Services) != 0 {
@@ -346,11 +356,11 @@ func (c EngineCommand) Validate(operation string) error {
 		if s.SharedUsers {
 			switch c.Name {
 			case "xray":
-				if c.Version != EngineVersion("xray") || s.Protocol != "" || s.Uuid != "" {
+				if s.Protocol != "" || s.Uuid != "" {
 					return bad
 				}
 			case "sing-box":
-				if !pinnedSingbox || !c.SingboxMetering || !SingboxSharedServiceSupported(s.Protocol, s.Method) || s.Username != "" || s.Uuid != "" {
+				if !singbox || !c.SingboxMetering || !SingboxSharedServiceSupported(s.Protocol, s.Method) || s.Username != "" || s.Uuid != "" {
 					return bad
 				}
 				if s.Protocol == "shadowsocks" && ShadowsocksKeySize(s.Method) > 0 {

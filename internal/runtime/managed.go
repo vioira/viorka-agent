@@ -46,12 +46,13 @@ type Managed struct {
 	openrc         bool
 	runlevels      string
 	run            func(context.Context, string, ...string) error
+	checkVersion   func(context.Context, string, v1.EngineCommand) error
 	readSupervisor func(context.Context, io.Writer, string, ...string) error
 	download       func(context.Context, v1.EngineRelease, string) (string, error)
 }
 
 func NewManaged(loggers ...*slog.Logger) *Managed {
-	m := &Managed{hostRoot: "/", root: managedRoot, units: unitRoot, run: runControlled, download: Download, readSupervisor: runControlledOutput, supported: Supported}
+	m := &Managed{checkVersion: checkBinaryVersion, hostRoot: "/", root: managedRoot, units: unitRoot, run: runControlled, download: Download, readSupervisor: runControlledOutput, supported: Supported}
 	m.openrc = serviceManager("/") == "openrc"
 	if m.openrc {
 		m.units = "/etc/init.d"
@@ -340,10 +341,6 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			return fail("engine_io_failed")
 		}
 	}
-	release, ok := v1.EngineReleaseFor(c.Name, c.Version, goruntime.GOARCH)
-	if !ok {
-		return fail("engine_unsupported")
-	}
 	if err := privateDirectory(m.root); err != nil {
 		reportFailure(ctx, err)
 		return fail("engine_io_failed")
@@ -362,6 +359,14 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 		return fail("engine_external")
 	}
 	if old.Installed {
+		if !v1.EngineVersionSupported(c.Name, old.Command.Version) {
+			return fail("engine_unsupported")
+		}
+		if operation == "engine.inspect" {
+			c.Version, r.Version = old.Command.Version, old.Command.Version
+		} else if operation != "engine.upgrade" && operation != "engine.install" && c.Version != old.Command.Version {
+			return fail("engine_result_unknown")
+		}
 		r.Status = "stopped"
 		if m.ctl(ctx, c.Name, "is-active") == nil {
 			r.Status = "running"
@@ -458,13 +463,9 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 		if c.SingboxMetering && probeSingboxMeter(ctx) != nil {
 			return fail("engine_dependency_missing")
 		}
-		binary, err := m.download(ctx, release, dir)
+		binary, err := m.downloadRelease(ctx, c, dir)
 		if err != nil {
-			code := err.Error()
-			if code != "engine_checksum" {
-				code = "engine_download_failed"
-			}
-			return fail(code)
+			return fail(err.Error())
 		}
 		defer os.Remove(binary)
 		if code := m.verifyBinary(ctx, binary, c, true); code != "" {
@@ -501,6 +502,7 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			reportFailure(ctx, err)
 			return fail("engine_io_failed")
 		}
+		c.ReleaseSHA256 = ""
 		if err = m.save(ctx, c.Name, managedState{EngineID: id, Command: c, Installed: true}); err != nil {
 			reportFailure(ctx, err)
 			return fail("engine_io_failed")
@@ -542,17 +544,20 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			return fail("engine_result_unknown")
 		}
 		managedSingbox = &journal
-		if operation == "engine.uninstall" && (len(journal.Current.grants()) != 0 || len(journal.Tails) != 0) || operation == "engine.upgrade" && old.Command.SingboxMetering {
+		if operation == "engine.uninstall" && (len(journal.Current.grants()) != 0 || len(journal.Tails) != 0) {
 			return fail("engine_invalid_config")
 		}
 	}
 	if operation == "engine.upgrade" {
-		if old.Command.Version == c.Version {
+		if old.Command.SingboxMetering {
+			return fail("engine_invalid_config")
+		}
+		if v1.CompareEngineVersions(c.Version, old.Command.Version) <= 0 {
 			return fail("engine_unsupported")
 		}
-		binary, err := m.download(ctx, release, dir)
+		binary, err := m.downloadRelease(ctx, c, dir)
 		if err != nil {
-			return fail("engine_download_failed")
+			return fail(err.Error())
 		}
 		defer os.Remove(binary)
 		if code := m.verifyBinary(ctx, binary, c, true); code != "" {
@@ -764,6 +769,9 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 				return fail("engine_config_unavailable")
 			}
 			r.Configuration = config
+		}
+		if c.InspectInstalledRevision(operation) {
+			r.InstalledRevision = &old.Command.Revision
 		}
 		return r, nil
 	}

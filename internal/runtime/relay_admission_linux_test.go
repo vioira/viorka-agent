@@ -81,7 +81,7 @@ func exerciseRealmAdmission(t *testing.T, limits *config.EngineSessionLimits) {
 			_, _ = udp.WriteTo(buf[:n], src)
 		}
 	}()
-	c := v1.EngineCommand{Name: "realm", Version: v1.EngineVersion("realm"), Revision: 1, RunIntent: "running"}
+	c := v1.EngineCommand{Name: "realm", Version: v1.EngineMinimumVersion("realm"), Revision: 1, RunIntent: "running"}
 	for _, id := range []string{"limited", "other"} {
 		ln, err := net.Listen("tcp4", "127.0.0.1:0")
 		if err != nil {

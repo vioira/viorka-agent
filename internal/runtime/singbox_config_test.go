@@ -19,7 +19,7 @@ func singboxFixture(t *testing.T) (*Managed, string, v1.EngineCommand) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := NewManaged()
+	m := newManagedWithMockVersion()
 	m.root = root
 	m.units = filepath.Join(root, "units")
 	dir := filepath.Join(root, "sing-box")

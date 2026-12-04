@@ -513,6 +513,36 @@
               }
             }
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "operation": {
+                "enum": [
+                  "engine.install",
+                  "engine.upgrade"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "engine": {
+                "required": [
+                  "release_sha256"
+                ]
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "engine": {
+                "properties": {
+                  "release_sha256": false
+                }
+              }
+            }
+          }
         }
       ]
     },
@@ -2470,7 +2500,8 @@
         },
         "version": {
           "type": "string",
-          "maxLength": 64
+          "maxLength": 64,
+          "pattern": "^(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})$"
         },
         "revision": {
           "type": "integer",
@@ -2530,6 +2561,11 @@
         },
         "singbox_users": {
           "$ref": "#/$defs/EngineSingboxUserBatch"
+        },
+        "release_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Required SHA-256 of the official release asset for installation or upgrade."
         }
       },
       "if": {
@@ -2578,9 +2614,6 @@
             "properties": {
               "name": {
                 "const": "xray"
-              },
-              "version": {
-                "const": "26.10.31"
               },
               "allow_unreachable": {
                 "const": false
@@ -2666,9 +2699,6 @@
               "name": {
                 "const": "xray"
               },
-              "version": {
-                "const": "26.10.31"
-              },
               "services": {
                 "maxItems": 0
               },
@@ -2730,9 +2760,6 @@
             "properties": {
               "name": {
                 "const": "sing-box"
-              },
-              "version": {
-                "const": "1.14.4"
               }
             }
           }
@@ -2760,9 +2787,6 @@
                 "properties": {
                   "name": {
                     "const": "xray"
-                  },
-                  "version": {
-                    "const": "26.10.31"
                   },
                   "services": {
                     "items": {
@@ -2793,9 +2817,6 @@
                   "name": {
                     "const": "sing-box"
                   },
-                  "version": {
-                    "const": "1.14.4"
-                  },
                   "singbox_metering": {
                     "const": true
                   }
@@ -2815,9 +2836,6 @@
               "name": {
                 "const": "sing-box"
               },
-              "version": {
-                "const": "1.14.4"
-              },
               "revision": {
                 "minimum": 1
               },
@@ -2834,6 +2852,63 @@
                 "maxItems": 0
               },
               "routing": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "name": {
+                "const": "sing-box"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "version": {
+                "pattern": "^1\\.",
+                "not": {
+                  "pattern": "^1\\.([0-9]|1[0-3])\\.|^1\\.14\\.[0-4]$"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "name": {
+                "const": "xray"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "version": {
+                "pattern": "^26\\.",
+                "not": {
+                  "pattern": "^26\\.[0-9]\\.|^26\\.10\\.([0-9]|[12][0-9]|30)$"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "name": {
+                "const": "realm"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "version": {
+                "pattern": "^2\\.",
+                "not": {
+                  "pattern": "^2\\.[0-8]\\.|^2\\.9\\.[0-5]$"
+                }
+              }
             }
           }
         }
@@ -2908,6 +2983,12 @@
         },
         "singbox_users": {
           "$ref": "#/$defs/EngineSingboxBatchResult"
+        },
+        "installed_revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991,
+          "description": "Local committed revision of the verified installed binary, returned when requested on successful ordinary engine.inspect."
         }
       },
       "allOf": [
@@ -2921,9 +3002,6 @@
             "properties": {
               "name": {
                 "const": "sing-box"
-              },
-              "version": {
-                "const": "1.14.4"
               },
               "revision": {
                 "minimum": 1

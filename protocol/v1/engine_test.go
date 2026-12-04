@@ -23,14 +23,14 @@ func TestEngineShortIDsValidation(t *testing.T) {
 			{"too many", []string{"00", "01", "02", "03", "04", "05", "06", "07", "08"}, false},
 		} {
 			t.Run(name+"/"+tc.name, func(t *testing.T) {
-				c := EngineCommand{Name: name, Version: "test", Revision: 1, RunIntent: "stopped", Services: []*EngineService{{ID: "service", Name: "service", ListenHost: "127.0.0.1", ListenPort: 8443, TargetHost: "example.com", TargetPort: 443, ServerName: "example.com", Uuid: "12345678-1234-4234-8234-123456789012", PrivateKey: base64.RawURLEncoding.EncodeToString(make([]byte, 32)), ShortIds: tc.ids}}}
+				c := EngineCommand{Name: name, Version: EngineMinimumVersion(name), Revision: 1, RunIntent: "stopped", Services: []*EngineService{{ID: "service", Name: "service", ListenHost: "127.0.0.1", ListenPort: 8443, TargetHost: "example.com", TargetPort: 443, ServerName: "example.com", Uuid: "12345678-1234-4234-8234-123456789012", PrivateKey: base64.RawURLEncoding.EncodeToString(make([]byte, 32)), ShortIds: tc.ids}}}
 				if (c.Validate("engine.apply") == nil) != tc.valid {
 					t.Fatal("unexpected short ID validation")
 				}
 			})
 		}
 	}
-	realm := EngineCommand{Name: "realm", Version: "test", Revision: 1, RunIntent: "stopped", Services: []*EngineService{{ID: "service", Name: "service", ListenHost: "127.0.0.1", ListenPort: 8443, TargetHost: "example.com", TargetPort: 443, ShortIds: []string{}}}}
+	realm := EngineCommand{Name: "realm", Version: EngineMinimumVersion("realm"), Revision: 1, RunIntent: "stopped", Services: []*EngineService{{ID: "service", Name: "service", ListenHost: "127.0.0.1", ListenPort: 8443, TargetHost: "example.com", TargetPort: 443, ShortIds: []string{}}}}
 	if err := realm.Validate("engine.apply"); err != nil {
 		t.Fatal(err)
 	}

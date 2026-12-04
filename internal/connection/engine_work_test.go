@@ -27,7 +27,7 @@ func TestEngineTaskReattachesWithoutDelayingReconnect(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	first := uint64(1)
-	d := v1.TaskDispatch{TaskID: "test-task", Operation: "engine.inspect", ResourceKind: "engine", ResourceID: "engine", IdempotencyKey: "test-key", Attempt: &first, DeadlineAt: time.Now().Add(time.Minute).UTC(), Engine: &v1.EngineCommand{Name: "realm", Version: v1.EngineVersion("realm"), Revision: 1, RunIntent: "stopped", Services: []*v1.EngineService{}}}
+	d := v1.TaskDispatch{TaskID: "test-task", Operation: "engine.inspect", ResourceKind: "engine", ResourceID: "engine", IdempotencyKey: "test-key", Attempt: &first, DeadlineAt: time.Now().Add(time.Minute).UTC(), Engine: &v1.EngineCommand{Name: "realm", Version: v1.EngineMinimumVersion("realm"), Revision: 1, RunIntent: "stopped", Services: []*v1.EngineService{}}}
 	data, _ := json.Marshal(d.Engine)
 	hash := sha256.Sum256(data)
 	d.ConfigSHA256 = hex.EncodeToString(hash[:])

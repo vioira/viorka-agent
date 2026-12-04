@@ -30,8 +30,8 @@ func TestSingboxSharedNativeMeterTraffic(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	version, err := exec.CommandContext(ctx, binary, "version").Output()
-	if err != nil || strings.SplitN(string(version), "\n", 2)[0] != "sing-box version "+v1.EngineVersion("sing-box") {
-		t.Fatalf("requires the pinned sing-box %s binary: %v", v1.EngineVersion("sing-box"), err)
+	if err != nil || strings.SplitN(string(version), "\n", 2)[0] != "sing-box version "+v1.EngineMinimumVersion("sing-box") {
+		t.Fatalf("requires the pinned sing-box %s binary: %v", v1.EngineMinimumVersion("sing-box"), err)
 	}
 	if _, err := readSingboxMeter(ctx); !errors.Is(err, errSingboxMeterMissing) {
 		t.Fatalf("require clean meter namespace, got %v", err)

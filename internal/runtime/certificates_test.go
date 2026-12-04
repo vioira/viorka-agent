@@ -105,7 +105,7 @@ func TestPanelCertificateRotation(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("VIORKA_ENGINE_TLS_DIR", filepath.Join(root, "certs"))
-	m := NewManaged()
+	m := newManagedWithMockVersion()
 	m.openrc = false
 	m.supported = func() bool { return true }
 	m.root = filepath.Join(root, "engines")
@@ -144,7 +144,7 @@ func TestPanelCertificateRotation(t *testing.T) {
 	if r := m.SyncCertificate(t.Context(), &conflict); r.ErrorCode != "cert_revision_mismatch" {
 		t.Fatal("overwrote immutable version")
 	}
-	command := v1.EngineCommand{Name: "xray", Version: v1.EngineVersion("xray"), Revision: 7, RunIntent: "running"}
+	command := v1.EngineCommand{Name: "xray", Version: v1.EngineMinimumVersion("xray"), Revision: 7, RunIntent: "running"}
 	for i, name := range []string{"one", "two"} {
 		s := &v1.EngineService{ID: name, Name: name, Enabled: true, Protocol: "hysteria2", ListenHost: "127.0.0.1", ListenPort: uint64(endpoints[i].LocalAddr().Port()), ServerName: name + ".example", CertificateID: old.CertificateID, CertificateSource: "panel", CertificateVersion: &old.Version, CertificateSHA256: old.LeafSHA256, Password: "fixture"}
 		command.Services = append(command.Services, s)

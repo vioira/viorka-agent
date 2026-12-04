@@ -28,7 +28,7 @@ func TestEngineJournalDoesNotReplayInterruptedEffects(t *testing.T) {
 	var logs bytes.Buffer
 	e.Logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	attempt := uint64(1)
-	command := &v1.EngineCommand{Name: "realm", Version: v1.EngineVersion("realm"), Revision: 1, RunIntent: "running", Services: []*v1.EngineService{}}
+	command := &v1.EngineCommand{ReleaseSHA256: strings.Repeat("1", 64), Name: "realm", Version: v1.EngineMinimumVersion("realm"), Revision: 1, RunIntent: "running", Services: []*v1.EngineService{}}
 	raw, _ := json.Marshal(command)
 	hash := sha256.Sum256(raw)
 	d := v1.TaskDispatch{TaskID: "task", Operation: "engine.install", ResourceKind: "engine", ResourceID: "engine", IdempotencyKey: "key", Attempt: &attempt, DeadlineAt: time.Now().Add(time.Minute), Engine: command, ConfigSHA256: hex.EncodeToString(hash[:])}
@@ -67,7 +67,7 @@ func TestEngineFailureLogUsesDiagnosticStageAfterJournalWrite(t *testing.T) {
 	var logs bytes.Buffer
 	e.Logger = slog.New(slog.NewTextHandler(&logs, nil))
 	attempt := uint64(1)
-	command := &v1.EngineCommand{Name: "sing-box", Version: v1.EngineVersion("sing-box"), Revision: 13, RunIntent: "stopped"}
+	command := &v1.EngineCommand{Name: "sing-box", Version: v1.EngineMinimumVersion("sing-box"), Revision: 13, RunIntent: "stopped"}
 	raw, err := json.Marshal(command)
 	if err != nil {
 		t.Fatal(err)

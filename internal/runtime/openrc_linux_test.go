@@ -45,8 +45,8 @@ func TestOpenRCNativeLifecycle(t *testing.T) {
 	}
 	m.detectExternal = func(string) bool { return false }
 	pidPath := filepath.Join(m.root, "engine.pid")
-	m.download = func(_ context.Context, _ v1.EngineRelease, dir string) (string, error) {
-		return stageBinaryFixture(dir, []byte("#!/bin/sh\ncase \"$1\" in\n  version|check) exit 0 ;;\nesac\necho $$ > "+pidPath+"\nexec /bin/sleep 600\n"))
+	m.download = func(_ context.Context, release v1.EngineRelease, dir string) (string, error) {
+		return stageBinaryFixture(dir, []byte("#!/bin/sh\ncase \"$1\" in\n  version) echo 'sing-box version "+release.Version+"'; exit 0 ;;\n  check) exit 0 ;;\nesac\necho $$ > "+pidPath+"\nexec /bin/sleep 600\n"))
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -57,8 +57,8 @@ func TestOpenRCNativeLifecycle(t *testing.T) {
 		_ = m.ctl(cleanup, "sing-box", "disable")
 		_ = os.Remove(m.unitPath("sing-box"))
 	})
-	c := v1.EngineCommand{Name: "sing-box", Version: v1.EngineVersion("sing-box"), Revision: 1, RunIntent: "stopped"}
-	result, err := m.Execute(ctx, "native-openrc", "engine.install", c)
+	c := v1.EngineCommand{Name: "sing-box", Version: v1.EngineMinimumVersion("sing-box"), Revision: 1, RunIntent: "stopped"}
+	result, err := m.Execute(ctx, "native-openrc", "engine.install", installFixtureCommand(t, c))
 	if err != nil || result.ErrorCode != "" || result.Status != "installed" {
 		t.Fatalf("install: %+v %v", result, err)
 	}

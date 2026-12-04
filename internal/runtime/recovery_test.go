@@ -19,7 +19,7 @@ func TestRecoverySnapshotsRetainIdentityAndConfig(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			m := NewManaged()
+			m := newManagedWithMockVersion()
 			m.root = filepath.Join(root, "engines")
 			m.units = filepath.Join(root, "units")
 			m.openrc = false
@@ -48,7 +48,7 @@ func TestRecoverySnapshotsRetainIdentityAndConfig(t *testing.T) {
 				}
 				return nil
 			}
-			c := v1.EngineCommand{Name: name, Version: v1.EngineVersion(name), Revision: 7, RunIntent: "stopped", Services: []*v1.EngineService{}}
+			c := v1.EngineCommand{Name: name, Version: v1.EngineMinimumVersion(name), Revision: 7, RunIntent: "stopped", Services: []*v1.EngineService{}}
 			if name == "realm" {
 				c.Services = []*v1.EngineService{{ID: "svc", Name: "svc", Enabled: true, ListenHost: "127.0.0.1", ListenPort: 5443, TargetHost: "example.org", TargetPort: 443}}
 				data, err := Render(c)
@@ -95,7 +95,7 @@ func TestRecoverySnapshotsRetainIdentityAndConfig(t *testing.T) {
 				t.Fatal("missing backup on registration")
 			}
 			preview, err := m.Execute(context.Background(), "replacement-node", v1.EngineRecoverOperation, v1.EngineCommand{
-				Name: name, Version: v1.EngineVersion(name), RunIntent: "running", Services: []*v1.EngineService{},
+				Name: name, Version: v1.EngineMinimumVersion(name), RunIntent: "running", Services: []*v1.EngineService{},
 			})
 			if err != nil || preview.ErrorCode != "" || preview.Recovery == nil || preview.Recovery.EngineID != "original-engine" {
 				t.Fatalf("online preview lost local owner: %+v %v", preview, err)

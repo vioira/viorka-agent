@@ -29,7 +29,7 @@ func renderCommand(t *testing.T, name string) v1.EngineCommand {
 		s.PrivateKey = ""
 		s.ShortIds = []string{}
 	}
-	return v1.EngineCommand{Name: name, Version: v1.EngineVersion(name), Revision: 1, RunIntent: "running", Services: []*v1.EngineService{s}}
+	return v1.EngineCommand{Name: name, Version: v1.EngineMinimumVersion(name), Revision: 1, RunIntent: "running", Services: []*v1.EngineService{s}}
 }
 func TestRenderUsesSeparateNativeFormats(t *testing.T) {
 	for _, name := range []string{"sing-box", "xray", "realm"} {

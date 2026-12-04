@@ -200,7 +200,7 @@ func (m *Managed) stageBaseAdmission(ctx context.Context, dir, id string, c v1.E
 	restore := func(recovery context.Context) error {
 		if old.Name == "" || old.Revision == 0 || old.Validate("engine.apply") != nil {
 			// The previous state had no serving configuration.
-			old = v1.EngineCommand{Name: "realm", Version: v1.EngineVersion("realm"), Revision: 1, RunIntent: "stopped", Services: []*v1.EngineService{}}
+			old = v1.EngineCommand{Name: "realm", Version: c.Version, Revision: 1, RunIntent: "stopped", Services: []*v1.EngineService{}}
 		}
 		return m.saveAdmission(recovery, dir, id, old, previous.SessionLimits)
 	}

@@ -51,7 +51,7 @@ flowchart TB
 | 始终声明 | `node.inspect`、`node.inventory.v1`、`panel.origin.v1`、`system.session.renewal.v1` | 节点检查、OS 与公网 IP 资产上报、Panel 地址迁移、管理连接原地续期 |
 | `GOOS == "linux"` | `node.cpu_cores.v1` | 逻辑 CPU 核数（`/proc/self/status` `Cpus_allowed_list`） |
 | 签名构建且官方受管服务匹配 | `agent.update.v1` | Panel 触发的签名自更新与试运行回滚 |
-| Linux `amd64`/`arm64` + root + systemd/OpenRC | `engine.manage.v8`、`engine.endpoints.v1`、`engine.recovery.v1`，以及所选引擎支持的能力 | 托管引擎全生命周期、已发布公网入口备份、恢复核对。配置 `engine` 时声明 `engine.profile.<engine>.v1` |
+| Linux `amd64`/`arm64` + root + systemd/OpenRC | `engine.manage.v9`、`engine.endpoints.v1`、`engine.recovery.v1`，以及所选引擎支持的能力 | 托管引擎全生命周期、已发布公网入口备份、恢复核对。配置 `engine` 时声明 `engine.profile.<engine>.v1` |
 | `telemetry_v3` 为 `true`（默认） | `node.telemetry.v3`、`node.telemetry.activation.v1`、`node.telemetry.wss.v1`、`node.traffic.v1`、`node.traffic.daily.v1`、`node.uptime.slow.v1`、`node.tcp_probe.v2`、`node.tcp_probe.settings.v2`、`node.tcp_probe.expanded.v1` | Telemetry v3 采集、激活确认、单 WSS 上报、计费周期流量、日流量、慢速运行时长、线路探测与远程配置 |
 | Linux 且 `telemetry_v3` 为 `true` | `node.resources.v1` | Agent RSS、可见 cgroup v2 内存和 PID 额度 |
 

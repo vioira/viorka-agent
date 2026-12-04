@@ -9,9 +9,20 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strconv"
 	"testing"
 )
+
+func installFixtureCommand(t *testing.T, c v1.EngineCommand) v1.EngineCommand {
+	t.Helper()
+	seed, ok := v1.EngineReleaseFor(c.Name, c.Version, goruntime.GOARCH)
+	if !ok {
+		t.Fatalf("missing release fixture for %s %s", c.Name, c.Version)
+	}
+	c.ReleaseSHA256 = seed.SHA256
+	return c
+}
 
 func TestManagedInstallApplyAndManualStop(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
@@ -22,7 +33,7 @@ func TestManagedInstallApplyAndManualStop(t *testing.T) {
 	if err = os.Mkdir(units, 0700); err != nil {
 		t.Fatal(err)
 	}
-	m := NewManaged()
+	m := newManagedWithMockVersion()
 	m.root = filepath.Join(root, "engines")
 	m.units = units
 	m.supported = func() bool { return true }
@@ -90,8 +101,8 @@ func TestManagedInstallApplyAndManualStop(t *testing.T) {
 		return err
 	}
 	ctx := context.Background()
-	c := v1.EngineCommand{Name: "realm", Version: v1.EngineVersion("realm"), Revision: 1, RunIntent: "running", Services: []*v1.EngineService{}}
-	result, err := m.Execute(ctx, "engine", "engine.install", c)
+	c := v1.EngineCommand{Name: "realm", Version: v1.EngineMinimumVersion("realm"), Revision: 1, RunIntent: "running", Services: []*v1.EngineService{}}
+	result, err := m.Execute(ctx, "engine", "engine.install", installFixtureCommand(t, c))
 	if err != nil || result.Status != "installed" || result.ErrorCode != "" || starts != 0 {
 		t.Fatalf("install %+v %v starts=%d", result, err, starts)
 	}
@@ -220,7 +231,7 @@ func TestManagedInspectNotInstalled(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			m := NewManaged()
+			m := newManagedWithMockVersion()
 			m.root = filepath.Join(root, "engines")
 			m.units = filepath.Join(root, "units")
 			m.supported = func() bool { return true }
@@ -228,7 +239,7 @@ func TestManagedInspectNotInstalled(t *testing.T) {
 				t.Fatal("inspect of absent engine must not invoke supervisor")
 				return nil
 			}
-			c := v1.EngineCommand{Name: "sing-box", Version: v1.EngineVersion("sing-box"), Revision: 2, RunIntent: "stopped"}
+			c := v1.EngineCommand{Name: "sing-box", Version: v1.EngineMinimumVersion("sing-box"), Revision: 2, RunIntent: "stopped"}
 			if saved {
 				if err := privateDirectory(filepath.Join(m.root, c.Name)); err != nil {
 					t.Fatal(err)
@@ -258,4 +269,17 @@ func TestManagedInspectNotInstalled(t *testing.T) {
 			}
 		})
 	}
+}
+
+// These lifecycle fixtures substitute the process runner for all engine and
+// supervisor commands. Route their version probes through the same test runner.
+func newManagedWithMockVersion() *Managed {
+	m := NewManaged()
+	m.checkVersion = func(ctx context.Context, path string, c v1.EngineCommand) error {
+		if c.Name == "realm" {
+			return m.run(ctx, path, "--version")
+		}
+		return m.run(ctx, path, "version")
+	}
+	return m
 }

@@ -49,17 +49,37 @@ func copyEngineBinary(ctx context.Context, target, source string) error {
 	})
 }
 
+func checkBinaryVersion(ctx context.Context, path string, c v1.EngineCommand) error {
+	arg := "version"
+	if c.Name == "realm" {
+		arg = "--version"
+	}
+	var output commandOutput
+	if err := runControlledOutput(ctx, &output, path, arg); err != nil {
+		return err
+	}
+	line, _, _ := strings.Cut(string(output.data), "\n")
+	fields := strings.Fields(line)
+	switch c.Name {
+	case "sing-box":
+		if len(fields) == 3 && fields[0] == "sing-box" && fields[1] == "version" && fields[2] == c.Version {
+			return nil
+		}
+	case "xray", "realm":
+		if len(fields) >= 2 && strings.EqualFold(fields[0], c.Name) && fields[1] == c.Version {
+			return nil
+		}
+	}
+	return errors.New("installed engine version mismatch")
+}
+
 // Verify execution before publishing a download or changing live configuration.
 // Mutating lifecycle operations repair approved dependencies; inspection stays read-only.
 func (m *Managed) verifyBinary(ctx context.Context, binary string, c v1.EngineCommand, repair bool) string {
 	if err := checkpoint(ctx, "verify_binary"); err != nil {
 		return "engine_io_failed"
 	}
-	arg := "version"
-	if c.Name == "realm" {
-		arg = "--version"
-	}
-	err := m.run(ctx, binary, arg)
+	err := m.checkVersion(ctx, binary, c)
 	if err == nil {
 		return ""
 	}
@@ -111,7 +131,7 @@ func (m *Managed) verifyBinary(ctx context.Context, binary string, c v1.EngineCo
 	if err := checkpoint(ctx, "verify_binary"); err != nil {
 		return "engine_io_failed"
 	}
-	if err := m.run(ctx, binary, arg); err != nil {
+	if err := m.checkVersion(ctx, binary, c); err != nil {
 		reportReason(ctx, "已安装 gcompat，但引擎仍无法执行："+safeFailure(err), nil)
 		return "engine_binary_unusable"
 	}

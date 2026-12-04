@@ -11,6 +11,7 @@ const EngineEndpointsCapability = "engine.endpoints.v1"
 // EndpointCommandDigest binds addresses to the deployed services and credentials.
 // Lifecycle operations preserve their mapping across revisions and upgrades.
 func EndpointCommandDigest(c EngineCommand) string {
+	c.ReleaseSHA256 = ""
 	c.RelayAdmissionOnly = false
 	c.Revision, c.Version, c.RunIntent, c.AllowUnreachable = 0, "", "", false
 	// A certificate rotation preserves the endpoint mapping at the same engine revision.

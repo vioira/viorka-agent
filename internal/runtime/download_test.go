@@ -306,7 +306,7 @@ func TestInterpreterDependencyRepair(t *testing.T) {
 			}
 			loader := "/lib/ld-linux-aarch64.so.1"
 			path := interpreterFixture(t, root, loader)
-			m := NewManaged()
+			m := newManagedWithMockVersion()
 			m.hostRoot = root
 			installed := false
 			m.run = func(ctx context.Context, executable string, args ...string) error {
@@ -369,7 +369,7 @@ func TestInterpreterDependencyRepair(t *testing.T) {
 }
 
 func TestInstallUnusableBinaryDoesNotPublish(t *testing.T) {
-	m := NewManaged()
+	m := newManagedWithMockVersion()
 	var rootErr error
 	m.root, rootErr = filepath.EvalSymlinks(t.TempDir())
 	if rootErr != nil {
@@ -383,8 +383,8 @@ func TestInstallUnusableBinaryDoesNotPublish(t *testing.T) {
 		return stageBinaryFixture(dir, []byte("unusable"))
 	}
 	m.run = func(context.Context, string, ...string) error { return os.ErrPermission }
-	c := v1.EngineCommand{Name: "sing-box", Version: v1.EngineVersion("sing-box"), Revision: 1, RunIntent: "stopped"}
-	r, err := m.Execute(context.Background(), "engine", "engine.install", c)
+	c := v1.EngineCommand{Name: "sing-box", Version: v1.EngineMinimumVersion("sing-box"), Revision: 1, RunIntent: "stopped"}
+	r, err := m.Execute(context.Background(), "engine", "engine.install", installFixtureCommand(t, c))
 	if err != nil || r.ErrorCode != "engine_binary_unusable" {
 		t.Fatalf("%+v %v", r, err)
 	}
