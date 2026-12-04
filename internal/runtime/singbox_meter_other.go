@@ -21,3 +21,5 @@ func retireSingboxMarks(context.Context, []uint32) (singboxMeterReading, error) 
 func removeSingboxMarks(context.Context, []uint32) error { return errSingboxMeterUnavailable }
 
 func dropSingboxMeter(context.Context) error { return errSingboxMeterUnavailable }
+
+func removeSingboxMeter(context.Context, bool) error { return errSingboxMeterUnavailable }

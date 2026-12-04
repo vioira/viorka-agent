@@ -39,10 +39,12 @@ func TestOpenRCNativeLifecycle(t *testing.T) {
 	if _, err := os.Lstat(m.unitPath("sing-box")); !os.IsNotExist(err) {
 		t.Fatal("test service already exists", err)
 	}
-	m.root = t.TempDir()
-	if err := os.Chmod(m.root, 0700); err != nil {
+	var err error
+	m.root, err = os.MkdirTemp("/var/lib", "viorka-openrc-test-")
+	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { os.RemoveAll(m.root) })
 	m.detectExternal = func(string) bool { return false }
 	pidPath := filepath.Join(m.root, "engine.pid")
 	m.download = func(_ context.Context, release v1.EngineRelease, dir string) (string, error) {
@@ -122,6 +124,25 @@ func TestOpenRCNativeLifecycle(t *testing.T) {
 	for _, path := range []string{m.unitPath(c.Name), filepath.Join(m.runlevels, "default", "viorka-engine-sing-box")} {
 		if _, err := os.Lstat(path); !os.IsNotExist(err) {
 			t.Fatal("service or boot link retained", path, err)
+		}
+	}
+	// The installer uses the local entry point independently of the Panel.
+	c.Revision++
+	result, err = m.Execute(ctx, "native-openrc", "engine.install", installFixtureCommand(t, c))
+	if err != nil || result.ErrorCode != "" {
+		t.Fatalf("reinstall: %+v %v", result, err)
+	}
+	for _, op := range []string{"enable", "start"} {
+		if err := m.ctl(ctx, c.Name, op); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.UninstallLocal(ctx, c.Name, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{m.unitPath(c.Name), filepath.Join(m.runlevels, "default", "viorka-engine-sing-box"), filepath.Join(m.root, c.Name)} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatal("local purge left", path, err)
 		}
 	}
 }

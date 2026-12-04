@@ -16,7 +16,7 @@ main() {
         fi
         if [ -t 2 ]; then red_err=$(printf '\033[31m'); reset_err=$(printf '\033[0m'); fi
     fi
-    step=0 total=0 stage= openrc_backup=
+    step=0 total=0 stage= openrc_backup= uninstall_staging= created_install_dir=0
     heading() { printf '\n%s==> %s%s\n\n' "$bold" "$1" "$reset"; }
     begin_step() {
         step=$((step + 1))
@@ -293,7 +293,9 @@ RC
         code=$?
         if [ "$code" -ne 0 ]; then failed_step; fi
         finish_openrc_template "$code" || printf '回滚未完成：请检查 %s 中的 OpenRC 服务备份。\n' "$openrc_backup" >&2
+        if [ -n "${uninstall_staging:-}" ]; then rm -rf "$uninstall_staging"; fi
         rmdir .install-lock
+        if [ "$created_install_dir" -eq 1 ]; then rmdir "$install_dir" 2>/dev/null || :; fi
         exit "$code"
     }
     service_preflight() {
@@ -362,6 +364,99 @@ RC
             timeout 45 rc-service viorka-agent restart && timeout 15 rc-service viorka-agent status
         fi
     }
+    detect_arch() {
+        case "$(uname -m)" in
+            x86_64) arch=amd64 ;;
+            aarch64|arm64) arch=arm64 ;;
+            *) fail '仅支持 Linux amd64/arm64。' ;;
+        esac
+    }
+    fetch_agent_asset() {
+        asset="viorka-agent-linux-$arch"
+        base="$release_repo/download/$release_tag"
+        download "$base/$asset" --max-filesize 134217728 --output "$staging/viorka-agent" || fail "下载 Agent 失败：请确认 Release $release_tag 及 $asset 已发布（版本标签必须精确匹配），可直接重试。"
+        download "$base/$asset.sha256" --max-filesize 128 --output "$staging/viorka-agent.sha256" || fail '下载校验文件失败，可直接重试。'
+    }
+    verify_agent_asset() {
+        checksum=$(cat "$staging/viorka-agent.sha256")
+        [ "${#checksum}" -eq 64 ] || fail '安装包校验文件无效。'
+        case "$checksum" in *[!a-fA-F0-9]*) fail '安装包校验文件无效。' ;; esac
+        # GNU sha256sum escapes filenames containing backslashes and prefixes the
+        # digest with a backslash. Hash stdin so path spelling cannot affect parsing.
+        actual=$(sha256sum < "$staging/viorka-agent")
+        actual=${actual%% *}
+        checksum=$(printf '%s' "$checksum" | tr 'A-F' 'a-f')
+        [ "$actual" = "$checksum" ] || fail '安装包 SHA-256 校验失败。'
+        chmod 700 "$staging/viorka-agent"
+        binary_version=$(read_agent_version "$staging/viorka-agent") || fail '无法执行下载的 Agent。'
+        [ "$binary_version" = "$target_version" ] || fail '下载的 Agent 版本或平台与指定 Release 不符。'
+    }
+    uninstall_answer() {
+        while :; do
+            printf '%s ' "$1" >&3
+            IFS= read -r answer <&3 || fail '终端输入中断，已取消卸载。'
+            case "$answer" in
+                '') answer=$2; return ;;
+                y|Y|yes|YES) answer=y; return ;;
+                n|N|no|NO) answer=n; return ;;
+                *) printf '请输入 y 或 n，直接回车使用默认值。\n' >&3 ;;
+            esac
+        done
+    }
+    choose_uninstall() {
+        selected_engines= config_action=keep interactive=0
+        if [ "$full" -eq 1 ]; then
+            config_action=purge
+        elif { [ -t 0 ] || [ -t 1 ] || [ -t 2 ]; } && (exec 3<>/dev/tty) 2>/dev/null; then
+            exec 3<>/dev/tty
+            interactive=1
+        else
+            return 0
+        fi
+        if [ "$(id -u)" -eq 0 ]; then
+            for engine in sing-box realm xray; do
+                dir=/var/lib/viorka-engines/$engine
+                # A similarly named file or service is not evidence of ownership.
+                if [ ! -e "$dir/state.json" ] && [ ! -L "$dir/state.json" ]; then continue; fi
+                if [ "$interactive" -eq 1 ]; then
+                    uninstall_answer "卸载 $engine 的托管程序与服务（如已卸载则处理残留配置）？[y/N]" n
+                    [ "$answer" = y ] || continue
+                fi
+                selected_engines="${selected_engines:+$selected_engines }$engine"
+            done
+        fi
+        if [ "$interactive" -eq 1 ]; then
+            uninstall_answer '保留 Agent 配置、身份、状态及所选引擎的配置？[Y/n]' y
+            [ "$answer" = y ] || config_action=purge
+            exec 3>&-
+        fi
+    }
+    lock_uninstall() {
+        cd "$install_dir"
+        mkdir .install-lock 2>/dev/null || fail '另一个安装或卸载正在进行；请确认无安装进程后再处理残留锁。'
+        trap release_lock 0
+        trap 'exit 1' 1 2 15
+    }
+    prepare_engine_uninstaller() {
+        command -v timeout >/dev/null || fail '卸载引擎需要 timeout。'
+        engine_helper="$install_dir/viorka-agent"
+        if [ "$HOME" = /root ] && [ -x "$engine_helper" ] && [ "$(timeout -k 2 10 "$engine_helper" uninstall-engine --supported </dev/null 2>/dev/null)" = local-uninstall.v1 ]; then
+            return
+        fi
+        # Older (or previously removed) Agents need the verified release helper.
+        for tool in curl sha256sum mktemp; do
+            command -v "$tool" >/dev/null || fail "下载卸载程序需要 $tool。"
+        done
+        detect_arch
+        resolve_release
+        staging=$(mktemp -d "$install_dir/.uninstall-XXXXXX")
+        uninstall_staging=$staging
+        target_version="viorka-agent ${release_tag#v} (linux/$arch)"
+        fetch_agent_asset
+        verify_agent_asset
+        engine_helper="$staging/viorka-agent"
+        [ "$(timeout -k 2 10 "$engine_helper" uninstall-engine --supported </dev/null)" = local-uninstall.v1 ] || fail '该正式版本尚不支持本地引擎卸载。'
+    }
     uninstall_agent() {
         [ "$(uname -s)" = Linux ] || fail '卸载脚本仅支持 Linux。'
         case "${HOME:-}" in /*) ;; *) fail 'HOME 必须为绝对路径。' ;; esac
@@ -384,15 +479,21 @@ RC
                 case "$mode" in *[2367][0-7]|*[0-7][2367]) fail '卸载路径不能允许组或其他用户写入。' ;; esac
             fi
         done
-        # Serialize with install/update; never create a missing installation.
+        # Serialize with install/update, even when only engine state remains.
         if [ -d "$install_dir" ]; then
-            cd "$install_dir"
-            mkdir .install-lock 2>/dev/null || fail '另一个安装或卸载正在进行；请确认无安装进程后再处理残留锁。'
-            trap release_lock 0
-            trap 'exit 1' 1 2 15
+            lock_uninstall
         fi
         heading "Viorka Agent 卸载"
         printf '  安装目录  %s\n' "$install_dir"
+        choose_uninstall
+        if [ -n "$selected_engines" ]; then
+            if [ ! -d "$install_dir" ]; then
+                mkdir "$install_dir" || fail '无法创建卸载锁目录，请检查是否有安装正在进行。'
+                created_install_dir=1
+                lock_uninstall
+            fi
+            prepare_engine_uninstaller
+        fi
         total=1
         [ "$foreground" -eq 1 ] || total=3
         [ -d /proc ] && readlink /proc/self/exe >/dev/null || fail '无法检查 /proc 中的 Agent 进程，停止卸载。'
@@ -453,6 +554,20 @@ RC
                     fail '仍有 Agent 进程运行，请通过原终端或 supervisor 停止后重试；未删除程序。' ;;
             esac
         done
+        for engine in $selected_engines; do
+            timeout -k 5 130 "$engine_helper" uninstall-engine "$engine" "$config_action" </dev/null || fail "$engine 卸载失败，已停止后续清理。"
+            printf '  已处理托管引擎  %s\n' "$engine"
+        done
+        if [ "$config_action" = purge ]; then
+            [ ! -L "$install_dir/state" ] && [ ! -L "$install_dir/state/agent.lock" ] || fail '状态目录或锁不能为符号链接。'
+            if [ -e "$install_dir/state" ]; then
+                [ -d "$install_dir/state" ] && [ "$(stat -c %u "$install_dir/state")" = "$(id -u)" ] || fail '状态目录类型或归属不符。'
+                case "$(stat -c %a "$install_dir/state")" in *00) ;; *) fail '状态目录权限不安全。' ;; esac
+                [ ! -e "$install_dir/state/agent.lock" ] || [ -f "$install_dir/state/agent.lock" ] || fail '状态锁类型不安全。'
+                exec 9>>"$install_dir/state/agent.lock"
+                flock -n 9 || fail '无法锁定 Agent 状态，请确认 Agent 已停止并安装 flock。'
+            fi
+        fi
         if [ "$foreground" -eq 0 ]; then
             if [ "$service_manager" = systemd ]; then
                 begin_step "移除服务文件并重载 systemd"
@@ -474,11 +589,19 @@ RC
             heading 执行步骤
         fi
         begin_step "移除 Agent 程序文件"
+        if [ "$config_action" = purge ]; then
+            rm -f "$install_dir/agent.json" || fail '删除 Agent 配置失败。'
+            rm -rf "$install_dir/state" || fail '删除 Agent 状态失败。'
+        fi
         rm -f "$install_dir/viorka-agent" "$install_dir/viorka-agent.previous" "$install_dir/viorka-agent-supervisor" "$install_dir/.agent-service-sha256" "$install_dir/.agent-next" "$install_dir/.agent-next.partial" "$install_dir/.agent-ready" "$install_dir/.agent-update.json" "$install_dir/.supervisor-lock" || fail '删除 Agent 程序失败，请检查权限后重试。'
         end_step
         heading "Agent 卸载完成（可重复执行）"
-        printf '  已保留    配置、身份和其他数据（%s）\n' "$install_dir"
-        printf '  未受影响  已运行的代理服务、代理配置及服务商映射\n  后续提醒  如需移除节点记录，请在 Panel 面板单独操作。\n'
+        if [ "$config_action" = keep ]; then
+            printf '  已保留    Agent 配置、身份和状态（%s）\n' "$install_dir"
+        else
+            printf '  已清理    Agent 配置、身份和状态；其他备份请自行检查。\n'
+        fi
+        printf '  后续提醒  如需移除节点记录，请在 Panel 面板单独操作。\n'
     }
     print_openrc_log_commands() {
         if [ "$(/root/.viorka-agent/viorka-agent version --openrc-syslog 2>/dev/null || :)" = openrc.syslog.v1 ]; then
@@ -563,7 +686,7 @@ RC
         else
             printf '  已运行的前台进程需自行重启才能使用新版。\n'
         fi
-        printf '\n卸载 Agent（保留配置、身份和代理服务）：\n'
+        printf '\n卸载 Agent（默认保留配置、身份和代理服务；追加 --full 完整卸载）：\n'
         printf "  curl -fsSL --proto '=https' --proto-redir '=https' '%s' | sh -s -- uninstall" "$installer_url"
         [ "$foreground" -eq 0 ] || printf ' --foreground'
         printf '\n'
@@ -621,15 +744,16 @@ RC
     command_detail=full
     url_given=0 ca_given=0
     action=${1:-}
-    case "$action" in install|service|uninstall) ;; *) fail '用法：sh install.sh install --url=https://panel.example.com [--engine=realm|sing-box|xray] [--token=TOKEN] [--version=vX.Y.Z] [--github-proxy=https://proxy.example.com] [--ca-file=/path/ca.pem] [--foreground] [--reenroll-node=ID] [--registration] [--token-stdin]；已有安装转后台：sh install.sh service；卸载：sh install.sh uninstall [--foreground]' ;; esac
+    case "$action" in install|service|uninstall) ;; *) fail '用法：sh install.sh install --url=https://panel.example.com [--engine=realm|sing-box|xray] [--token=TOKEN] [--version=vX.Y.Z] [--github-proxy=https://proxy.example.com] [--ca-file=/path/ca.pem] [--foreground] [--reenroll-node=ID] [--registration] [--token-stdin]；已有安装转后台：sh install.sh service；卸载：sh install.sh uninstall [--foreground] [--full]' ;; esac
     shift
-    panel_url= release_tag= github_proxy= ca_file= engine_profile= enrollment_token= token_supplied=0 foreground=0 reenroll_node= registration=0 token_stdin=0
+    panel_url= release_tag= github_proxy= ca_file= engine_profile= enrollment_token= token_supplied=0 foreground=0 reenroll_node= registration=0 token_stdin=0 full=0
     for arg do
         plain_text "$arg"
         if [ "$action" = uninstall ]; then
-            [ "$arg" = --foreground ] || fail 'uninstall 仅接受可选的 --foreground，不接受安装参数。'
+            case "$arg" in --foreground|--full) ;; *) fail 'uninstall 仅接受 --foreground 和 --full。' ;; esac
         fi
         case "$arg" in
+            --full) [ "$action" = uninstall ] || fail '--full 仅用于 uninstall。'; full=1 ;;
             --registration) registration=1 ;;
             --token-stdin) token_stdin=1 ;;
             --foreground) foreground=1 ;;
@@ -714,11 +838,7 @@ RC
         validate_version "$release_tag"
     fi
     [ "$(uname -s)" = Linux ] || fail '此安装包仅支持 Linux。macOS 开发请从源码构建 Agent。'
-    case "$(uname -m)" in
-        x86_64) arch=amd64 ;;
-        aarch64|arm64) arch=arm64 ;;
-        *) fail '仅支持 Linux amd64/arm64。' ;;
-    esac
+    detect_arch
     for tool in curl sha256sum stat readlink cmp mktemp timeout; do
         command -v "$tool" >/dev/null || fail "请先安装 $tool。"
     done
@@ -921,25 +1041,11 @@ RC
     if [ "$current_version" = "$target_version" ]; then
         candidate=./viorka-agent
     else
-        asset="viorka-agent-linux-$arch"
-        base="$release_repo/download/$release_tag"
         begin_step "下载安装包与 SHA-256 校验文件"
-        download "$base/$asset" --max-filesize 134217728 --output "$staging/viorka-agent" || fail "下载 Agent 失败：请确认 Release $release_tag 及 $asset 已发布（版本标签必须精确匹配），可直接重试。"
-        download "$base/$asset.sha256" --max-filesize 128 --output "$staging/viorka-agent.sha256" || fail '下载校验文件失败，可直接重试。'
+        fetch_agent_asset
         end_step
         begin_step "校验安装包完整性、版本与架构"
-        checksum=$(cat "$staging/viorka-agent.sha256")
-        [ "${#checksum}" -eq 64 ] || fail '安装包校验文件无效。'
-        case "$checksum" in *[!a-fA-F0-9]*) fail '安装包校验文件无效。' ;; esac
-        # GNU sha256sum escapes filenames containing backslashes and prefixes the
-        # digest with a backslash. Hash stdin so path spelling cannot affect parsing.
-        actual=$(sha256sum < "$staging/viorka-agent")
-        actual=${actual%% *}
-        checksum=$(printf '%s' "$checksum" | tr 'A-F' 'a-f')
-        [ "$actual" = "$checksum" ] || fail '安装包 SHA-256 校验失败。'
-        chmod 700 "$staging/viorka-agent"
-        binary_version=$(read_agent_version "$staging/viorka-agent") || fail '无法执行下载的 Agent。'
-        [ "$binary_version" = "$target_version" ] || fail '下载的 Agent 版本或平台与指定 Release 不符。'
+        verify_agent_asset
         end_step
         candidate="$staging/viorka-agent"
     fi

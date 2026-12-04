@@ -168,15 +168,9 @@ func (m *Managed) recoveryStatus(ctx context.Context, name string) (string, stri
 		}
 		return "", "engine_result_unknown"
 	}
-	var output commandOutput
-	if err := m.readSupervisor(ctx, &output, systemctl(), "show", "--all", "viorka-engine-"+name+".service", "-p", "ActiveState", "-p", "FragmentPath", "-p", "DropInPaths", "-p", "NeedDaemonReload"); err != nil || output.truncated {
+	props, err := m.systemdEngineProperties(ctx, name)
+	if err != nil {
 		return "", "engine_result_unknown"
-	}
-	props := map[string]string{}
-	for _, line := range strings.Split(string(output.data), "\n") {
-		if key, value, ok := strings.Cut(line, "="); ok {
-			props[key] = value
-		}
 	}
 	if drops, ok := props["DropInPaths"]; !ok || drops != "" || props["FragmentPath"] != m.unitPath(name) {
 		return "", "engine_external"
@@ -192,4 +186,22 @@ func (m *Managed) recoveryStatus(ctx context.Context, name string) (string, stri
 	default:
 		return "", "engine_result_unknown"
 	}
+}
+
+func (m *Managed) systemdEngineProperties(ctx context.Context, name string, extra ...string) (map[string]string, error) {
+	args := []string{"show", "--all", "viorka-engine-" + name + ".service", "-p", "ActiveState", "-p", "FragmentPath", "-p", "DropInPaths", "-p", "NeedDaemonReload"}
+	var output commandOutput
+	if err := m.readSupervisor(ctx, &output, systemctl(), append(args, extra...)...); err != nil {
+		return nil, err
+	}
+	if output.truncated {
+		return nil, errors.New("systemd response too large")
+	}
+	props := map[string]string{}
+	for _, line := range strings.Split(string(output.data), "\n") {
+		if key, value, ok := strings.Cut(line, "="); ok {
+			props[key] = value
+		}
+	}
+	return props, nil
 }

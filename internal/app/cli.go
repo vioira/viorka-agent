@@ -45,6 +45,19 @@ func Main(args []string, out, errOut io.Writer) int {
 		}
 	}
 	switch args[0] {
+	case "uninstall-engine":
+		if len(args) == 2 && args[1] == "--supported" {
+			fmt.Fprintln(out, "local-uninstall.v1")
+			return 0
+		}
+		if len(args) != 3 || (args[2] != "keep" && args[2] != "purge") {
+			return 2
+		}
+		if err := uninstallLocalEngine(args[1], args[2] == "purge"); err != nil {
+			fmt.Fprintln(errOut, err)
+			return 1
+		}
+		return 0
 	case "singbox-start":
 		if len(args) != 1 || runtime.GOOS != "linux" || os.Geteuid() != 0 {
 			return 1

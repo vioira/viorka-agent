@@ -118,14 +118,16 @@ curl -fsSL --proto '=https' --proto-redir '=https' \
   | sh -s -- uninstall
 ```
 
-也可下载、审阅脚本后执行 `sh install.sh uninstall`。不需要面板地址、Token 或下载 Agent 二进制。安装后的命令提示也包含卸载入口。
+也可下载、审阅脚本后执行 `sh install.sh uninstall`。默认卸载无需面板地址、Token 或下载。安装后的命令提示也包含卸载入口。
 
 - 自动识别运行中的 systemd / OpenRC，只处理与本安装器模板完全匹配的 `viorka-agent` 服务；自定义服务、systemd drop-in、不安全路径或权限均拒绝操作。
 - 先停止 Agent 并确认停止，再取消开机自启（OpenRC 逐个清理实际包含该服务的 runlevel，并确认没有残留链接）、移除 Agent 服务文件及 `viorka-agent` / `viorka-agent.previous`。systemd 同步执行 daemon-reload。
-- 默认保留整个数据目录中的配置、身份、Journal 和其他数据，不停止或删除代理服务、代理配置、服务商映射，也不删除 Panel 节点记录。不提供隐式清空数据选项。
+- 在终端运行时，脚本依次询问是否卸载每个检测到的托管引擎，最后询问是否保留配置。例如只卸载 sing-box 时，对 sing-box 输入 `y`，对 Realm 回车。未选择的引擎继续运行，保留自启和配置。全部回车或无终端时沿用默认行为，只卸载 Agent。
+- `sh install.sh uninstall --full` 跳过提问，卸载全部有 Agent 托管记录的引擎并清理配置。引擎卸载会停止服务、取消自启、移除 systemd unit 或 OpenRC 服务和程序。只有 root 安装可管理主机引擎。脚本优先使用本机支持卸载的 Agent。旧版本或已移除程序时，需要能访问包含卸载助手的官方 Release，脚本会下载并校验临时程序。
+- 选择删除配置或使用 `--full` 会删除安装目录中的 `agent.json`、`state/`（含身份、Journal 和流量账本）以及所选引擎的私有目录。保留配置时，sing-box 的本地计量数据也保留。外部 CA、自定义状态路径、退役节点备份和 Panel 上的节点记录由运维单独处理。
 - 与安装/更新共用 `.install-lock`，可重复执行。停止、状态检查或取消自启失败均返回非零并保留服务文件和程序；删除服务后刷新 systemd 失败时保留程序，修复后可重试。失败前已完成的停止或禁用操作不会自动撤销。
 - 前台安装由原用户先停止 Agent / 外部 supervisor，然后执行 `sh install.sh uninstall --foreground`（远程命令同样追加 `--foreground`）。脚本检查 `/proc` 中当前安装路径的进程；仍在运行时拒绝删除，不使用进程名批量杀进程。无法读取 `/proc/self/exe` 时拒绝卸载。
-- 后台卸载要求 Linux、root、HOME=/root、运行中的服务管理器及 stat/readlink/cmp/timeout 等基础工具。若服务被手动改动、迁到其他目录或使用其他 supervisor，需按实际配置手动卸载。
+- 后台卸载要求 Linux、root、HOME=/root、运行中的服务管理器及 stat/readlink/cmp/timeout 等基础工具。删除现有 Agent 状态目录需要 `flock`。若服务被手动改动、迁到其他目录或使用其他 supervisor，需按实际配置手动卸载。
 
 安装器回归测试：`python3 scripts/test_install.py`；卸载回归测试：`python3 scripts/test_uninstall.py`。使用真实 shell、PTY、文件权限与 SHA-256，下载/平台/Agent 可执行文件使用本地 fixtures；卸载测试使用临时目录和服务管理器、`/proc` fixtures，覆盖保留数据、拒绝第三方服务、停止失败、残留进程、锁及重复卸载。不访问生产数据，不替代真实 Linux Release 安装验收。
 

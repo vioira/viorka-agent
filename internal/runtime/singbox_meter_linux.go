@@ -648,6 +648,10 @@ func removeSingboxMarks(ctx context.Context, marks []uint32) error {
 }
 
 func dropSingboxMeter(ctx context.Context) error {
+	return removeSingboxMeter(ctx, false)
+}
+
+func removeSingboxMeter(ctx context.Context, discardCounters bool) error {
 	unlock, err := lockSingboxMeter(ctx)
 	if err != nil {
 		return err
@@ -660,7 +664,7 @@ func dropSingboxMeter(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if len(reading.Counters) != 0 {
+	if !discardCounters && len(reading.Counters) != 0 {
 		return errors.New("cannot remove a sing-box meter with unsettled counters")
 	}
 	_, err = singboxNft(ctx, "", "delete", "table", "inet", singboxMeterTable)
