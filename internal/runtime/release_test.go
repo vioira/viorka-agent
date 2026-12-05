@@ -164,7 +164,7 @@ func TestUpgradeSingbox(t *testing.T) {
 
 func TestUpgradeStoppedSingboxPreservesSharedUsers(t *testing.T) {
 	ctx := t.Context()
-	m, dir, _ := singboxFixture(t)
+	m, dir, _ := stoppedSingboxFixture(t)
 	if err := os.Chmod(m.root, 0700); err != nil {
 		t.Fatal(err)
 	}

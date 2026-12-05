@@ -28,7 +28,7 @@ func TestSingboxMeterCleanupPrecedesDisable(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			m, dir, base := singboxFixture(t)
+			m, dir, base := stoppedSingboxFixture(t)
 			m.openrc, m.supported = false, func() bool { return true }
 			if err := os.Chmod(m.root, 0700); err != nil {
 				t.Fatal(err)

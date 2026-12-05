@@ -36,6 +36,17 @@ func singboxFixture(t *testing.T) (*Managed, string, v1.EngineCommand) {
 	return m, dir, c
 }
 
+// A stopped fixture has no engine processes, including on hosts without procfs.
+func stoppedSingboxFixture(t *testing.T) (*Managed, string, v1.EngineCommand) {
+	t.Helper()
+	m, dir, c := singboxFixture(t)
+	m.hostRoot = t.TempDir()
+	if err := os.Mkdir(filepath.Join(m.hostRoot, "proc"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	return m, dir, c
+}
+
 func TestSingboxFiles(t *testing.T) {
 	c := renderCommand(t, "sing-box")
 	second := *c.Services[0]

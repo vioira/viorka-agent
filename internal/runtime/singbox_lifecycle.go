@@ -144,13 +144,14 @@ func selectSingboxLink(dir, generation string) error {
 
 // Opening TCP ports and observing an active unit do not prove which generation
 // the process loaded. The launch wrapper passes its immutable -C directory.
-func singboxOwnedProcess(ctx context.Context, dir, generation string) (string, error) {
+func (m *Managed) singboxOwnedProcess(ctx context.Context, dir, generation string) (string, error) {
 	binary := filepath.Join(dir, "sing-box")
 	info, err := os.Stat(binary)
 	if err != nil {
 		return "", err
 	}
-	entries, err := os.ReadDir("/proc")
+	proc := filepath.Join(m.hostRoot, "proc")
+	entries, err := os.ReadDir(proc)
 	if err != nil {
 		return "", err
 	}
@@ -162,7 +163,7 @@ func singboxOwnedProcess(ctx context.Context, dir, generation string) (string, e
 		if _, err := strconv.Atoi(entry.Name()); err != nil {
 			continue
 		}
-		process := filepath.Join("/proc", entry.Name())
+		process := filepath.Join(proc, entry.Name())
 		image, err := os.Stat(filepath.Join(process, "exe"))
 		if err != nil || !os.SameFile(image, info) {
 			continue
@@ -209,7 +210,7 @@ func (m *Managed) verifySingboxSelection(ctx context.Context, dir string, select
 		// restoring nft state and before a zero-listener generation has exec'd.
 		var identity string
 		for attempt := 0; attempt < 20; attempt++ {
-			identity, err = singboxOwnedProcess(ctx, dir, selected.Generation)
+			identity, err = m.singboxOwnedProcess(ctx, dir, selected.Generation)
 			if err != nil {
 				return err
 			}
@@ -231,11 +232,11 @@ func (m *Managed) verifySingboxSelection(ctx context.Context, dir string, select
 		if current, err = singboxGeneration(dir); err != nil || current != selected.Generation {
 			return errSingboxUserState
 		}
-		again, err := singboxOwnedProcess(ctx, dir, selected.Generation)
+		again, err := m.singboxOwnedProcess(ctx, dir, selected.Generation)
 		if err != nil || identity != again {
 			return errSingboxUserState
 		}
-	} else if identity, err := singboxOwnedProcess(ctx, dir, ""); err != nil || identity != "" {
+	} else if identity, err := m.singboxOwnedProcess(ctx, dir, ""); err != nil || identity != "" {
 		return errSingboxUserState
 	}
 	return nil
@@ -425,7 +426,7 @@ func (m *Managed) reconcileSingboxSwitch(ctx context.Context, dir string, journa
 	previous := journal.Current
 	fallback, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	oldProcess, err := singboxOwnedProcess(fallback, dir, previous.Generation)
+	oldProcess, err := m.singboxOwnedProcess(fallback, dir, previous.Generation)
 	priorProven := err == nil && (oldProcess != "") == running && (!running || previous.Generation != "" && inspectSingboxSelection(dir, previous) == nil)
 	if priorProven && !p.RepairAttempted {
 		p.RepairAttempted = true
@@ -780,7 +781,7 @@ func (m *Managed) singboxUserTraffic(ctx context.Context) []*v1.EngineUserTraffi
 	if err != nil || before != journal.Current.Generation {
 		return nil
 	}
-	process, err := singboxOwnedProcess(ctx, dir, before)
+	process, err := m.singboxOwnedProcess(ctx, dir, before)
 	if err != nil || process == "" {
 		return nil
 	}
@@ -797,7 +798,7 @@ func (m *Managed) singboxUserTraffic(ctx context.Context) []*v1.EngineUserTraffi
 			return nil
 		}
 	}
-	again, err := singboxOwnedProcess(ctx, dir, before)
+	again, err := m.singboxOwnedProcess(ctx, dir, before)
 	if err != nil || again != process {
 		return nil
 	}
