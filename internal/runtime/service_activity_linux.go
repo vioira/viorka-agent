@@ -198,6 +198,14 @@ func managedSocketOwners(ctx context.Context, proc string, binaries map[string]s
 		dir := filepath.Join(proc, entry.Name())
 		exe, _ := os.Readlink(filepath.Join(dir, "exe"))
 		name, ok := binaries[exe]
+		if !ok && strings.HasPrefix(exe, "/lib/ld-musl-") {
+			for binary, engine := range binaries {
+				if engine == "sing-box" && gcompatSingboxArgs(dir, exe, binary, false) != nil {
+					name, ok = engine, true
+					break
+				}
+			}
+		}
 		if !ok {
 			continue
 		}

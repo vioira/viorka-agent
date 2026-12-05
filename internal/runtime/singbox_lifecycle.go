@@ -165,14 +165,20 @@ func (m *Managed) singboxOwnedProcess(ctx context.Context, dir, generation strin
 		}
 		process := filepath.Join(proc, entry.Name())
 		image, err := os.Stat(filepath.Join(process, "exe"))
-		if err != nil || !os.SameFile(image, info) {
-			continue
+		var args []byte
+		if err == nil && os.SameFile(image, info) {
+			args, err = os.ReadFile(filepath.Join(process, "cmdline"))
+			if err != nil {
+				return "", errSingboxUserState
+			}
+		} else {
+			loader, _ := os.Readlink(filepath.Join(process, "exe"))
+			args = gcompatSingboxArgs(process, loader, binary, false)
+			if args == nil {
+				continue
+			}
 		}
-		if !recoveryOwned(image) {
-			return "", errSingboxUserState
-		}
-		args, err := os.ReadFile(filepath.Join(process, "cmdline"))
-		if err != nil || found != "" {
+		if !recoveryOwned(info) || found != "" {
 			return "", errSingboxUserState
 		}
 		if generation != "" && string(args) != strings.Join([]string{binary, "run", "-C", filepath.Join(dir, generation), ""}, "\x00") {

@@ -25,6 +25,7 @@ func TestUninstallLocalSelectedEngine(t *testing.T) {
 				t.Fatal(err)
 			}
 			m := NewManaged()
+			m.container = false // This fixture mocks a native init manager.
 			m.hostRoot, m.root, m.units = root, filepath.Join(root, "engines"), filepath.Join(root, "units")
 			m.runlevels, m.openrc = filepath.Join(root, "levels"), manager == "openrc"
 			m.supported = func() bool { return true }

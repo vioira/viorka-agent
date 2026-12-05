@@ -113,7 +113,7 @@ fi
             (proc / 'self').mkdir(parents=True)
             (proc / 'self/exe').symlink_to(sys.executable)
             script = (ROOT / 'install.sh').read_text()
-            script = re.sub(r'/(?:root|etc|run|sbin|proc|var)\b', lambda match: str(root) + match[0], script)
+            script = re.sub(r'/(?:\.dockerenv|root|etc|run|sbin|proc|var)\b', lambda match: str(root) + match[0], script)
             # Relocate the ancestor-walk boundary along with /etc: the host's
             # temporary directory (often /tmp, mode 1777) is outside this fixture.
             boundary = 'while [ "$path" != / ]; do'

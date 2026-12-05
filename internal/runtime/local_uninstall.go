@@ -23,7 +23,7 @@ func (m *Managed) UninstallLocal(ctx context.Context, name string, purge bool) e
 	unit := m.unitPath(name)
 	for _, path := range []string{m.root, dir, m.units} {
 		mode := os.FileMode(0077)
-		if path == m.units {
+		if path == m.units && !m.container {
 			mode = 0022
 		}
 		info, err := os.Lstat(path)
@@ -39,12 +39,8 @@ func (m *Managed) UninstallLocal(ctx context.Context, name string, purge bool) e
 			}
 		}
 	}
-	otherUnit := filepath.Join(m.hostRoot, "etc/init.d", "viorka-engine-"+name)
-	if m.openrc {
-		otherUnit = filepath.Join(m.hostRoot, "etc/systemd/system", "viorka-engine-"+name+".service")
-	}
-	if _, err := os.Lstat(otherUnit); !errors.Is(err, os.ErrNotExist) {
-		return errors.New("service exists for another init system")
+	if err := m.checkOtherService(name); err != nil {
+		return err
 	}
 	info, err := os.Lstat(filepath.Join(dir, "state.json"))
 	if err != nil || !recoveryOwned(info) {
@@ -63,7 +59,7 @@ func (m *Managed) UninstallLocal(ctx context.Context, name string, purge bool) e
 		if err := m.ctl(ctx, name, "stop"); err != nil {
 			return fmt.Errorf("stop engine service: %w", err)
 		}
-		if m.openrc {
+		if m.openrc || m.container {
 			if status, code := m.recoveryStatus(ctx, name); code != "" || status != "stopped" {
 				return errors.New("engine stop not confirmed")
 			}
@@ -80,7 +76,7 @@ func (m *Managed) UninstallLocal(ctx context.Context, name string, purge bool) e
 		if err := m.checkLocalOpenRCMembership(name); err != nil {
 			return err
 		}
-	} else if !hasUnit {
+	} else if !m.container && !hasUnit {
 		// A previous attempt may have removed the file before reloading systemd.
 		if err := m.reloadLocalSystemd(ctx, name); err != nil {
 			return err
@@ -115,7 +111,7 @@ func (m *Managed) UninstallLocal(ctx context.Context, name string, purge bool) e
 		if err := os.Remove(unit); err != nil {
 			return err
 		}
-		if !m.openrc {
+		if !m.openrc && !m.container {
 			if err := m.reloadLocalSystemd(ctx, name); err != nil {
 				return err
 			}
@@ -142,6 +138,9 @@ func (m *Managed) checkLocalUninstallUnit(ctx context.Context, name, dir string,
 	data, err := os.ReadFile(m.unitPath(name))
 	if err != nil || !m.localUninstallUnitMatches(name, dir, data) {
 		return errors.New("engine service template mismatch")
+	}
+	if m.container {
+		return nil
 	}
 	if m.openrc {
 		entries, err := os.ReadDir(filepath.Join(m.hostRoot, "etc/conf.d"))

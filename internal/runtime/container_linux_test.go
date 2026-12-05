@@ -1,0 +1,215 @@
+package runtime
+
+import (
+	"bytes"
+	"context"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/vioira/viorka-agent/internal/version"
+	v1 "github.com/vioira/viorka-agent/protocol/v1"
+)
+
+// The production launcher re-execs its own image to claim the kernel lock.
+func TestMain(m *testing.M) {
+	if len(os.Args) == 3 && os.Args[1] == "container-exec" {
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+		if err := LaunchContainerService(ctx, os.Args[2]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	}
+	os.Exit(m.Run())
+}
+
+// Install using a loopback TLS registration fixture and locally staged release
+// assets. The script and Agent both run as separate production processes.
+func installContainerAgent(t *testing.T, installer, asset string) func() {
+	t.Helper()
+	if _, err := os.Lstat(containerAgentDir); !os.IsNotExist(err) {
+		t.Fatal("expected empty Agent installation")
+	}
+	var registrations atomic.Int32
+	panel := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/agents/register" {
+			registrations.Add(1)
+			fmt.Fprint(w, `{"node_id":"fixture","protocol_version":"1.0"}`)
+			return
+		}
+		http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(panel.Close)
+	tmp := t.TempDir()
+	ca := filepath.Join(tmp, "ca.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: panel.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	curl := `#!/bin/sh
+set -eu
+while [ "$1" != --output ]; do shift; done
+case "$3" in
+ *.sha256) sha256sum < "$TEST_ASSET" | cut -d ' ' -f 1 > "$2" ;;
+ *) cp "$TEST_ASSET" "$2" ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(tmp, "curl"), []byte(curl), 0700); err != nil {
+		t.Fatal(err)
+	}
+	run := func(stdin, path string, args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), path, args...)
+		cmd.Stdin = strings.NewReader(stdin)
+		cmd.Env = append(os.Environ(), "PATH="+tmp+":"+os.Getenv("PATH"), "TEST_ASSET="+asset)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %v\n%s", args, err, out)
+		}
+	}
+	installVersion := "--version=v" + version.Version
+	run(strings.Repeat("a", 64)+"\n", "/bin/sh", installer, "install", "--url="+panel.URL, "--ca-file="+ca, installVersion, "--token-stdin")
+	bin := filepath.Join(containerAgentDir, "viorka-agent")
+	run("", bin, "container-service", "status")
+	lock := filepath.Join(containerAgentDir, ".install-lock")
+	if err := os.Mkdir(lock, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if exec.CommandContext(t.Context(), bin, "container-service", "stop").Run() == nil {
+		t.Fatal("concurrent stop during install succeeded")
+	}
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
+	}
+	run("", bin, "container-service", "status")
+	run("", bin, "container-service", "stop")
+	status := exec.CommandContext(t.Context(), bin, "container-service", "status").Run()
+	var exit *exec.ExitError
+	if !errors.As(status, &exit) || exit.ExitCode() != 3 {
+		t.Fatalf("expected stopped, got %v", status)
+	}
+	run("", bin, "container-service", "start")
+	run("", "/bin/sh", installer, "install", installVersion)
+	identity := filepath.Join(containerAgentDir, "state", "identity.json")
+	before, err := os.ReadFile(identity)
+	if err != nil || registrations.Load() != 1 {
+		t.Fatalf("registered %d times, read identity: %v", registrations.Load(), err)
+	}
+	return func() {
+		run("", "/bin/sh", installer, "uninstall")
+		after, err := os.ReadFile(identity)
+		if err != nil || !bytes.Equal(before, after) {
+			t.Fatal("identity lost at uninstall")
+		}
+		if _, err := os.Lstat(bin); !os.IsNotExist(err) {
+			t.Fatal("agent program still installed")
+		}
+	}
+}
+
+// Run with release binaries mounted in a disposable container without init.
+func TestContainerEngineLifecycle(t *testing.T) {
+	if os.Getenv("VIORKA_DISPOSABLE_CONTAINER_TEST") != "yes" {
+		t.Skip("requires a disposable root container")
+	}
+	m := NewManaged()
+	if !m.container || !m.supported() {
+		t.Fatal("container management unavailable")
+	}
+	var uninstall func()
+	if installer := os.Getenv("VIORKA_TEST_INSTALLER"); installer != "" {
+		uninstall = installContainerAgent(t, installer, os.Getenv("VIORKA_TEST_AGENT_BINARY"))
+	}
+	for _, engine := range []struct{ name, env string }{{"realm", "VIORKA_TEST_REALM"}, {"xray", "VIORKA_TEST_XRAY"}, {"sing-box", "VIORKA_TEST_SINGBOX"}} {
+		t.Run(engine.name, func(t *testing.T) {
+			source := os.Getenv(engine.env)
+			if source == "" {
+				t.Skipf("requires %s", engine.env)
+			}
+			dir := filepath.Join(m.root, engine.name)
+			if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+				t.Fatal("expected fresh engine directory")
+			}
+			m.download = func(ctx context.Context, _ v1.EngineRelease, dir string) (string, error) {
+				path := filepath.Join(dir, "fixture-binary")
+				return path, copyEngineBinary(ctx, path, source)
+			}
+			c := v1.EngineCommand{Name: engine.name, Version: v1.EngineMinimumVersion(engine.name), Revision: 1, RunIntent: "stopped"}
+			execute := func(op string, command v1.EngineCommand, want string) {
+				t.Helper()
+				ctx, d := TrackDiagnostics(t.Context(), nil)
+				r, err := m.Execute(ctx, "test-"+engine.name, op, command)
+				if err != nil || r.ErrorCode != "" || r.Status != want {
+					t.Fatalf("%s: %+v %v %+v", op, r, err, d.Result(r.ErrorCode))
+				}
+			}
+			execute("engine.install", installFixtureCommand(t, c), "installed")
+			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "through engine") }))
+			defer target.Close()
+			address := target.Listener.Addr().(*net.TCPAddr)
+			free, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			entry := free.Addr().(*net.TCPAddr)
+			free.Close()
+			s := &v1.EngineService{ID: "local", Name: "local", Enabled: true, ListenHost: "127.0.0.1", ListenPort: uint64(entry.Port)}
+			endpoint := "http://" + entry.String()
+			transport := &http.Transport{}
+			defer transport.CloseIdleConnections()
+			if engine.name == "realm" {
+				s.TargetHost, s.TargetPort = "127.0.0.1", uint64(address.Port)
+			} else {
+				s.Protocol, s.Username, s.Password = "http", "fixture", "fixture-password"
+				transport.Proxy = http.ProxyURL(&url.URL{Scheme: "http", Host: entry.String(), User: url.UserPassword(s.Username, s.Password)})
+				endpoint = target.URL
+			}
+			c.Revision++
+			c.Services = []*v1.EngineService{s}
+			c.RunIntent = "running"
+			execute("engine.apply", c, "running")
+			c.Services = nil
+			c.Revision++
+			execute("engine.stop", c, "stopped")
+			c.Revision++
+			execute("engine.start", c, "running")
+			m = NewManaged() // A fresh Agent can inspect and stop the detached process.
+			status, code := m.recoveryStatus(t.Context(), engine.name)
+			if status != "running" || code != "" {
+				t.Fatal(status, code)
+			}
+			if uninstall != nil {
+				uninstall()
+				uninstall = nil
+			}
+			client := http.Client{Timeout: 3 * time.Second, Transport: transport}
+			resp, err := client.Get(endpoint)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if err != nil || string(body) != "through engine" {
+				t.Fatalf("forwarded response %q, %v", body, err)
+			}
+			if err := m.UninstallLocal(t.Context(), engine.name, true); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	if uninstall != nil {
+		uninstall()
+	}
+
+}

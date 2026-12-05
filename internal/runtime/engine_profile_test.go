@@ -14,7 +14,7 @@ import (
 func TestSingleRunningEngineChecksSupervisor(t *testing.T) {
 	m := NewManaged().WithEngineProfile("sing-box")
 	m.root = t.TempDir()
-	m.openrc = false
+	m.openrc, m.container = false, false
 	if err := os.Mkdir(filepath.Join(m.root, "realm"), 0700); err != nil {
 		t.Fatal(err)
 	}

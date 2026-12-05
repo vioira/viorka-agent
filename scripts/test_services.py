@@ -106,7 +106,7 @@ exit 0
                 service.symlink_to(root / 'missing')
             script = (ROOT / 'install.sh').read_text()
             # Relocate only fixed filesystem constants, never add installer override knobs.
-            script = re.sub(r'/(?:root|etc|run|sbin|dev/log|var/log/messages)\b',
+            script = re.sub(r'/(?:\.dockerenv|root|etc|run|sbin|dev/log|var/log/messages)\b',
                             lambda match: str(root) + match[0], script)
             local = root / 'install.sh'
             local.write_text(script)

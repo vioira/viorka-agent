@@ -11,9 +11,9 @@ Agent 在受支持的 Linux 节点上通过 `internal/runtime`（`Managed` 实�
 - 操作系统：`linux`
 - 架构：`amd64` 或 `arm64`
 - 权限：`euid == 0`（root）
-- 系统服务管理器：运行中的 **systemd**（`/run/systemd/system` + `systemctl`）或 **OpenRC**（`/run/openrc` + `/sbin/openrc-run`、`/sbin/rc-service`、`/sbin/rc-update`、`/sbin/supervise-daemon`）
+- 后台运行环境：运行中的 **systemd**（`/run/systemd/system` + `systemctl`）或 **OpenRC**（`/run/openrc` + `/sbin/openrc-run`、`/sbin/rc-service`、`/sbin/rc-update`、`/sbin/supervise-daemon`），也支持带 `/.dockerenv` 或 `/run/.containerenv` 标记且允许 pidfd 的无 init 容器。
 
-非 root、非 Linux 或无受支持服务管理器的节点不声明引擎管理能力（无前景/非 root 引擎监管模式）。
+无 init 容器中每个引擎在独立会话中运行。Agent 重启后可重新核对存活进程；默认卸载 Agent 后已有代理仍可转发。容器整体重启后，先启动 Agent，再通过 Panel 启动所需引擎。
 
 ### 可安装版本
 
@@ -34,7 +34,7 @@ Panel 在目标节点支持的架构和版本范围内选择正式版，任务�
 - `engine.install`：下载、校验并安装二进制与服务模板（安装后默认不启动）。
 - `engine.upgrade` 备份现有二进制为 `previous-binary` 并按需校验现有配置。启用 sing-box 共享开户时，先用待升级的二进制校验当前配置目录。原服务运行时还会重启并检查健康状态。校验、重启或健康检查失败时按需恢复原二进制。
 - `engine.apply` 先预检，再渲染、校验并原子切换结构化配置，按目标运行意愿启停。目标为运行时执行健康检查。
-- `engine.start` / `engine.stop`：验证二进制与归属后执行服务启停与开机自启配置（停止意愿同步取消自启）。
+- `engine.start` / `engine.stop`：验证二进制与归属后执行服务启停；systemd 和 OpenRC 还同步设置或取消开机自启。
 - `engine.uninstall` 停止并禁用托管服务，移除服务文件与引擎二进制，并在 `state.json` 中写入 `installed: false`。引擎目录、现有配置文件与状态文件会保留。
 - `engine.inspect`：只读核对归属、状态与监听；可选 `include_config=true` 读取生效原生配置、`recovery_check=true`（与 `include_config` 互斥）用于备份恢复核对，或 `relay_probe` 执行 Realm 线路检查。
 - `engine.recover` 使用当前节点 ID 作为 `resource_id`，按 `EngineCommand.Name` 只读核对一个引擎。返回原引擎 ID、配置与实际状态，跳过 `engine-tasks.json` 以避免凭据滞留。首次注册时的 `RecoverySnapshots` 会逐一检查三种固定引擎。

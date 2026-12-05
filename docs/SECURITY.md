@@ -19,8 +19,8 @@ Agent 常运行于具备较高权限的 VPS/NAT 节点。所有来自 Panel 或�
 
 - **无托管引擎场景**：Agent 自身采集主机监控（Linux `/proc`、`/sys`）、执行 `node.inspect` / `traffic.calibrate` 和前台运行（`install.sh install --foreground`）均不要求 root 权限。
 - **后台服务与托管引擎场景**：
-  - 官方 `install.sh` 默认后台安装要求 root、`HOME=/root` 及受支持的 systemd/OpenRC，拒绝安装路径包含符号链接或可由非 root 写入。
-  - 托管代理引擎（`engine.manage.v9`）要求 Linux `amd64`/`arm64`、root 和受支持的 systemd/OpenRC。签名自更新（`agent.update.v1`）还要求 Agent 自身的后台服务通过模板完整性检查，并由更新监管进程启动。
+  - 官方 `install.sh` 默认后台安装要求 root、`HOME=/root` 及受支持的后台模式（systemd、OpenRC 或无 init 容器），拒绝安装路径包含符号链接或可由非 root 写入。
+  - 托管代理引擎（`engine.manage.v9`）要求 Linux `amd64`/`arm64`、root 和受支持的后台模式。容器直接启动模式使用私有文件锁核实活进程，并通过 pidfd 发送停止信号。签名自更新（`agent.update.v1`）还要求 Agent 自身的后台服务通过模板完整性检查，并由更新监管进程启动。
   - 托管引擎的 systemd unit 启用 `NoNewPrivileges=true`、`UMask=0077`，OpenRC 脚本启用 `umask=0077`，并将业务 stdout/stderr 导向 `/dev/null`。
 
 ## 3. 签名自更新安全（`agent.update.v1`）

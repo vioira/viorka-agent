@@ -15,7 +15,7 @@
 
 命令将安装脚本下载到临时文件，通过标准输入传入令牌，退出时清理脚本。单节点令牌绑定预建节点，有效期为 15 分钟。原节点重新注册时另带 `--reenroll-node=ID`。批量注册时另带 `--registration`，同一令牌可在有效期和剩余配额内注册多台新服务器。复制的完整命令包含令牌，可能留在剪贴板或 shell 历史中。手动安装时省略令牌及其输入选项，可按终端提示隐藏输入。单节点的 ID、名称和类型由 Panel 令牌绑定，无需传入 `-id` 或名称。`--url`（兼容 `-url`）仅接受 HTTPS Origin，不是 `/wss` 地址。未实现的 `-secret`、`-auto_update` 等参数明确拒绝。
 
-需要 Linux amd64/arm64、POSIX sh、curl、sha256sum，以及 stat、readlink、cmp、mktemp、timeout 等基础工具。默认后台安装要求 root、HOME=/root，以及运行中的 systemd 或 OpenRC（需 supervise-daemon 和支持内置 syslog 的 Agent）。后台模式拒绝可由非 root 写入或含符号链接的安装路径。无 root 或无受支持服务管理器时，在安装器参数中添加 `--foreground`（放在复制命令末尾的右括号前）以前台运行。仅隐藏输入模式额外需要 stty 和交互终端。可选 `--version=vX.Y.Z` 固定安装版本；省略时查询最新正式 Release。首次安装、重新注册和更新都会检查安装目录内可执行的 Agent。若其报告的版本和平台与目标完全一致，直接复用本地程序，跳过安装包和 SHA-256 文件下载。配置校验、所选注册和服务启动流程照常执行。私有 CA 可追加 `--ca-file=/absolute/path/ca.pem`，仍验证主机名。
+需要 Linux amd64/arm64、POSIX sh、curl、sha256sum，以及 stat、readlink、cmp、mktemp、timeout 等基础工具。默认后台安装要求 root、HOME=/root，优先使用运行中的 systemd 或 OpenRC（需 supervise-daemon 和支持内置 syslog 的 Agent）。带 `/.dockerenv` 或 `/run/.containerenv` 标记的无 init 容器支持直接后台启动，需要内核允许 pidfd 及 POSIX 文件锁。后台模式拒绝可由非 root 写入或含符号链接的安装路径。无 root 或需要外部 supervisor 时，在安装器参数中添加 `--foreground`（放在复制命令末尾的右括号前）以前台运行。仅隐藏输入模式额外需要 stty 和交互终端。可选 `--version=vX.Y.Z` 固定安装版本；省略时查询最新正式 Release。首次安装、重新注册和更新都会检查安装目录内可执行的 Agent。若其报告的版本和平台与目标完全一致，直接复用本地程序，跳过安装包和 SHA-256 文件下载。配置校验、所选注册和服务启动流程照常执行。私有 CA 可追加 `--ca-file=/absolute/path/ca.pem`，仍验证主机名。
 
 入口脚本来自 GitHub main，通过 HTTPS 获取；运行前可先下载并审阅，或将 URL 中 main 替换为审核过且包含安装器的提交/tag。SHA-256 验证的是发行二进制，不是入口脚本的独立签名。必须先将 `install.sh` 发布到对应 Git 引用，并发布正式 Release 资产；本地有文件不代表线上命令已经可用。
 
@@ -41,7 +41,19 @@ curl -fsSL --proto '=https' --proto-redir '=https' 'https://raw.githubuserconten
 
 安装器使用 `.install-lock` 目录排斥并发安装。常规退出会释放；SIGKILL/断电可能残留锁，确认无安装进程后可用 `rmdir "$HOME/.viorka-agent/.install-lock"` 解除。旧二进制备份和身份会保留，但断电后的自动事务恢复尚未实现。隐藏输入模式会恢复终端回显，安装器通过标准输入将令牌传给 Agent。
 
-默认安装注册完成后创建并启动 `viorka-agent` 服务、设置开机自启，然后返回命令行。systemd 服务文件为 `/etc/systemd/system/viorka-agent.service`，OpenRC 为 `/etc/init.d/viorka-agent`，使用 supervise-daemon。后台进程启动不等于 Panel 已在线；成功完成协议握手后记录 `Panel connected; session established`，重连成功也会记录。Agent 断开后自行重连；进程异常退出由服务管理器进行有界频率重启。没有服务管理器会在注册前拒绝默认安装，不静默退回前台。
+在 systemd 和 OpenRC 上，默认安装注册完成后创建并启动 `viorka-agent` 服务、设置开机自启，然后返回命令行。systemd 服务文件为 `/etc/systemd/system/viorka-agent.service`，OpenRC 为 `/etc/init.d/viorka-agent`，使用 supervise-daemon。后台进程启动不等于 Panel 已在线；成功完成协议握手后记录 `Panel connected; session established`，重连成功也会记录。Agent 断开后自行重连；进程异常退出由服务管理器进行有界频率重启。
+
+在无 init 的 Docker 容器内，以 root 运行同一条 Panel 安装命令即可返回终端。Agent、sing-box、Xray 和 Realm 各自脱离安装终端。Agent 管理命令和日志如下：
+
+```sh
+/root/.viorka-agent/viorka-agent container-service status
+/root/.viorka-agent/viorka-agent container-service stop
+/root/.viorka-agent/viorka-agent container-service start
+/root/.viorka-agent/viorka-agent container-service restart
+tail -f /root/.viorka-agent/container.log
+```
+
+日志上限 256 KiB，写满后从头记录。进程退出或容器重启后需要显式启动。在容器里启动 Agent 后，可从 Panel 启动所需的托管引擎。更新 Agent 使用安装器的 `install` 命令；Panel 签名自更新需要 systemd 或 OpenRC 的独立更新监管程序。重建容器时如需沿用身份和引擎配置，请持久化 `/root/.viorka-agent` 和 `/var/lib/viorka-engines`。
 
 已有前台安装可复用身份转为后台：先 Ctrl+C 停止前台 Agent，下载并审阅新版安装脚本，然后执行 `sh install.sh service`。此子命令不下载二进制、不注册、不覆盖已有服务；如果已有服务，直接用服务管理器启动或检查。旧二进制需更新到包含成功日志的版本才会输出该日志。
 
@@ -120,14 +132,14 @@ curl -fsSL --proto '=https' --proto-redir '=https' \
 
 也可下载、审阅脚本后执行 `sh install.sh uninstall`。默认卸载无需面板地址、Token 或下载。安装后的命令提示也包含卸载入口。
 
-- 自动识别运行中的 systemd / OpenRC，只处理与本安装器模板完全匹配的 `viorka-agent` 服务；自定义服务、systemd drop-in、不安全路径或权限均拒绝操作。
+- 自动识别 systemd、OpenRC 或容器后台模式，只处理与本安装器模板完全匹配的 `viorka-agent` 服务；自定义服务、systemd drop-in、不安全路径或权限均拒绝操作。
 - 先停止 Agent 并确认停止，再取消开机自启（OpenRC 逐个清理实际包含该服务的 runlevel，并确认没有残留链接）、移除 Agent 服务文件及 `viorka-agent` / `viorka-agent.previous`。systemd 同步执行 daemon-reload。
 - 在终端运行时，脚本依次询问是否卸载每个检测到的托管引擎，最后询问是否保留配置。例如只卸载 sing-box 时，对 sing-box 输入 `y`，对 Realm 回车。未选择的引擎继续运行，保留自启和配置。全部回车或无终端时沿用默认行为，只卸载 Agent。
 - `sh install.sh uninstall --full` 跳过提问，卸载全部有 Agent 托管记录的引擎并清理配置。引擎卸载会停止服务、取消自启、移除 systemd unit 或 OpenRC 服务和程序。只有 root 安装可管理主机引擎。脚本优先使用本机支持卸载的 Agent。旧版本或已移除程序时，需要能访问包含卸载助手的官方 Release，脚本会下载并校验临时程序。
 - 选择删除配置或使用 `--full` 会删除安装目录中的 `agent.json`、`state/`（含身份、Journal 和流量账本）以及所选引擎的私有目录。保留配置时，sing-box 的本地计量数据也保留。外部 CA、自定义状态路径、退役节点备份和 Panel 上的节点记录由运维单独处理。
 - 与安装/更新共用 `.install-lock`，可重复执行。停止、状态检查或取消自启失败均返回非零并保留服务文件和程序；删除服务后刷新 systemd 失败时保留程序，修复后可重试。失败前已完成的停止或禁用操作不会自动撤销。
 - 前台安装由原用户先停止 Agent / 外部 supervisor，然后执行 `sh install.sh uninstall --foreground`（远程命令同样追加 `--foreground`）。脚本检查 `/proc` 中当前安装路径的进程；仍在运行时拒绝删除，不使用进程名批量杀进程。无法读取 `/proc/self/exe` 时拒绝卸载。
-- 后台卸载要求 Linux、root、HOME=/root、运行中的服务管理器及 stat/readlink/cmp/timeout 等基础工具。删除现有 Agent 状态目录需要 `flock`。若服务被手动改动、迁到其他目录或使用其他 supervisor，需按实际配置手动卸载。
+- 后台卸载要求 Linux、root、HOME=/root、受支持的后台模式及 stat/readlink/cmp/timeout 等基础工具。删除现有 Agent 状态目录需要 `flock`。若服务被手动改动、迁到其他目录或使用其他 supervisor，需按实际配置手动卸载。
 
 安装器回归测试：`python3 scripts/test_install.py`；卸载回归测试：`python3 scripts/test_uninstall.py`。使用真实 shell、PTY、文件权限与 SHA-256，下载/平台/Agent 可执行文件使用本地 fixtures；卸载测试使用临时目录和服务管理器、`/proc` fixtures，覆盖保留数据、拒绝第三方服务、停止失败、残留进程、锁及重复卸载。不访问生产数据，不替代真实 Linux Release 安装验收。
 

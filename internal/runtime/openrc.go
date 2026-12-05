@@ -20,10 +20,16 @@ func serviceManager(root string) string {
 		i, err := os.Stat(filepath.Join(root, path))
 		return err == nil && i.Mode().IsRegular() && i.Mode().Perm()&0111 != 0
 	}
-	if directory("/run/systemd/system") && (executable("/usr/bin/systemctl") || executable("/bin/systemctl")) {
+	regular := func(path string) bool {
+		info, err := os.Lstat(filepath.Join(root, path))
+		return err == nil && info.Mode().IsRegular()
+	}
+	inContainer := regular("/.dockerenv") || regular("/run/.containerenv")
+	systemdSocket, _ := os.Stat(filepath.Join(root, "/run/systemd/private"))
+	if (!inContainer || systemdSocket != nil && systemdSocket.Mode()&os.ModeSocket != 0) && directory("/run/systemd/system") && (executable("/usr/bin/systemctl") || executable("/bin/systemctl")) {
 		return "systemd"
 	}
-	if directory("/run/openrc") {
+	if (!inContainer || regular("/run/openrc/softlevel")) && directory("/run/openrc") {
 		for _, path := range []string{"/sbin/openrc-run", "/sbin/rc-service", "/sbin/rc-update", "/sbin/supervise-daemon"} {
 			if !executable(path) {
 				return ""
@@ -31,10 +37,16 @@ func serviceManager(root string) string {
 		}
 		return "openrc"
 	}
+	if inContainer && supportsPIDFD() {
+		return "container"
+	}
 	return ""
 }
 
 func (m *Managed) unitPath(name string) string {
+	if m.container {
+		return filepath.Join(m.root, name, containerMarker)
+	}
 	file := "viorka-engine-" + name
 	if !m.openrc {
 		file += ".service"
@@ -97,4 +109,21 @@ func (m *Managed) openrcCtl(ctx context.Context, name, operation string) error {
 	default:
 		return errors.New("unsupported OpenRC operation")
 	}
+}
+
+// A stopped init system may still have its own boot registration. Refuse
+// to create a second service for the same engine when switching backends.
+func (m *Managed) checkOtherService(name string) error {
+	for _, path := range []string{
+		filepath.Join(m.hostRoot, "etc/init.d", "viorka-engine-"+name),
+		filepath.Join(m.hostRoot, "etc/systemd/system", "viorka-engine-"+name+".service"),
+		filepath.Join(m.root, name, containerMarker),
+	} {
+		if path != m.unitPath(name) {
+			if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+				return errors.New("service exists for another init system")
+			}
+		}
+	}
+	return nil
 }

@@ -44,6 +44,7 @@ type Managed struct {
 	root, units    string
 	hostRoot       string
 	openrc         bool
+	container      bool
 	runlevels      string
 	run            func(context.Context, string, ...string) error
 	checkVersion   func(context.Context, string, v1.EngineCommand) error
@@ -54,7 +55,12 @@ type Managed struct {
 
 func NewManaged(loggers ...*slog.Logger) *Managed {
 	m := &Managed{checkVersion: checkBinaryVersion, hostRoot: "/", root: managedRoot, units: unitRoot, run: runControlled, download: Download, readSupervisor: runControlledOutput, supported: Supported, dropUserMeter: dropSingboxMeter}
-	m.openrc = serviceManager("/") == "openrc"
+	manager := serviceManager("/")
+	m.openrc = manager == "openrc"
+	m.container = manager == "container"
+	if m.container {
+		m.units = m.root
+	}
 	if m.openrc {
 		m.units = "/etc/init.d"
 		m.runlevels = "/etc/runlevels"
@@ -117,6 +123,9 @@ func (m *Managed) ctl(ctx context.Context, name, operation string) error {
 		if err := checkpoint(ctx, stage); err != nil {
 			return err
 		}
+	}
+	if m.container {
+		return m.containerCtl(ctx, name, operation)
 	}
 	if m.openrc {
 		return m.openrcCtl(ctx, name, operation)
@@ -257,19 +266,25 @@ func (m *Managed) external(name string) bool {
 func (m *Managed) unit(name, dir string) []byte {
 	return m.managedUnit(name, dir, false)
 }
-func (m *Managed) managedUnit(name, dir string, singboxBootstrapEnabled bool) []byte {
+func engineCommand(name, dir string, wrapped bool) (string, []string) {
 	binary := filepath.Join(dir, name)
-	config := filepath.Join(dir, "config.json")
-	args := "run -c " + config
-	if name == "sing-box" {
-		args = "run -C " + filepath.Join(dir, "conf.d")
-		if singboxBootstrapEnabled {
-			binary, args = filepath.Join(dir, singboxBootstrap), "singbox-start"
+	switch name {
+	case "sing-box":
+		if wrapped {
+			return filepath.Join(dir, singboxBootstrap), []string{"singbox-start"}
 		}
+		return binary, []string{"run", "-C", filepath.Join(dir, "conf.d")}
+	case "realm":
+		return binary, []string{"-c", filepath.Join(dir, "config.toml")}
+	default:
+		return binary, []string{"run", "-c", filepath.Join(dir, "config.json")}
 	}
-	if name == "realm" {
-		config = filepath.Join(dir, "config.toml")
-		args = "-c " + config
+}
+func (m *Managed) managedUnit(name, dir string, singboxBootstrapEnabled bool) []byte {
+	binary, argv := engineCommand(name, dir, singboxBootstrapEnabled)
+	args := strings.Join(argv, " ")
+	if m.container {
+		return []byte(unitMarker + "container " + binary + " " + args + "\n")
 	}
 	var preStart string
 	if name == "realm" {
@@ -351,6 +366,15 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 		reportFailure(ctx, err)
 		return fail("engine_io_failed")
 	}
+	if m.container {
+		if err := checkContainerDirectory(dir); err != nil {
+			reportFailure(ctx, err)
+			return fail("engine_external")
+		}
+	}
+	if err := m.checkOtherService(c.Name); err != nil {
+		return fail("engine_external")
+	}
 	old, err := m.state(c.Name)
 	if err != nil && !os.IsNotExist(err) {
 		reportFailure(ctx, err)
@@ -369,8 +393,11 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			return fail("engine_result_unknown")
 		}
 		r.Status = "stopped"
-		if m.ctl(ctx, c.Name, "is-active") == nil {
+		if statusErr := m.ctl(ctx, c.Name, "is-active"); statusErr == nil {
 			r.Status = "running"
+		} else if m.container && !errors.Is(statusErr, ErrContainerStopped) {
+			reportFailure(ctx, statusErr)
+			return fail("engine_result_unknown")
 		}
 	} else {
 		r.Status = "not_installed"

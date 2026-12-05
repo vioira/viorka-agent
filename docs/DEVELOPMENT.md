@@ -70,6 +70,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o dist/viorka-agent-li
 - **一次性可丢弃 Linux root 服务测试**（仅限 CI 或可丢弃测试机，禁止用于生产主机）：
   - `VIORKA_DISPOSABLE_SERVICE_TEST=yes sh scripts/test_services_linux.sh`
   - `VIORKA_DISPOSABLE_SERVICE_TEST=yes sh scripts/test_update_recovery_linux.sh /path/to/signed-agent`
+  - 无 init 容器可运行 Linux runtime 测试二进制的 `-test.run '^TestContainerEngineLifecycle$'`。设置 `VIORKA_DISPOSABLE_CONTAINER_TEST=yes`，用 `VIORKA_TEST_INSTALLER` 和 `VIORKA_TEST_AGENT_BINARY` 指向安装脚本和同版本的 Linux Agent，用 `VIORKA_TEST_REALM`、`VIORKA_TEST_XRAY`、`VIORKA_TEST_SINGBOX` 指向已校验的对应架构引擎。测试通过本地 TLS 注册夹具安装 Agent，检查身份保留、服务启停、引擎转发和卸载。
 
 ## 2. 协议同步与代码生成
 

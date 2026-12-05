@@ -9,7 +9,7 @@ Linux `amd64` / `arm64` 节点推荐使用 Panel 注册弹层生成的 `install.
 - **单节点首次安装**：由 Panel 预建节点并生成 64 字符一次性令牌，经 `--token-stdin` 传入。
 - **批量自动注册**：附加 `--registration`，同一令牌在有效期与配额内自动创建多台节点。
 - **原节点换钥重注册**：附加 `--reenroll-node=ID`，保留原节点 ID 与历史数据。
-- **前台模式**：无 root 或无 systemd/OpenRC 时附加 `--foreground`。
+- 在无 init 的 Docker 容器内以 root 运行同一条安装命令，退出 `docker exec` 后 Agent 和已启动的引擎会继续运行。无 root 或需要交给外部 supervisor 时附加 `--foreground`。
 
 完整安装参数、GitHub 下载代理、私有 CA、systemd/OpenRC 管理命令和卸载规则见 [安装与发布说明](../packaging/README.md)。
 

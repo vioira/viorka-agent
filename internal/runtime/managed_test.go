@@ -275,6 +275,7 @@ func TestManagedInspectNotInstalled(t *testing.T) {
 // supervisor commands. Route their version probes through the same test runner.
 func newManagedWithMockVersion() *Managed {
 	m := NewManaged()
+	m.container = false // This fixture mocks a native init manager.
 	m.checkVersion = func(ctx context.Context, path string, c v1.EngineCommand) error {
 		if c.Name == "realm" {
 			return m.run(ctx, path, "--version")

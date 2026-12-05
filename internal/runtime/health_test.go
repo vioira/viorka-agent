@@ -33,6 +33,7 @@ func TestHealthRetriesOnlyUnreadyListenersAndVerifiesRecovery(t *testing.T) {
 	command := v1.EngineCommand{Name: "realm", Services: []*v1.EngineService{service(stable), service(later)}}
 	later.Close()
 	m := NewManaged()
+	m.container = false // This fixture mocks a native init manager.
 	round := 0
 	m.run = func(context.Context, string, ...string) error {
 		round++

@@ -157,13 +157,13 @@ func recoveryOwned(info os.FileInfo) bool {
 }
 
 func (m *Managed) recoveryStatus(ctx context.Context, name string) (string, string) {
-	if m.openrc {
+	if m.openrc || m.container {
 		err := m.ctl(ctx, name, "is-active")
 		if err == nil {
 			return "running", ""
 		}
 		var exit interface{ ExitCode() int }
-		if ctx.Err() == nil && errors.As(err, &exit) && exit.ExitCode() == 3 {
+		if ctx.Err() == nil && (errors.Is(err, ErrContainerStopped) || errors.As(err, &exit) && exit.ExitCode() == 3) {
 			return "stopped", ""
 		}
 		return "", "engine_result_unknown"

@@ -127,7 +127,8 @@ agent identity rejected; contact administrator
 --reenroll-node 仅用于原节点换钥，不能用于新建节点。
 手动恢复（默认路径）：
 1. OpenRC 执行 rc-service viorka-agent stop 和 rc-service viorka-agent status；
-   systemd 执行 systemctl stop viorka-agent 和 systemctl is-active viorka-agent。
+   systemd 执行 systemctl stop viorka-agent 和 systemctl is-active viorka-agent；
+   无 init 容器执行 /root/.viorka-agent/viorka-agent container-service stop。
 2. 确认已停止，且 agent.json 的 state_dir 是安装目录下的 state 后，备份隔离：
    (set -eu; umask 077; cd "$HOME/.viorka-agent"; test -d state; test ! -L state;
     backup=$(mktemp -d ./retired-node-XXXXXX); mv state "$backup/state";
@@ -138,6 +139,10 @@ agent identity rejected; contact administrator
 HELP
     }
     render_service() {
+        if [ "$service_manager" = container ]; then
+            printf '%s\n' '# Managed exclusively by Viorka Agent' 'container agent'
+            return
+        fi
         if [ "$service_manager" = systemd ]; then
             cat <<'UNIT'
 [Unit]
@@ -245,7 +250,10 @@ RC
     render_install_service() {
         if [ "${update_service:-0}" = 1 ]; then render_update_service; else render_service; fi
     }
-    check_openrc_logging() {
+    check_service_binary() {
+        if [ "$service_manager" = container ] && [ "$(timeout -k 2 10 "$1" container-service --supported 2>/dev/null || :)" != container.service.v1 ]; then
+            fail '容器后台模式需要支持 container-service 的 Agent 版本和可用的 Linux pidfd。'
+        fi
         if [ "$service_manager" = openrc ] && [ "$(timeout -k 2 10 "$1" version --openrc-syslog 2>/dev/null || :)" != openrc.syslog.v1 ]; then
             fail 'OpenRC 服务要求支持内置 syslog 的 Agent 版本。'
         fi
@@ -313,12 +321,16 @@ RC
             fi
         done
         command -v timeout >/dev/null || fail '后台服务安装需要 timeout。'
-        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null; then
+        in_container=0
+        if [ -f /.dockerenv ] || [ -f /run/.containerenv ]; then in_container=1; fi
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null &&
+            { [ "$in_container" = 0 ] || [ -S /run/systemd/private ]; }; then
             service_manager=systemd
             service_file=/etc/systemd/system/viorka-agent.service
             load_state=$(timeout 15 systemctl show viorka-agent.service -p LoadState --value) || fail '无法访问 systemd。'
             [ "$load_state" = not-found ] || [ -f "$service_file" ] || fail '存在非本安装器服务，拒绝接管。'
-        elif [ -d /run/openrc ] && [ -x /sbin/openrc-run ] && command -v rc-service >/dev/null; then
+        elif [ -d /run/openrc ] && [ -x /sbin/openrc-run ] && command -v rc-service >/dev/null &&
+            { [ "$in_container" = 0 ] || [ -f /run/openrc/softlevel ]; }; then
             service_manager=openrc
             service_file=/etc/init.d/viorka-agent
             service_tools='rc-update supervise-daemon'
@@ -327,8 +339,17 @@ RC
                 command -v "$tool" >/dev/null || fail "OpenRC 后台服务需要 $tool。"
             done
             [ ! -e /etc/conf.d/viorka-agent ] && [ ! -L /etc/conf.d/viorka-agent ] || fail '已有 OpenRC 配置，拒绝接管。'
+        elif [ "$in_container" = 1 ]; then
+            service_manager=container
+            service_file=/root/.viorka-agent/.container-service
+            for path in /etc/init.d/viorka-agent /etc/conf.d/viorka-agent /etc/systemd/system/viorka-agent.service; do
+                [ ! -e "$path" ] && [ ! -L "$path" ] || fail '检测到已有 init 服务，拒绝创建第二个 Agent 服务。'
+            done
         else
-            fail '未检测到运行中的 systemd/OpenRC；请使用 install --foreground 或外部 supervisor。'
+            fail '未检测到运行中的 systemd/OpenRC 或受支持的容器；请使用 install --foreground 或外部 supervisor。'
+        fi
+        if [ "$service_manager" != container ] && { [ -e /root/.viorka-agent/.container-service ] || [ -L /root/.viorka-agent/.container-service ]; }; then
+            fail '检测到已有容器后台服务，请先用原方式卸载 Agent 服务。'
         fi
         if [ -e "$service_file" ] || [ -L "$service_file" ]; then
             [ -f "$service_file" ] && [ ! -L "$service_file" ] || fail '服务文件不安全。'
@@ -356,10 +377,15 @@ RC
             existing_service=1
         fi
     }
+    container_service() {
+        VIORKA_INSTALLER_CONTROL=1 timeout 35 ./viorka-agent container-service "$1"
+    }
     restart_service() {
         if [ "$service_manager" = systemd ]; then
             timeout 45 systemctl restart viorka-agent.service &&
                 timeout 15 systemctl is-active --quiet viorka-agent.service
+        elif [ "$service_manager" = container ]; then
+            container_service restart
         else
             timeout 45 rc-service viorka-agent restart && timeout 15 rc-service viorka-agent status
         fi
@@ -501,6 +527,7 @@ RC
             service_preflight
             # Privileged service removal is limited to trusted parent directories.
             path=$(dirname "$service_file")
+            if [ "$service_manager" = container ] && [ ! -d "$path" ]; then path=/root; fi
             while [ "$path" != / ]; do
                 [ "$(cd "$path" && pwd -P)" = "$path" ] || fail '服务目录包含符号链接。'
                 [ "$(stat -c %u "$path")" = 0 ] || fail '服务目录必须归 root 所有。'
@@ -509,13 +536,15 @@ RC
                 path=$(dirname "$path")
             done
             heading 执行步骤
-            begin_step "停止 $service_manager 服务并取消开机自启"
+            begin_step "停止 $service_manager 服务"
             if [ "$existing_service" -eq 1 ]; then
                 if [ "$service_manager" = systemd ]; then
                     timeout 45 systemctl stop viorka-agent.service || fail '停止 Agent 服务失败，保留服务文件和程序。'
                     active_state=$(timeout 15 systemctl show viorka-agent.service -p ActiveState --value) || fail '无法确认 Agent 已停止，保留服务文件和程序。'
                     case "$active_state" in inactive|failed) ;; *) fail 'Agent 服务尚未停止，保留服务文件和程序。' ;; esac
                     timeout 30 systemctl disable viorka-agent.service || fail '取消 Agent 开机自启失败，保留服务文件和程序。'
+                elif [ "$service_manager" = container ]; then
+                    container_service stop || fail '停止容器 Agent 失败，保留服务文件和程序。'
                 else
                     timeout 45 rc-service viorka-agent stop || fail '停止 Agent 服务失败，保留服务文件和程序。'
                     status_code=0
@@ -543,7 +572,7 @@ RC
                 end_step "跳过（无服务文件）"
             fi
         elif [ "$HOME" = /root ]; then
-            for path in /etc/systemd/system/viorka-agent.service /etc/init.d/viorka-agent /etc/conf.d/viorka-agent; do
+            for path in /etc/systemd/system/viorka-agent.service /etc/init.d/viorka-agent /etc/conf.d/viorka-agent /root/.viorka-agent/.container-service; do
                 [ ! -e "$path" ] && [ ! -L "$path" ] || fail '检测到后台 Agent 服务，请使用 uninstall（不加 --foreground）。'
             done
         fi
@@ -572,7 +601,7 @@ RC
             if [ "$service_manager" = systemd ]; then
                 begin_step "移除服务文件并重载 systemd"
             else
-                begin_step "移除 OpenRC 服务文件"
+                begin_step "移除 $service_manager 服务文件"
             fi
             if [ "$existing_service" -eq 1 ]; then
                 rm "$service_file" || fail '删除 Agent 服务文件失败，程序已保留。'
@@ -663,6 +692,14 @@ RC
                 fi
                 print_openrc_log_commands
                 ;;
+            container)
+                printf '  状态：/root/.viorka-agent/viorka-agent container-service status\n'
+                printf '  启动：/root/.viorka-agent/viorka-agent container-service start\n'
+                printf '  停止：/root/.viorka-agent/viorka-agent container-service stop\n'
+                printf '  重启：/root/.viorka-agent/viorka-agent container-service restart\n'
+                printf '  实时日志：tail -f /root/.viorka-agent/container.log\n'
+                printf '  容器重启后需重新启动 Agent 和所需引擎。\n'
+                ;;
             foreground)
                 if [ "$command_detail" = brief ]; then
                     printf '  日志：查看原终端或外部 supervisor 的日志。\n'
@@ -697,7 +734,18 @@ RC
         else
             begin_step "配置并启动 $service_manager 服务"
         fi
-        check_openrc_logging ./viorka-agent
+        check_service_binary ./viorka-agent
+        if [ "$service_manager" = container ]; then
+            if [ "${existing_service:-0}" -eq 1 ]; then
+                restart_service || fail '容器 Agent 重启失败，请查看 container.log。'
+            else
+                (set -C; render_service > "$service_file") || fail '创建容器服务标记失败。'
+                container_service start || fail '容器 Agent 启动失败，请查看 container.log。'
+            fi
+            service_result="已在当前容器后台运行"
+            end_step
+            return
+        fi
         if [ "${migrate_logging_service:-0}" = 1 ]; then backup_openrc_template; fi
         update_service=0
         if [ "$(./viorka-agent update-supervisor --supported 2>/dev/null || :)" = agent.update.v1 ]; then
@@ -920,6 +968,8 @@ RC
         if [ "$code" -ne 0 ] && [ "$recover_service" -eq 1 ]; then
             if [ "$service_manager" = systemd ]; then
                 printf '排查：journalctl -u viorka-agent -n 100 --no-pager\n' >&2
+            elif [ "$service_manager" = container ]; then
+                printf '排查：tail -n 100 /root/.viorka-agent/container.log\n' >&2
             else
                 printf '排查：rc-service viorka-agent status\n' >&2
                 print_openrc_log_commands >&2
@@ -1061,7 +1111,7 @@ RC
         fail '已有配置。请在 agent.json 中显式设置 engine，再重启 Agent。'
     fi
     "$candidate" config-check --config "$config_path" >/dev/null || fail '配置校验失败，请根据上方诊断检查配置后重试。' "$?"
-    check_openrc_logging "$candidate"
+    check_service_binary "$candidate"
     end_step
     if [ "$reinstall" -eq 1 ]; then
         begin_step "隔离并备份旧节点配置和状态"
@@ -1071,6 +1121,8 @@ RC
                 timeout 45 systemctl stop viorka-agent.service || fail '停止 Agent 管理服务失败。'
                 active_state=$(timeout 15 systemctl show viorka-agent.service -p ActiveState --value) || fail '无法确认 Agent 已停止。'
                 case "$active_state" in inactive|failed) ;; *) fail 'Agent 服务尚未停止，未覆盖数据。' ;; esac
+            elif [ "$service_manager" = container ]; then
+                container_service stop || fail '停止容器 Agent 失败。'
             else
                 timeout 45 rc-service viorka-agent stop || fail '停止 Agent 管理服务失败。'
                 status_code=0
@@ -1116,6 +1168,8 @@ RC
         begin_step "换钥前停止 $service_manager 服务"
         if [ "$service_manager" = systemd ]; then
             timeout 45 systemctl stop viorka-agent.service || fail '停止 Agent 管理服务失败。'
+        elif [ "$service_manager" = container ]; then
+            container_service stop || fail '停止容器 Agent 失败。'
         else
             timeout 45 rc-service viorka-agent stop || fail '停止 Agent 管理服务失败。'
         fi

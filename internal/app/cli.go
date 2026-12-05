@@ -44,7 +44,44 @@ func Main(args []string, out, errOut io.Writer) int {
 			defer slog.SetDefault(previous)
 		}
 	}
+	if runtime.GOOS == "linux" && args[0] == "run" && os.Getenv("VIORKA_CONTAINER_LOG") == "1" {
+		syscall.CloseOnExec(3) // Keep the service lease out of subsequent child execs.
+		errOut = privateLog("/root/.viorka-agent/container.log")
+	}
 	switch args[0] {
+	case "container-service", "container-exec":
+		if len(args) != 2 {
+			return 2
+		}
+		if args[0] == "container-service" && args[1] == "--supported" {
+			if !managed.ContainerSupported() {
+				return 1
+			}
+			fmt.Fprintln(out, "container.service.v1")
+			return 0
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		var err error
+		if args[0] == "container-exec" {
+			err = managed.LaunchContainerService(ctx, args[1])
+		} else {
+			err = managed.ContainerAgentService(ctx, args[1])
+		}
+		if errors.Is(err, managed.ErrContainerStopped) {
+			fmt.Fprintln(out, "stopped")
+			return 3
+		}
+		if err != nil {
+			fmt.Fprintln(errOut, err)
+			return 1
+		}
+		if args[1] == "status" {
+			fmt.Fprintln(out, "running")
+		}
+		return 0
 	case "uninstall-engine":
 		if len(args) == 2 && args[1] == "--supported" {
 			fmt.Fprintln(out, "local-uninstall.v1")
@@ -148,7 +185,7 @@ func Main(args []string, out, errOut io.Writer) int {
 }
 
 func usage(w io.Writer) {
-	fmt.Fprintln(w, "Usage: viorka-agent [version|update-check [--prerelease] [--config PATH]|doctor [--public-ip] [--panel --config PATH]|config-check --config PATH [--registration-status]|register --config PATH --token-stdin [--name NAME] [--replace-node ID [--panel-origin URL]]|run --config PATH|help]")
+	fmt.Fprintln(w, "Usage: viorka-agent [version|container-service start|stop|restart|status|update-check [--prerelease] [--config PATH]|doctor [--public-ip] [--panel --config PATH]|config-check --config PATH [--registration-status]|register --config PATH --token-stdin [--name NAME] [--replace-node ID [--panel-origin URL]]|run --config PATH|help]")
 	fmt.Fprintln(w, "M0 supports enrollment, WSS and read-only node.inspect tasks.")
 }
 
