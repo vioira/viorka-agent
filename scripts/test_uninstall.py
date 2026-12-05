@@ -127,7 +127,10 @@ fi
                        RUNLEVELS=str(root / 'etc/runlevels'), FAILURE='')
 
             def run(*args, failure=''):
-                return subprocess.run(['sh', str(local), *args], env=dict(env, FAILURE=failure), capture_output=True, timeout=10)
+                return subprocess.run(
+                    ['sh', str(local), *args], env=dict(env, FAILURE=failure),
+                    stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=10,
+                )
 
             foreground = scenario.startswith('foreground')
             if not foreground:
