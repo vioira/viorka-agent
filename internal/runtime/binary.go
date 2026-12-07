@@ -74,8 +74,7 @@ func checkBinaryVersion(ctx context.Context, path string, c v1.EngineCommand) er
 }
 
 // Verify execution before publishing a download or changing live configuration.
-// Mutating lifecycle operations repair approved dependencies; inspection stays read-only.
-func (m *Managed) verifyBinary(ctx context.Context, binary string, c v1.EngineCommand, repair bool) string {
+func (m *Managed) verifyBinary(ctx context.Context, binary string, c v1.EngineCommand) string {
 	if err := checkpoint(ctx, "verify_binary"); err != nil {
 		return "engine_io_failed"
 	}
@@ -92,56 +91,28 @@ func (m *Managed) verifyBinary(ctx context.Context, binary string, c v1.EngineCo
 		return "engine_binary_unusable"
 	}
 	message := "引擎缺少动态加载器"
-	known := loader == "/lib/ld-linux-aarch64.so.1" || loader == "/lib64/ld-linux-x86-64.so.2"
-	if known {
+	switch loader {
+	case "/lib/ld-linux-aarch64.so.1", "/lib64/ld-linux-x86-64.so.2",
+		"/lib/ld-musl-aarch64.so.1", "/lib/ld-musl-x86_64.so.1":
 		message += " " + loader
 	}
-	alpine, _ := os.ReadFile(filepath.Join(m.hostRoot, "etc/alpine-release"))
-	supported := known && strings.HasPrefix(strings.TrimSpace(string(alpine)), "3.21.")
-	if supported {
-		message += "；Alpine/musl 需要 gcompat，可通过安装、应用配置或启动引擎自动修复"
-	}
 	reportReason(ctx, message, nil)
-	if !repair || !supported {
-		return "engine_dependency_missing"
-	}
-	if err := checkpoint(ctx, "install_dependencies"); err != nil {
-		return "engine_io_failed"
-	}
-	// Use only the approved official repository and normal APK signature checks.
-	// Never use the node's third-party repository list or task-supplied packages.
-	repos, err := os.CreateTemp(filepath.Dir(binary), ".repositories-")
-	if err != nil {
-		reportFailure(ctx, err)
-		return "engine_dependency_install_failed"
-	}
-	defer os.Remove(repos.Name())
-	_, err = repos.WriteString("https://dl-cdn.alpinelinux.org/alpine/v3.21/main\n")
-	closeErr := repos.Close()
-	if err == nil {
-		err = closeErr
-	}
-	if err == nil {
-		err = m.run(ctx, "/sbin/apk", "--no-cache", "--repositories-file", repos.Name(), "add", "gcompat=1.1.0-r4")
-	}
-	if err != nil {
-		reportReason(ctx, "安装 Alpine 官方 gcompat 失败："+safeFailure(err), nil)
-		return "engine_dependency_install_failed"
-	}
-	if err := checkpoint(ctx, "verify_binary"); err != nil {
-		return "engine_io_failed"
-	}
-	if err := m.checkVersion(ctx, binary, c); err != nil {
-		reportReason(ctx, "已安装 gcompat，但引擎仍无法执行："+safeFailure(err), nil)
-		return "engine_binary_unusable"
-	}
-	if d, _ := ctx.Value(diagnosticKey{}).(*Diagnostics); d != nil {
-		d.failure = nil
-	}
-	return ""
+	return "engine_dependency_missing"
 }
 
 func missingInterpreter(binary, hostRoot string) (string, error) {
+	loader, err := elfInterpreter(binary)
+	if err != nil || loader == "" {
+		return "", err
+	}
+	_, err = os.Stat(filepath.Join(hostRoot, loader))
+	if os.IsNotExist(err) {
+		return loader, nil
+	}
+	return "", err
+}
+
+func elfInterpreter(binary string) (string, error) {
 	f, err := elf.Open(binary)
 	if err != nil {
 		return "", err
@@ -165,11 +136,7 @@ func missingInterpreter(binary, hostRoot string) (string, error) {
 		if !filepath.IsAbs(loader) || filepath.Clean(loader) != loader || strings.ContainsRune(loader, 0) {
 			return "", errors.New("invalid ELF interpreter")
 		}
-		_, err = os.Stat(filepath.Join(hostRoot, loader))
-		if os.IsNotExist(err) {
-			return loader, nil
-		}
-		return "", err
+		return loader, nil
 	}
 	return "", nil
 }

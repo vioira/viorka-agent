@@ -48,6 +48,9 @@ func TestOpenRCNativeLifecycle(t *testing.T) {
 	m.detectExternal = func(string) bool { return false }
 	pidPath := filepath.Join(m.root, "engine.pid")
 	m.download = func(_ context.Context, release v1.EngineRelease, dir string) (string, error) {
+		if !release.Musl || !strings.HasSuffix(release.URL, "-musl.tar.gz") {
+			t.Fatalf("Alpine install selected %s", release.URL)
+		}
 		return stageBinaryFixture(dir, []byte("#!/bin/sh\ncase \"$1\" in\n  version) echo 'sing-box version "+release.Version+"'; exit 0 ;;\n  check) exit 0 ;;\nesac\necho $$ > "+pidPath+"\nexec /bin/sleep 600\n"))
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)

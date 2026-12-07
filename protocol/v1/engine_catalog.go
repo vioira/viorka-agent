@@ -12,11 +12,26 @@ import (
 //go:embed engine-releases.json
 var engineReleasesJSON string
 
-// EngineRelease describes one architecture-specific official archive.
+const EngineMuslCapability = "engine.release.musl.v1"
+
+// EnginePlatform identifies the Linux userspace reported by the node.
+type EnginePlatform struct {
+	Arch string
+	Musl bool
+}
+
+// Xray's Linux build and Realm's static musl build serve both userspaces.
+// Only sing-box publishes a separate musl asset used by the catalog.
+func (p EnginePlatform) UsesMuslAsset(name string) bool {
+	return p.Musl && name == "sing-box"
+}
+
+// EngineRelease describes one official architecture and build variant.
 type EngineRelease struct {
 	Name    string `json:"name"`
 	Version string `json:"version"`
 	Arch    string `json:"arch"`
+	Musl    bool   `json:"musl,omitempty"`
 	URL     string `json:"url"`
 	SHA256  string `json:"sha256"`
 }
@@ -30,8 +45,12 @@ var engineReleases = func() []EngineRelease {
 }()
 
 func EngineReleaseFor(name, version, arch string) (EngineRelease, bool) {
+	return (EnginePlatform{Arch: arch}).ReleaseFor(name, version)
+}
+
+func (p EnginePlatform) ReleaseFor(name, version string) (EngineRelease, bool) {
 	for _, r := range engineReleases {
-		if r.Name == name && r.Version == version && r.Arch == arch {
+		if r.Name == name && r.Version == version && r.Arch == p.Arch && r.Musl == p.UsesMuslAsset(name) {
 			return r, true
 		}
 	}
@@ -92,12 +111,21 @@ func EngineVersionSupported(name, version string) bool {
 // EngineReleaseAsset derives trusted upstream coordinates; neither the repository
 // nor the filename is accepted from an installation request.
 func EngineReleaseAsset(name, version, arch string) (repo, asset string, ok bool) {
+	return (EnginePlatform{Arch: arch}).ReleaseAsset(name, version)
+}
+
+func (p EnginePlatform) ReleaseAsset(name, version string) (repo, asset string, ok bool) {
+	arch := p.Arch
 	if !EngineVersionSupported(name, version) || arch != "amd64" && arch != "arm64" {
 		return "", "", false
 	}
 	switch name {
 	case "sing-box":
-		return "SagerNet/sing-box", "sing-box-" + version + "-linux-" + arch + ".tar.gz", true
+		suffix := ".tar.gz"
+		if p.UsesMuslAsset(name) {
+			suffix = "-musl.tar.gz"
+		}
+		return "SagerNet/sing-box", "sing-box-" + version + "-linux-" + arch + suffix, true
 	case "xray":
 		if arch == "amd64" {
 			return "XTLS/Xray-core", "Xray-linux-64.zip", true

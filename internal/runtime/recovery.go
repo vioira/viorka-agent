@@ -103,7 +103,7 @@ func (m *Managed) observeManaged(ctx context.Context, name string, checkHealth b
 	if err != nil || !info.Mode().IsRegular() || !recoveryOwned(info) || info.Mode().Perm() != 0700 {
 		return nil, "engine_binary_unusable"
 	}
-	if code := m.verifyBinary(ctx, binary, command, false); code != "" {
+	if code := m.verifyBinary(ctx, binary, command); code != "" {
 		return nil, code
 	}
 	status, code := m.recoveryStatus(ctx, name)

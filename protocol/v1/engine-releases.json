@@ -14,6 +14,22 @@
     "sha256": "1bd0560b1afd4695fb29a28f86131f8426f6cd3ac5f6e844cafae0ab6f493023"
   },
   {
+    "name": "sing-box",
+    "version": "1.14.5",
+    "arch": "amd64",
+    "musl": true,
+    "url": "https://github.com/SagerNet/sing-box/releases/download/v1.14.5/sing-box-1.14.5-linux-amd64-musl.tar.gz",
+    "sha256": "936cc80d53a2129ff0cdfba8226030ceae9e0499e6dfc3b79bcab741e9021982"
+  },
+  {
+    "name": "sing-box",
+    "version": "1.14.5",
+    "arch": "arm64",
+    "musl": true,
+    "url": "https://github.com/SagerNet/sing-box/releases/download/v1.14.5/sing-box-1.14.5-linux-arm64-musl.tar.gz",
+    "sha256": "ecf99d2f0d3a5506f5ac54c818794a4932d3eeedef8c80578ad9e15b261e7342"
+  },
+  {
     "name": "xray",
     "version": "26.10.31",
     "arch": "amd64",

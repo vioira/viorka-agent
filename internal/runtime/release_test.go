@@ -11,7 +11,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -27,7 +26,7 @@ func mockSingboxUpgradeRelease(t *testing.T, c v1.EngineCommand) v1.EngineComman
 	c.ReleaseSHA256 = strings.Repeat("c", 64)
 	previousClient := officialReleases
 	t.Cleanup(func() { officialReleases = previousClient })
-	repo, asset, _ := v1.EngineReleaseAsset(c.Name, c.Version, runtime.GOARCH)
+	repo, asset, _ := HostEnginePlatform().ReleaseAsset(c.Name, c.Version)
 	tag := "v" + c.Version
 	url := "https://github.com/" + repo + "/releases/download/" + tag + "/" + asset
 	officialReleases = &http.Client{Transport: releaseTransport(func(r *http.Request) (*http.Response, error) {
@@ -39,6 +38,111 @@ func mockSingboxUpgradeRelease(t *testing.T, c v1.EngineCommand) v1.EngineComman
 		return w.Result(), err
 	})}
 	return c
+}
+
+func TestDetectEnginePlatform(t *testing.T) {
+	const musl = "/lib/ld-musl-aarch64.so.1"
+	const glibc = "/lib/ld-linux-aarch64.so.1"
+	for _, tc := range []struct {
+		name, arch, shell string
+		loaders           []string
+		wantMusl          bool
+	}{
+		{"musl", "arm64", musl, []string{musl}, true},
+		{"musl with gcompat", "arm64", musl, []string{musl, glibc}, true},
+		{"glibc with optional musl", "arm64", glibc, []string{musl, glibc}, false},
+		{"glibc only", "arm64", glibc, []string{glibc}, false},
+		{"minimal musl", "amd64", "", []string{"/lib/ld-musl-x86_64.so.1"}, true},
+		{"foreign musl", "amd64", "", []string{musl}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			for _, loader := range tc.loaders {
+				path := filepath.Join(root, loader)
+				if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("fixture"), 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.shell != "" {
+				if err := os.Mkdir(filepath.Join(root, "bin"), 0755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(interpreterFixture(t, root, tc.shell), filepath.Join(root, "bin/sh")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := detectEnginePlatform(root, tc.arch); got.Arch != tc.arch || got.Musl != tc.wantMusl {
+				t.Fatalf("got platform %+v", got)
+			}
+		})
+	}
+}
+
+func TestSingboxReleasePinsSelectExactVariant(t *testing.T) {
+	const arch = "arm64"
+	native := v1.EnginePlatform{Arch: arch, Musl: true}
+	standard := v1.EnginePlatform{Arch: arch}
+	for _, version := range []string{v1.EngineMinimumVersion("sing-box"), "1.14.6"} {
+		t.Run(version, func(t *testing.T) {
+			baseDigest, muslDigest := strings.Repeat("a", 64), strings.Repeat("b", 64)
+			var client *http.Client
+			if version == v1.EngineMinimumVersion("sing-box") {
+				base, haveBase := standard.ReleaseFor("sing-box", version)
+				musl, haveMusl := native.ReleaseFor("sing-box", version)
+				if !haveBase || !haveMusl || base.SHA256 == musl.SHA256 {
+					t.Fatal("expected two distinct embedded digests")
+				}
+				baseDigest, muslDigest = base.SHA256, musl.SHA256
+			} else {
+				client = &http.Client{Transport: releaseTransport(func(r *http.Request) (*http.Response, error) {
+					tag := "v" + version
+					if r.URL.String() != "https://api.github.com/repos/SagerNet/sing-box/releases/tags/"+tag {
+						t.Fatal(r.URL)
+					}
+					var assets []map[string]string
+					for _, a := range []struct{ suffix, digest string }{{"", baseDigest}, {"-musl", muslDigest}} {
+						name := "sing-box-" + version + "-linux-arm64" + a.suffix + ".tar.gz"
+						assets = append(assets, map[string]string{
+							"name": name, "digest": "sha256:" + a.digest,
+							"browser_download_url": "https://github.com/SagerNet/sing-box/releases/download/" + tag + "/" + name,
+						})
+					}
+					w := httptest.NewRecorder()
+					err := json.NewEncoder(w).Encode(map[string]any{"tag_name": tag, "assets": assets})
+					return w.Result(), err
+				})}
+			}
+			for _, tc := range []struct {
+				name         string
+				platform     v1.EnginePlatform
+				digest       string
+				wantMusl, ok bool
+			}{
+				{"native musl", native, muslDigest, true, true},
+				{"old Panel on musl", native, baseDigest, false, true},
+				{"native glibc", standard, baseDigest, false, true},
+				{"musl on glibc", standard, muslDigest, false, false},
+				{"incorrect pin", native, strings.Repeat("f", 64), false, false},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					c := v1.EngineCommand{Name: "sing-box", Version: version, ReleaseSHA256: tc.digest}
+					got, err := resolveRelease(t.Context(), client, c, tc.platform)
+					if !tc.ok {
+						if err == nil || err.Error() != "engine_checksum" {
+							t.Fatalf("unexpected result: %+v, %v", got, err)
+						}
+						return
+					}
+					if err != nil || got.SHA256 != tc.digest || got.Musl != tc.wantMusl || strings.HasSuffix(got.URL, "-musl.tar.gz") != tc.wantMusl {
+						t.Fatalf("unexpected release: %+v, %v", got, err)
+					}
+				})
+			}
+		})
+	}
 }
 
 func TestReleaseResolution(t *testing.T) {
@@ -62,17 +166,17 @@ func TestReleaseResolution(t *testing.T) {
 			err := json.NewEncoder(w).Encode(map[string]any{"tag_name": tc.tag, "prerelease": tc.pre, "assets": []map[string]string{{"name": "realm-x86_64-unknown-linux-musl.tar.gz", "browser_download_url": tc.assetURL, "digest": tc.digest}}})
 			return w.Result(), err
 		})}
-		result, err := resolveRelease(t.Context(), client, c, "amd64")
+		result, err := resolveRelease(t.Context(), client, c, v1.EnginePlatform{Arch: "amd64"})
 		if (err == nil) != tc.ok || tc.ok && (result.URL != url || result.SHA256 != c.ReleaseSHA256) {
 			t.Fatalf("resolve %+v: %+v, %v", tc, result, err)
 		}
 	}
 	c.Version = "3.0.0"
-	if _, err := resolveRelease(t.Context(), nil, c, "amd64"); err == nil {
+	if _, err := resolveRelease(t.Context(), nil, c, v1.EnginePlatform{Arch: "amd64"}); err == nil {
 		t.Fatal("cross-major release accepted")
 	}
 	c.Version = "2.9.6"
-	if _, err := resolveRelease(t.Context(), nil, c, "amd64"); err == nil {
+	if _, err := resolveRelease(t.Context(), nil, c, v1.EnginePlatform{Arch: "amd64"}); err == nil {
 		t.Fatal("modified seed digest accepted")
 	}
 }

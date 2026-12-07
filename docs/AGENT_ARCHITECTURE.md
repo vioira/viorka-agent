@@ -36,7 +36,7 @@ flowchart TB
 | `internal/connection` | 注册/换钥重注册、进程级 `sessionCoordinator`、Origin 迁移、管理 WSS 循环、重连退避与完整 Telemetry v3 调度/传输/补传状态机 | 已实现 |
 | `internal/collector` | 系统资产、Linux CPU 核数、fast/full/public_ip/uptime 采集、去重本地文件系统、底层整盘 I/O 汇总、公网 IP 诊断与 TCP 线路探测 | 已实现（Linux 主机指标；非 Linux 显式报 `unsupported_platform`） |
 | `internal/executor` | `node.inspect`、`traffic.calibrate`、`engine.*` 参数校验与本地任务 Journal（`tasks.json`、`engine-tasks.json`） | 已实现 |
-| `internal/runtime` | `Managed` 托管运行时：固定清单流式下载、Alpine 3.21 `gcompat` 修复、`sing-box`/`Xray`/`Realm` 渲染与校验、预检、systemd、OpenRC 与容器进程管理、回滚、只读恢复与 Relay 探测 | 已实现（`engine.go` 中的 `Engine` 接口当前无实现体） |
+| `internal/runtime` | `Managed` 托管运行时：按架构和 libc 选包、流式下载与版本校验、`sing-box`/`Xray`/`Realm` 渲染与校验、预检、systemd、OpenRC 与容器进程管理、回滚、只读恢复与 Relay 探测 | 已实现（`engine.go` 中的 `Engine` 接口当前无实现体） |
 | `internal/updater` | GitHub Release 只读检查、Ed25519 签名验证、独立监管进程 `viorka-agent-supervisor` 切换与试运行回滚 | 已实现 |
 | `protocol/v1` | 与 Panel `api/agent/v1` 同步的 Schema、生成模型 `models.gen.go`、严格编解码器、语义校验器与 `engine-releases.json` | 已实现 |
 | `internal/supervisor` | 进程监管预留包 | 仅 `doc.go` 占位（实际监督分别位于 `internal/runtime` 与 `internal/updater`） |

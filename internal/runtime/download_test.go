@@ -284,81 +284,42 @@ func interpreterFixture(t *testing.T, dir, loader string) string {
 	return p
 }
 
-func TestInterpreterDependencyRepair(t *testing.T) {
+func TestVerifyBinaryReportsMissingInterpreterWithoutInstallingPackages(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "etc"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "etc/alpine-release"), []byte("3.21.9\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
-		name                                       string
-		allow, installFails, stillBroken, canceled bool
-		want                                       string
+		loader  string
+		message string
 	}{
-		{name: "read only", want: "engine_dependency_missing"},
-		{name: "automatic repair", allow: true},
-		{name: "install failed", allow: true, installFails: true, want: "engine_dependency_install_failed"},
-		{name: "still broken", allow: true, stillBroken: true, want: "engine_binary_unusable"},
-		{name: "canceled", allow: true, canceled: true, want: "engine_binary_unusable"},
+		{"/lib/ld-linux-aarch64.so.1", "引擎缺少动态加载器 /lib/ld-linux-aarch64.so.1"},
+		{"/lib/ld-musl-x86_64.so.1", "引擎缺少动态加载器 /lib/ld-musl-x86_64.so.1"},
+		{"/lib/unknown-loader", "引擎缺少动态加载器"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			root := t.TempDir()
-			if err := os.Mkdir(filepath.Join(root, "etc"), 0700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(root, "etc/alpine-release"), []byte("3.21.9\n"), 0600); err != nil {
-				t.Fatal(err)
-			}
-			loader := "/lib/ld-linux-aarch64.so.1"
-			path := interpreterFixture(t, root, loader)
+		t.Run(filepath.Base(tc.loader), func(t *testing.T) {
+			path := interpreterFixture(t, root, tc.loader)
 			m := newManagedWithMockVersion()
 			m.hostRoot = root
-			installed := false
-			m.run = func(ctx context.Context, executable string, args ...string) error {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				if executable == "/sbin/apk" {
-					if !tc.allow {
-						t.Fatal("read-only check installed packages")
-					}
-					data, err := os.ReadFile(args[2])
-					if err != nil {
-						t.Fatal(err)
-					}
-					if string(data) != "https://dl-cdn.alpinelinux.org/alpine/v3.21/main\n" || args[4] != "gcompat=1.1.0-r4" {
-						t.Fatalf("untrusted package source: %v %s", args, data)
-					}
-					if tc.installFails {
-						return os.ErrPermission
-					}
-					installed = true
-					return nil
-				}
-				if installed && !tc.stillBroken {
-					return nil
+			m.run = func(_ context.Context, executable string, args ...string) error {
+				if executable != path || len(args) != 1 || args[0] != "version" {
+					t.Fatalf("unexpected command during binary verification: %s %v", executable, args)
 				}
 				return &os.PathError{Op: "fork/exec", Path: executable, Err: os.ErrNotExist}
 			}
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			if tc.canceled {
-				cancel()
+			ctx, diag := TrackDiagnostics(context.Background(), nil)
+			code := m.verifyBinary(ctx, path, v1.EngineCommand{Name: "sing-box"})
+			if code != "engine_dependency_missing" || diag.Result(code).Message != tc.message || diag.Result(code).Stage != "verify_binary" {
+				t.Fatalf("code=%q diagnostic=%+v", code, diag.Result(code))
 			}
-			ctx, diag := TrackDiagnostics(ctx, func(string) error { return nil })
-			code := m.verifyBinary(ctx, path, v1.EngineCommand{Name: "sing-box"}, tc.allow)
-			if code != tc.want {
-				t.Fatalf("code=%q diagnostic=%+v", code, diag.failure)
-			}
-			if code == "" && (!installed || diag.failure != nil) {
-				t.Fatalf("repair failed: %+v", diag.failure)
-			}
-			if !tc.allow && !strings.Contains(diag.Result(code).Message, loader) {
-				t.Fatal("missing loader not reported")
-			}
-			files, _ := filepath.Glob(filepath.Join(root, ".repositories-*"))
-			if len(files) != 0 {
-				t.Fatal("repository file leaked")
-			}
-			if err := os.MkdirAll(filepath.Join(root, "lib"), 0700); err != nil {
+			loader := filepath.Join(root, tc.loader)
+			if err := os.MkdirAll(filepath.Dir(loader), 0700); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(root, loader), []byte("loader"), 0700); err != nil {
+			if err := os.WriteFile(loader, []byte("loader"), 0700); err != nil {
 				t.Fatal(err)
 			}
 			if missing, err := missingInterpreter(path, root); err != nil || missing != "" {

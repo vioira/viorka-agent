@@ -496,7 +496,7 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			return fail(err.Error())
 		}
 		defer os.Remove(binary)
-		if code := m.verifyBinary(ctx, binary, c, true); code != "" {
+		if code := m.verifyBinary(ctx, binary, c); code != "" {
 			return fail(code)
 		}
 		if err := checkpoint(ctx, "install_binary"); err != nil {
@@ -629,7 +629,7 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 		return r, nil
 	}
 	if operation == "engine.apply" || operation == "engine.start" || operation == "engine.inspect" {
-		if code := m.verifyBinary(ctx, filepath.Join(dir, c.Name), c, operation != "engine.inspect"); code != "" {
+		if code := m.verifyBinary(ctx, filepath.Join(dir, c.Name), c); code != "" {
 			return fail(code)
 		}
 	}

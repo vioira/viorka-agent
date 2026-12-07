@@ -9,14 +9,13 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	goruntime "runtime"
 	"strconv"
 	"testing"
 )
 
 func installFixtureCommand(t *testing.T, c v1.EngineCommand) v1.EngineCommand {
 	t.Helper()
-	seed, ok := v1.EngineReleaseFor(c.Name, c.Version, goruntime.GOARCH)
+	seed, ok := HostEnginePlatform().ReleaseFor(c.Name, c.Version)
 	if !ok {
 		t.Fatalf("missing release fixture for %s %s", c.Name, c.Version)
 	}

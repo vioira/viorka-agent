@@ -17,13 +17,13 @@ Agent 在受支持的 Linux 节点上通过 `internal/runtime`（`Managed` 实�
 
 ### 可安装版本
 
-Panel 在目标节点支持的架构和版本范围内选择正式版，任务提交时锁定具体版本和安装包 SHA-256。双方内置最低支持版本的官方安装包信息。其他版本由 Agent 独立向固定的 GitHub 官方仓库查询该标签，核对正式发布状态、架构文件名、下载地址和摘要。
+Agent 检测到 musl 时通过 `system.hello` 上报 `engine.release.musl.v1`。Panel 按节点的架构、libc 和支持的版本范围选择正式版，任务提交时锁定具体版本和安装包 SHA-256。双方内置最低支持版本的官方安装包信息。其他版本由 Agent 独立向固定的 GitHub 官方仓库查询该标签，核对正式发布状态、对应构建的文件名、下载地址和摘要。旧 Panel 和已创建的任务仍使用原任务锁定的包。
 
 | 引擎 | 可安装版本 | 平台与归档 | 服务目录与服务名 |
 | --- | --- | --- | --- |
-| `sing-box` | `>=1.14.5, <2.0.0` | `linux/amd64`、`linux/arm64`（`.tar.gz`） | `/var/lib/viorka-engines/sing-box`、`viorka-engine-sing-box` |
-| `xray` | `>=26.10.31, <27.0.0` | `linux/amd64`、`linux/arm64`（`.zip`） | `/var/lib/viorka-engines/xray`、`viorka-engine-xray` |
-| `realm` | `>=2.9.6, <3.0.0` | `linux/amd64`、`linux/arm64`（`.tar.gz` musl） | `/var/lib/viorka-engines/realm`、`viorka-engine-realm` |
+| `sing-box` | `>=1.14.5, <2.0.0` | `linux/amd64`、`linux/arm64`（musl 节点选 `-musl.tar.gz`，其余选普通包） | `/var/lib/viorka-engines/sing-box`、`viorka-engine-sing-box` |
+| `xray` | `>=26.10.31, <27.0.0` | `linux/amd64`、`linux/arm64`（通用静态 `.zip`） | `/var/lib/viorka-engines/xray`、`viorka-engine-xray` |
+| `realm` | `>=2.9.6, <3.0.0` | `linux/amd64`、`linux/arm64`（静态 `linux-musl.tar.gz`） | `/var/lib/viorka-engines/realm`、`viorka-engine-realm` |
 
 每种引擎每节点最多管理一个受管实例。引擎任务和本地托管状态均须满足表中版本范围。升级的目标必须高于本机已安装版本。sing-box 可以在共享开户和按用户计量开启时升级。升级和回滚沿用同一套授权配置、计量计数器和未结算尾量。
 
@@ -45,11 +45,11 @@ Panel 在目标节点支持的架构和版本范围内选择正式版，任务�
 - **引擎安装**额外扫描 `/usr/bin`、`/usr/local/bin`、`/bin`、`/opt` 中的同名二进制、`/etc/init.d/<name>`、常见 systemd unit 路径及 `/proc/<pid>/comm`。发现同类实例或无法枚举 `/proc` 时拒绝安装。`engine.inspect` 带 `recovery_check=true` 且本机记录为未安装时，也执行这项扫描。
 - **注册快照与 `engine.recover`** 核对完整服务模板及文件归属和权限。systemd 上还检查 `FragmentPath` 与 `DropInPaths`，用于确认实际加载的服务来源。两条路径只读取并核对托管状态。
 
-## 3. 流式下载、校验与 Alpine 依赖修复
+## 3. 流式下载与二进制校验
 
 - **下载约束**：HTTPS 直连，最多 5 次重定向且仅允许跳转到 `github.com`、`release-assets.githubusercontent.com`、`objects.githubusercontent.com`，超时 5 分钟；归档上限 128 MiB，解压二进制上限 256 MiB，最多 1024 个归档成员。
 - **低内存流式落盘**：归档直接暂存于目标引擎私有目录 `.archive-*` 并同步计算 SHA-256，校验通过后以 32 KiB 固定缓冲区解压至 `.binary-*`，核验 ELF 魔数与 `0700` 权限后原子替换，避免占用 `/tmp`（常见 tmpfs）。
-- **二进制验证与 Alpine 3.21 修复**：发布前及每次启动/应用/检查前执行 `<binary> version`（Realm 为 `--version`，超时 20 秒、固定最小环境变量），核对该引擎输出的准确版本。若执行返回 `ENOENT`，解析 ELF `PT_INTERP` 识别缺失 glibc 加载器（`/lib/ld-linux-aarch64.so.1` 或 `/lib64/ld-linux-x86-64.so.2`）。仅在 **Alpine 3.21** 且为可变操作时，通过临时仓库文件指向官方 `https://dl-cdn.alpinelinux.org/alpine/v3.21/main`，带 APK 签名校验安装固定版本 `gcompat=1.1.0-r4`（超时 20 秒）并再次验证；只读检查仅上报 `engine_dependency_missing`。已安装的系统兼容包在回滚或卸载引擎时不自动移除。
+- 发布前及启动、应用配置、检查时执行 `<binary> version`（Realm 使用 `--version`），在 20 秒内核对实际版本。执行返回 `ENOENT` 时读取 ELF 的 `PT_INTERP`，确认加载器缺失则上报 `engine_dependency_missing`。引擎安装和升级均不调用系统包管理器。
 
 ## 4. 配置渲染、分流与预检
 
@@ -83,7 +83,7 @@ SOCKS5 与 HTTP 入口分别要求协商 `engine.inbound.socks5.v1` 和 `engine.
 
 ## 5. 只读检查、诊断与线路探测
 
-- **任务阶段诊断**。写入 `engine-tasks.json` 的引擎任务会更新执行阶段（`prepare`、`verify_binary`、`install_dependencies`、`download`、`checksum`、`extract`、`install_binary`、`install_service`、`backup`、`validate`、`preflight`、`apply_config`、`start`、`stop`、`enable`、`disable`、`inspect`、`health`、`rollback`、`persist_state`）。任务失败时返回脱敏诊断（阶段、分类原因、可选 HTTP 状态码或退出码）。若进程在任务中途异常中断，重投时直接返回 `engine_result_unknown`（`interrupted: true`）并拒绝重复执行副作用。
+- **任务阶段诊断**。写入 `engine-tasks.json` 的引擎任务会更新执行阶段（`prepare`、`verify_binary`、`download`、`checksum`、`extract`、`install_binary`、`install_service`、`backup`、`validate`、`preflight`、`apply_config`、`start`、`stop`、`enable`、`disable`、`inspect`、`health`、`rollback`、`persist_state`）。任务失败时返回脱敏诊断（阶段、分类原因、可选 HTTP 状态码或退出码）。若进程在任务中途异常中断，重投时直接返回 `engine_result_unknown`（`interrupted: true`）并拒绝重复执行副作用。
 - **关闭 sing-box 共享开户与按用户计量**。Agent 在发布配置前核对授权账本和待结算尾量，并清理空的计量表。收到 `engine_meter_counters_remaining` 时，节点保留现有配置和修订。可在节点执行 `nft list table inet viorka_singbox_meter` 核对遗留计数器，核对历史用量并处理残留后，在 Panel 使用「重试同步」确认关闭。
 - **读取生效配置（`include_config=true`）**要求文件权限为 `0600`，总大小不超过 32 KiB（JSON 编码上限 48 KiB），且与最后成功渲染结果字节一致。配置了个人凭据入口的引擎会为原生配置读取返回 `engine_config_unavailable`，常规检查仍可核对状态。
 - **Realm TCP 线路检查（`engine.relay.probe.v1`）**：在 `engine.inspect` 中携带 `relay_probe` 与 `applied_revision`，仅当受管 Realm 运行中、TCP 规则启用且本地修订匹配时，从本地 `state.json` 读取规则监听和目标地址执行限时 3 秒 TCP 拨号并分别回报结果（`passed`/`timeout`/`dns`/`refused`/`unreachable`），不接受请求中注入任意探测地址。

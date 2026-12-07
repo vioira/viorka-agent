@@ -406,6 +406,9 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 	}
 	if managedEnabled {
 		capabilities = append(capabilities, v1.EngineCapability, v1.EngineEndpointsCapability, v1.EngineRecoveryCapability)
+		if managed.HostEnginePlatform().Musl {
+			capabilities = append(capabilities, v1.EngineMuslCapability)
+		}
 		if c.cfg.Engine != "" {
 			capabilities = append(capabilities, "engine.profile."+c.cfg.Engine+".v1")
 		}

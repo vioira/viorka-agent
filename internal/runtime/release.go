@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"runtime"
 	"time"
 
@@ -17,21 +19,65 @@ var officialReleases = &http.Client{
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
+// HostEnginePlatform is used both by system.hello and by local release resolution.
+func HostEnginePlatform() v1.EnginePlatform {
+	return detectEnginePlatform("/", runtime.GOARCH)
+}
+
+func detectEnginePlatform(root, arch string) v1.EnginePlatform {
+	platform := v1.EnginePlatform{Arch: arch}
+	var musl string
+	switch arch {
+	case "arm64":
+		musl = "/lib/ld-musl-aarch64.so.1"
+	case "amd64":
+		musl = "/lib/ld-musl-x86_64.so.1"
+	default:
+		return platform
+	}
+	info, err := os.Stat(filepath.Join(root, musl))
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
+		return platform
+	}
+	// A glibc system can have musl installed, and gcompat provides a glibc
+	// loader on musl. The distro shell identifies the native libc in both cases.
+	// With a static or absent shell, prefer the available musl loader.
+	loader, _ := elfInterpreter(filepath.Join(root, "bin/sh"))
+	platform.Musl = loader == "" || filepath.Base(loader) == filepath.Base(musl)
+	return platform
+}
+
 // resolveRelease accepts only structured versions. A cached Panel catalog can never
 // authorize a custom repository, archive, checksum, or prerelease on this node.
-func resolveRelease(ctx context.Context, client *http.Client, c v1.EngineCommand, arch string) (v1.EngineRelease, error) {
+func resolveRelease(ctx context.Context, client *http.Client, c v1.EngineCommand, platform v1.EnginePlatform) (v1.EngineRelease, error) {
 	var zero v1.EngineRelease
-	repo, asset, ok := v1.EngineReleaseAsset(c.Name, c.Version, arch)
-	if !ok {
-		return zero, errors.New("engine_unsupported")
+	platforms := []v1.EnginePlatform{platform}
+	if platform.UsesMuslAsset(c.Name) {
+		// A task queued before the Panel learned the node's libc can pin the
+		// default asset. Only its exact official digest authorizes that archive.
+		platforms = append(platforms, v1.EnginePlatform{Arch: platform.Arch})
 	}
-	if seed, ok := v1.EngineReleaseFor(c.Name, c.Version, arch); ok {
-		if c.ReleaseSHA256 != seed.SHA256 {
-			return zero, errors.New("engine_checksum")
+	var repo string
+	type releaseAsset struct {
+		name string
+		musl bool
+	}
+	var assets []releaseAsset
+	for _, candidate := range platforms {
+		source, asset, ok := candidate.ReleaseAsset(c.Name, c.Version)
+		if !ok {
+			return zero, errors.New("engine_unsupported")
 		}
-		return seed, nil
+		if seed, ok := candidate.ReleaseFor(c.Name, c.Version); ok {
+			if c.ReleaseSHA256 == seed.SHA256 {
+				return seed, nil
+			}
+			continue
+		}
+		repo = source
+		assets = append(assets, releaseAsset{name: asset, musl: candidate.UsesMuslAsset(c.Name)})
 	}
-	if !v1.ValidEngineReleaseDigest(c.ReleaseSHA256) {
+	if len(assets) == 0 || !v1.ValidEngineReleaseDigest(c.ReleaseSHA256) {
 		return zero, errors.New("engine_checksum")
 	}
 	tag := "v" + c.Version
@@ -65,20 +111,24 @@ func resolveRelease(ctx context.Context, client *http.Client, c v1.EngineCommand
 	if json.Unmarshal(b, &release) != nil || release.Tag != tag || release.Draft || release.Prerelease {
 		return zero, errors.New("engine_unsupported")
 	}
-	url := "https://github.com/" + repo + "/releases/download/" + tag + "/" + asset
-	for _, a := range release.Assets {
-		if a.Name == asset && a.URL == url {
-			if a.Digest != "sha256:"+c.ReleaseSHA256 {
-				return zero, errors.New("engine_checksum")
+	failure := "engine_unsupported"
+	for _, asset := range assets {
+		url := "https://github.com/" + repo + "/releases/download/" + tag + "/" + asset.name
+		for _, a := range release.Assets {
+			if a.Name != asset.name || a.URL != url {
+				continue
 			}
-			return v1.EngineRelease{Name: c.Name, Version: c.Version, Arch: arch, URL: url, SHA256: c.ReleaseSHA256}, nil
+			if a.Digest == "sha256:"+c.ReleaseSHA256 {
+				return v1.EngineRelease{Name: c.Name, Version: c.Version, Arch: platform.Arch, Musl: asset.musl, URL: url, SHA256: c.ReleaseSHA256}, nil
+			}
+			failure = "engine_checksum"
 		}
 	}
-	return zero, errors.New("engine_unsupported")
+	return zero, errors.New(failure)
 }
 
 func (m *Managed) downloadRelease(ctx context.Context, c v1.EngineCommand, dir string) (string, error) {
-	release, err := resolveRelease(ctx, officialReleases, c, runtime.GOARCH)
+	release, err := resolveRelease(ctx, officialReleases, c, HostEnginePlatform())
 	if err != nil {
 		return "", err
 	}

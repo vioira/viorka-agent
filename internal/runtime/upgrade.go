@@ -48,7 +48,7 @@ func (m *Managed) upgrade(ctx context.Context, dir string, old managedState, c v
 		return fail(err.Error())
 	}
 	defer os.Remove(binary)
-	if code := m.verifyBinary(ctx, binary, c, true); code != "" {
+	if code := m.verifyBinary(ctx, binary, c); code != "" {
 		return fail(code)
 	}
 
