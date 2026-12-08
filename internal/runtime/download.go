@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/vioira/viorka-agent/internal/network"
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
@@ -27,10 +28,10 @@ const maxBinary = 256 << 20
 // Download stages a verified executable in the private engine directory.
 // The caller owns the returned path and must publish or remove it.
 func Download(ctx context.Context, r v1.EngineRelease, dir string) (string, error) {
-	return downloadLogged(ctx, r, dir, slog.New(slog.DiscardHandler))
+	return downloadLogged(ctx, r, dir, "", slog.New(slog.DiscardHandler))
 }
 
-func downloadLogged(ctx context.Context, r v1.EngineRelease, dir string, logger *slog.Logger) (binary string, resultErr error) {
+func downloadLogged(ctx context.Context, r v1.EngineRelease, dir, proxy string, logger *slog.Logger) (binary string, resultErr error) {
 	if err := checkpoint(ctx, "download"); err != nil {
 		return "", err
 	}
@@ -50,12 +51,23 @@ func downloadLogged(ctx context.Context, r v1.EngineRelease, dir string, logger 
 	}()
 
 	client := &http.Client{Timeout: 5 * time.Minute, CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		if len(via) > 5 || req.URL.Scheme != "https" || (req.URL.Hostname() != "github.com" && req.URL.Hostname() != "release-assets.githubusercontent.com" && req.URL.Hostname() != "objects.githubusercontent.com") {
+		if len(via) > 5 || req.URL.Scheme != "https" || req.URL.User != nil || (req.URL.Host != "github.com" && req.URL.Host != "release-assets.githubusercontent.com" && req.URL.Host != "objects.githubusercontent.com") {
 			return errors.New("untrusted redirect")
 		}
 		return nil
 	}}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.URL, nil)
+	assetURL := r.URL
+	if proxy != "" {
+		if !v1.ValidUpdateProxy(proxy) {
+			return "", errors.New("engine_download_failed")
+		}
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		defer transport.CloseIdleConnections()
+		client.Transport = transport
+		client.CheckRedirect = network.ReleaseProxyTransport(transport, network.NewDNS(nil), proxy, client.CheckRedirect)
+		assetURL = proxy + "/" + assetURL
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, assetURL, nil)
 	if err != nil {
 		return "", err
 	}

@@ -37,7 +37,7 @@ func TestManagedInstallApplyAndManualStop(t *testing.T) {
 	m.units = units
 	m.supported = func() bool { return true }
 	m.detectExternal = func(string) bool { return false }
-	m.download = func(_ context.Context, _ v1.EngineRelease, dir string) (string, error) {
+	m.download = func(_ context.Context, _ v1.EngineRelease, dir string, _ string) (string, error) {
 		return stageBinaryFixture(dir, []byte("test executable fixture"))
 	}
 	var listener net.Listener

@@ -538,7 +538,8 @@
             "properties": {
               "engine": {
                 "properties": {
-                  "release_sha256": false
+                  "release_sha256": false,
+                  "release_proxy": false
                 }
               }
             }
@@ -2561,6 +2562,11 @@
         },
         "singbox_users": {
           "$ref": "#/$defs/EngineSingboxUserBatch"
+        },
+        "release_proxy": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "Negotiated HTTPS download prefix for the verified engine archive."
         },
         "release_sha256": {
           "type": "string",

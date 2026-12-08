@@ -379,7 +379,7 @@ func TestSingboxManagedBatchLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.download = func(_ context.Context, _ v1.EngineRelease, dir string) (string, error) {
+	m.download = func(_ context.Context, _ v1.EngineRelease, dir string, _ string) (string, error) {
 		return stageBinaryFixture(dir, native)
 	}
 	m.checkVersion = func(ctx context.Context, path string, c v1.EngineCommand) error {

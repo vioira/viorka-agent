@@ -141,7 +141,7 @@ func TestContainerEngineLifecycle(t *testing.T) {
 			if _, err := os.Lstat(dir); !os.IsNotExist(err) {
 				t.Fatal("expected fresh engine directory")
 			}
-			m.download = func(ctx context.Context, _ v1.EngineRelease, dir string) (string, error) {
+			m.download = func(ctx context.Context, _ v1.EngineRelease, dir string, _ string) (string, error) {
 				path := filepath.Join(dir, "fixture-binary")
 				return path, copyEngineBinary(ctx, path, source)
 			}

@@ -17,7 +17,7 @@ Agent 在受支持的 Linux 节点上通过 `internal/runtime`（`Managed` 实�
 
 ### 可安装版本
 
-Agent 检测到 musl 时通过 `system.hello` 上报 `engine.release.musl.v1`。Panel 按节点的架构、libc 和支持的版本范围选择正式版，任务提交时锁定具体版本和安装包 SHA-256。双方内置最低支持版本的官方安装包信息。其他版本由 Agent 独立向固定的 GitHub 官方仓库查询该标签，核对正式发布状态、对应构建的文件名、下载地址和摘要。旧 Panel 和已创建的任务仍使用原任务锁定的包。
+Agent 检测到 musl 时通过 `system.hello` 上报 `engine.release.musl.v1`。Panel 按节点的架构、libc 和支持的版本范围选择正式版，任务提交时锁定具体版本和安装包 SHA-256。双方内置最低支持版本的官方安装包信息。其他版本由 Agent 独立向固定的 GitHub 官方仓库查询该标签，核对正式发布状态、对应构建的文件名、下载地址和摘要。Agent 声明 `engine.download.proxy.v1` 后，Panel 可以在安装和升级任务中固定节点的 HTTPS 下载代理前缀。代理仅用于安装包下载，官方元数据和摘要仍独立核对。
 
 | 引擎 | 可安装版本 | 平台与归档 | 服务目录与服务名 |
 | --- | --- | --- | --- |
@@ -47,7 +47,7 @@ Agent 检测到 musl 时通过 `system.hello` 上报 `engine.release.musl.v1`。
 
 ## 3. 流式下载与二进制校验
 
-- **下载约束**：HTTPS 直连，最多 5 次重定向且仅允许跳转到 `github.com`、`release-assets.githubusercontent.com`、`objects.githubusercontent.com`，超时 5 分钟；归档上限 128 MiB，解压二进制上限 256 MiB，最多 1024 个归档成员。
+- **下载约束**：默认 HTTPS 直连，最多 5 次重定向且仅允许跳转到 `github.com`、`release-assets.githubusercontent.com`、`objects.githubusercontent.com`，超时 5 分钟；使用代理时还允许前三次重定向至同一个代理来源，每次连接均解析并校验公网 IP。归档上限 128 MiB，解压二进制上限 256 MiB，最多 1024 个归档成员。
 - **低内存流式落盘**：归档直接暂存于目标引擎私有目录 `.archive-*` 并同步计算 SHA-256，校验通过后以 32 KiB 固定缓冲区解压至 `.binary-*`，核验 ELF 魔数与 `0700` 权限后原子替换，避免占用 `/tmp`（常见 tmpfs）。
 - 发布前及启动、应用配置、检查时执行 `<binary> version`（Realm 使用 `--version`），在 20 秒内核对实际版本。执行返回 `ENOENT` 时读取 ELF 的 `PT_INTERP`，确认加载器缺失则上报 `engine_dependency_missing`。引擎安装和升级均不调用系统包管理器。
 

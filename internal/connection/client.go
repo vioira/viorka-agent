@@ -405,7 +405,7 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		capabilities = append(capabilities, v1.RealmUDPCapability)
 	}
 	if managedEnabled {
-		capabilities = append(capabilities, v1.EngineCapability, v1.EngineEndpointsCapability, v1.EngineRecoveryCapability)
+		capabilities = append(capabilities, v1.EngineCapability, v1.EngineDownloadProxyCapability, v1.EngineEndpointsCapability, v1.EngineRecoveryCapability)
 		if managed.HostEnginePlatform().Musl {
 			capabilities = append(capabilities, v1.EngineMuslCapability)
 		}

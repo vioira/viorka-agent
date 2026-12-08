@@ -6,8 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
-	"net/netip"
-	"net/url"
+
 	"os"
 	"os/exec"
 	"strconv"
@@ -32,7 +31,7 @@ func SupportsDelivery(ctx context.Context) bool {
 }
 
 var errUpdateRedirect = errors.New("untrusted release redirect")
-var errUpdateAddress = errors.New("update proxy must resolve to public addresses")
+var errUpdateAddress = network.ErrProxyAddress
 var errAssetTooLarge = errors.New("release asset too large")
 
 type assetHTTPError int
@@ -72,45 +71,7 @@ func downloadFailure(stage string, err error) *v1.UpdateDiagnostic {
 // Resolve once per dial and connect to a validated IP, including redirects.
 // TLS still verifies the hostname from the original request.
 func proxyTransport(transport *http.Transport, dns *network.DNS, prefix string) func(*http.Request, []*http.Request) error {
-	transport.Proxy = nil
-	transport.DialContext = func(ctx context.Context, networkName, address string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(address)
-		if err != nil {
-			return nil, err
-		}
-		ips, err := dns.LookupIPAddr(ctx, host)
-		if err != nil {
-			return nil, err
-		}
-		if len(ips) == 0 {
-			return nil, errUpdateAddress
-		}
-		for _, item := range ips {
-			ip, ok := netip.AddrFromSlice(item.IP)
-			if !ok || item.Zone != "" || !v1.PublicProbeIP(ip) {
-				return nil, errUpdateAddress
-			}
-		}
-		dialer := net.Dialer{Timeout: 10 * time.Second}
-		for _, item := range ips {
-			var conn net.Conn
-			conn, err = dialer.DialContext(ctx, networkName, net.JoinHostPort(item.IP.String(), port))
-			if err == nil {
-				return conn, nil
-			}
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-		}
-		return nil, err
-	}
-	origin, _ := url.Parse(prefix)
-	return func(req *http.Request, via []*http.Request) error {
-		if len(via) <= 3 && req.URL.Scheme == "https" && req.URL.User == nil && req.URL.Host == origin.Host {
-			return nil
-		}
-		return releaseRedirect(req, via)
-	}
+	return network.ReleaseProxyTransport(transport, dns, prefix, releaseRedirect)
 }
 
 type preparationFailure struct{ detail *v1.UpdateDiagnostic }

@@ -214,14 +214,14 @@ func TestUpgradeSingbox(t *testing.T) {
 		t.Fatalf("inspected requested version instead of installed: %+v, %v", r, err)
 	}
 	c = mockSingboxUpgradeRelease(t, c)
-	m.download = func(_ context.Context, _ v1.EngineRelease, dir string) (string, error) {
+	m.download = func(_ context.Context, _ v1.EngineRelease, dir string, _ string) (string, error) {
 		return stageBinaryFixture(dir, oldBinary)
 	}
 	r, err = m.Execute(t.Context(), "id", "engine.upgrade", c)
 	if err != nil || r.ErrorCode != "engine_binary_unusable" {
 		t.Fatalf("accepted mislabeled binary %+v, %v", r, err)
 	}
-	m.download = func(_ context.Context, _ v1.EngineRelease, dir string) (string, error) {
+	m.download = func(_ context.Context, _ v1.EngineRelease, dir string, _ string) (string, error) {
 		return stageBinaryFixture(dir, []byte("#!/bin/sh\necho 'sing-box version 1.14.6'\n"))
 	}
 	inactive := m.run
@@ -329,7 +329,7 @@ func TestUpgradeStoppedSingboxPreservesSharedUsers(t *testing.T) {
 	}
 	upgrade := mockSingboxUpgradeRelease(t, v1.EngineCommand{Name: "sing-box", Version: "1.14.6", Revision: command.Revision + 1, RunIntent: "stopped"})
 	newBinary := []byte("#!/bin/sh\necho 'sing-box version " + upgrade.Version + "'\n")
-	m.download = func(_ context.Context, _ v1.EngineRelease, dir string) (string, error) {
+	m.download = func(_ context.Context, _ v1.EngineRelease, dir string, _ string) (string, error) {
 		return stageBinaryFixture(dir, newBinary)
 	}
 	assertState := func(revision uint64, version string, binary []byte) {

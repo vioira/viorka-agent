@@ -132,7 +132,7 @@ func (m *Managed) downloadRelease(ctx context.Context, c v1.EngineCommand, dir s
 	if err != nil {
 		return "", err
 	}
-	path, err := m.download(ctx, release, dir)
+	path, err := m.download(ctx, release, dir, c.ReleaseProxy)
 	if err != nil && err.Error() != "engine_checksum" {
 		return "", errors.New("engine_download_failed")
 	}

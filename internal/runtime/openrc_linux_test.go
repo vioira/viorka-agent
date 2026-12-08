@@ -47,7 +47,7 @@ func TestOpenRCNativeLifecycle(t *testing.T) {
 	t.Cleanup(func() { os.RemoveAll(m.root) })
 	m.detectExternal = func(string) bool { return false }
 	pidPath := filepath.Join(m.root, "engine.pid")
-	m.download = func(_ context.Context, release v1.EngineRelease, dir string) (string, error) {
+	m.download = func(_ context.Context, release v1.EngineRelease, dir string, _ string) (string, error) {
 		if !release.Musl || !strings.HasSuffix(release.URL, "-musl.tar.gz") {
 			t.Fatalf("Alpine install selected %s", release.URL)
 		}

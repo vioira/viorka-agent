@@ -49,12 +49,12 @@ type Managed struct {
 	run            func(context.Context, string, ...string) error
 	checkVersion   func(context.Context, string, v1.EngineCommand) error
 	readSupervisor func(context.Context, io.Writer, string, ...string) error
-	download       func(context.Context, v1.EngineRelease, string) (string, error)
+	download       func(context.Context, v1.EngineRelease, string, string) (string, error)
 	dropUserMeter  func(context.Context) error
 }
 
 func NewManaged(loggers ...*slog.Logger) *Managed {
-	m := &Managed{checkVersion: checkBinaryVersion, hostRoot: "/", root: managedRoot, units: unitRoot, run: runControlled, download: Download, readSupervisor: runControlledOutput, supported: Supported, dropUserMeter: dropSingboxMeter}
+	m := &Managed{checkVersion: checkBinaryVersion, hostRoot: "/", root: managedRoot, units: unitRoot, run: runControlled, readSupervisor: runControlledOutput, supported: Supported, dropUserMeter: dropSingboxMeter}
 	manager := serviceManager("/")
 	m.openrc = manager == "openrc"
 	m.container = manager == "container"
@@ -70,8 +70,8 @@ func NewManaged(loggers ...*slog.Logger) *Managed {
 		m.logger = loggers[0]
 	}
 	m.run = m.runLogged
-	m.download = func(ctx context.Context, release v1.EngineRelease, dir string) (string, error) {
-		return downloadLogged(ctx, release, dir, m.logger)
+	m.download = func(ctx context.Context, release v1.EngineRelease, dir string, proxy string) (string, error) {
+		return downloadLogged(ctx, release, dir, proxy, m.logger)
 	}
 	m.detectExternal = m.external
 	return m
@@ -531,6 +531,7 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			return fail("engine_io_failed")
 		}
 		c.ReleaseSHA256 = ""
+		c.ReleaseProxy = ""
 		if err = m.save(ctx, c.Name, managedState{EngineID: id, Command: c, Installed: true}); err != nil {
 			reportFailure(ctx, err)
 			return fail("engine_io_failed")

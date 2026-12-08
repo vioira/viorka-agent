@@ -261,12 +261,17 @@ func (c EngineCommand) InspectInstalledRevision(operation string) bool {
 	return operation == "engine.inspect" && !c.IncludeConfig && !c.RecoveryCheck && c.RelayProbe == nil
 }
 
+const EngineDownloadProxyCapability = "engine.download.proxy.v1"
+
 func (c EngineCommand) Validate(operation string) error {
 	bad := errors.New("invalid engine command")
 	if !EngineVersionSupported(c.Name, c.Version) {
 		return bad
 	}
 	download := operation == "engine.install" || operation == "engine.upgrade"
+	if c.ReleaseProxy != "" && (!download || !ValidUpdateProxy(c.ReleaseProxy)) {
+		return bad
+	}
 	if download && !ValidEngineReleaseDigest(c.ReleaseSHA256) || !download && c.ReleaseSHA256 != "" {
 		return bad
 	}

@@ -340,7 +340,7 @@ func TestInstallUnusableBinaryDoesNotPublish(t *testing.T) {
 	m.units = t.TempDir()
 	m.supported = func() bool { return true }
 	m.detectExternal = func(string) bool { return false }
-	m.download = func(_ context.Context, _ v1.EngineRelease, dir string) (string, error) {
+	m.download = func(_ context.Context, _ v1.EngineRelease, dir string, _ string) (string, error) {
 		return stageBinaryFixture(dir, []byte("unusable"))
 	}
 	m.run = func(context.Context, string, ...string) error { return os.ErrPermission }
