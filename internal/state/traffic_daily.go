@@ -1,6 +1,7 @@
 package state
 
 import (
+	"context"
 	"fmt"
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 	"math"
@@ -30,11 +31,15 @@ func trafficDelta(previous *TrafficSnapshot, boot, filter string, interfaces []T
 	if previous == nil {
 		return 0, 0, 0
 	}
+	var quality uint64
 	if previous.FilterRevision != filter {
-		return 0, 0, v1.DailyTrafficMixedFilter
+		quality |= v1.DailyTrafficMixedFilter
 	}
 	if previous.BootID != boot {
-		return 0, 0, 0
+		quality |= v1.DailyTrafficPartial
+	}
+	if quality != 0 {
+		return 0, 0, quality
 	}
 	old := map[string]TrafficInterface{}
 	for _, i := range previous.Interfaces {
@@ -111,9 +116,17 @@ func (l *TrafficLedger) observeDaily(next *TrafficSnapshot, previous *TrafficSna
 		if partRX > math.MaxInt64-oldRX || partTX > math.MaxInt64-oldTX || d.Revision == math.MaxInt64 {
 			return fmt.Errorf("daily traffic counter overflow")
 		}
-		d.RXBytes = strconv.FormatUint(oldRX+partRX, 10)
-		d.TXBytes = strconv.FormatUint(oldTX+partTX, 10)
-		d.SampledAt = until
+		// A restored Panel snapshot can already cover part of this interval.
+		// Only add bytes when both local counter readings follow that snapshot.
+		if from.Before(d.SampledAt) {
+			d.Quality |= v1.DailyTrafficPartial
+		} else {
+			d.RXBytes = strconv.FormatUint(oldRX+partRX, 10)
+			d.TXBytes = strconv.FormatUint(oldTX+partTX, 10)
+		}
+		if until.After(d.SampledAt) {
+			d.SampledAt = until
+		}
 		d.Revision = max(d.Revision+1, sampleRevision)
 		d.Quality |= quality
 		rx -= partRX
@@ -145,12 +158,34 @@ func (l *TrafficLedger) PendingDaily() ([]*v1.TelemetryDailyTraffic, error) {
 	if l.snapshot == nil {
 		return nil, nil
 	}
-	records := l.snapshot.Daily
+	return selectDaily(l.snapshot.Daily, l.snapshot.SampledAt), nil
+}
+
+// Reports for reconciliation are offered only after the bytes, interface
+// baseline and exact outbound records have survived the same checkpoint.
+func (l *TrafficLedger) PendingDailyReport() ([]*v1.TelemetryDailyTraffic, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.blocked != nil {
+		return nil, l.blocked
+	}
+	if l.writeBlocked != nil {
+		return nil, l.writeBlocked
+	}
+	l.reportEnabled = true
+	return selectDaily(l.report, time.Now()), nil
+}
+
+func selectDaily(records []*v1.TelemetryDailyTraffic, at time.Time) []*v1.TelemetryDailyTraffic {
+	cutoff := at.AddDate(0, 0, -366)
+	for len(records) > 0 && records[0].DayEnd.Before(cutoff) {
+		records = records[1:]
+	}
 	if len(records) <= 16 {
-		return cloneDaily(records), nil
+		return cloneDaily(records)
 	}
 	out := cloneDaily(records[:15])
-	return append(out, cloneDaily(records[len(records)-1:])...), nil
+	return append(out, cloneDaily(records[len(records)-1:])...)
 }
 
 // AcknowledgeDaily only removes ended records with the exact acknowledged version.
@@ -175,4 +210,134 @@ func (l *TrafficLedger) AcknowledgeDaily(acks []*v1.TelemetryDailyTrafficAck) {
 	})
 	l.snapshot = &next
 	l.dirty = true
+}
+
+// ReconcileDaily consumes the last durable report. Keeping it in traffic.dat
+// makes a lost receipt replay the same baseline, even after a restart.
+func (l *TrafficLedger) ReconcileDaily(ctx context.Context, sent []*v1.TelemetryDailyTraffic, acks []*v1.TelemetryDailyTrafficAck) error {
+	if len(sent) == 0 {
+		return nil
+	}
+	if err := l.acquireWriter(ctx); err != nil {
+		return err
+	}
+	defer l.releaseWriter()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.blocked != nil {
+		return l.blocked
+	}
+	if l.writeBlocked != nil {
+		return l.writeBlocked
+	}
+	if l.snapshot == nil || len(l.report) == 0 {
+		return nil
+	}
+	if len(acks) != len(sent) {
+		return v1.ErrTelemetryPayload
+	}
+	reports := make(map[int64]*v1.TelemetryDailyTraffic, len(l.report))
+	for _, d := range l.report {
+		reports[d.DayStart.UnixMilli()] = d
+	}
+	submitted := make(map[int64]*v1.TelemetryDailyTraffic, len(sent))
+	for _, d := range sent {
+		if d == nil {
+			return v1.ErrTelemetryPayload
+		}
+		pinned := reports[d.DayStart.UnixMilli()]
+		if pinned == nil || *pinned != *d {
+			// A previous receipt already settled this report.
+			return nil
+		}
+		submitted[d.DayStart.UnixMilli()] = d
+	}
+	results := make(map[int64]*v1.TelemetryDailyTrafficAck, len(acks))
+	for _, ack := range acks {
+		if ack == nil {
+			return v1.ErrTelemetryPayload
+		}
+		key := ack.DayStart.UnixMilli()
+		if results[key] != nil || !ack.Matches(submitted[key], true) {
+			return v1.ErrTelemetryPayload
+		}
+		results[key] = ack
+	}
+	next := cloneTraffic(*l.snapshot)
+	force := false
+	var settled []*v1.TelemetryDailyTraffic
+	keep := next.Daily[:0]
+	for i, d := range next.Daily {
+		key := d.DayStart.UnixMilli()
+		ack := results[key]
+		base := submitted[key]
+		if ack != nil && ack.Conflict == "" && d.DayEnd.Equal(base.DayEnd) {
+			closed := i < len(next.Daily)-1
+			if ack.Correction != nil {
+				if err := applyDailyCorrection(d, base, ack.Correction); err != nil {
+					return err
+				}
+				force = true
+				if closed && *d == *ack.Correction {
+					settled = append(settled, d)
+					continue
+				}
+			} else if closed && d.Revision == ack.Revision {
+				continue
+			}
+		}
+		keep = append(keep, d)
+	}
+	clear(next.Daily[len(keep):])
+	next.Daily = keep
+	if len(settled) > 0 {
+		next.LastSettledDaily = settled
+	}
+	l.snapshot, l.report, l.dirty = &next, nil, true
+	if force {
+		return l.saveLocked(ctx, time.Now(), true)
+	}
+	return nil
+}
+
+// A correction covers the sent snapshot. Local observations collected in
+// flight retain their deltas and the latest interface baseline.
+func applyDailyCorrection(local, sent, canonical *v1.TelemetryDailyTraffic) error {
+	result := *canonical
+	result.Quality |= local.Quality
+	if local.SampledAt.After(result.SampledAt) {
+		result.SampledAt = local.SampledAt
+	}
+	overlaps := canonical.SampledAt.UnixMilli() > sent.SampledAt.UnixMilli()
+	if overlaps {
+		result.Quality |= v1.DailyTrafficPartial
+	}
+	merge := func(current, base, target string) (string, error) {
+		observed, _ := v1.TrafficBytes(current)
+		reported, _ := v1.TrafficBytes(base)
+		corrected, _ := v1.TrafficBytes(target)
+		if overlaps {
+			return strconv.FormatUint(max(observed, corrected), 10), nil
+		}
+		if observed < reported || observed-reported > math.MaxInt64-corrected {
+			return "", fmt.Errorf("daily traffic correction outside counter range")
+		}
+		return strconv.FormatUint(corrected+(observed-reported), 10), nil
+	}
+	var err error
+	if result.RXBytes, err = merge(local.RXBytes, sent.RXBytes, canonical.RXBytes); err != nil {
+		return err
+	}
+	if result.TXBytes, err = merge(local.TXBytes, sent.TXBytes, canonical.TXBytes); err != nil {
+		return err
+	}
+	if result != *canonical {
+		if canonical.Revision == math.MaxInt64 {
+			return fmt.Errorf("daily traffic correction revision exhausted")
+		}
+		result.Revision++
+	}
+	result.Revision = max(local.Revision, result.Revision)
+	*local = result
+	return nil
 }

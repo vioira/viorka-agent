@@ -36,6 +36,8 @@ type TrafficSnapshot struct {
 	SampledAt         time.Time                        `json:"sampled_at"`
 	SavedAt           time.Time                        `json:"saved_at"`
 	Quality           []string                         `json:"quality"`
+	DailyReport       []*v1.TelemetryDailyTraffic      `json:"daily_report,omitempty"`
+	LastSettledDaily  []*v1.TelemetryDailyTraffic      `json:"last_settled_daily,omitempty"`
 }
 
 // TrafficLedger owns only month accounting, not instantaneous rate baselines.
@@ -55,6 +57,8 @@ type TrafficLedger struct {
 	blocked       error
 	writeBlocked  error // protects an unsafe or externally replaced file
 	persistFailed bool
+	reportEnabled bool
+	report        []*v1.TelemetryDailyTraffic // immutable until its receipt is consumed
 }
 
 func NewTrafficLedger(panel, node string) (*TrafficLedger, error) {
@@ -121,12 +125,14 @@ func validateTrafficSnapshot(s TrafficSnapshot, panel, node string) error {
 	if s.FormatVersion != 1 || s.PanelURL != panel || s.NodeID != node || s.SampledAt.IsZero() || s.SavedAt.IsZero() || s.SavedAt.Before(s.SampledAt) || !validTrafficPeriod(s) || !validTrafficBoot(s.BootID) || !validTrafficHex(s.FilterRevision, 64) || s.RX > math.MaxInt64 || s.TX > math.MaxInt64 {
 		return fmt.Errorf("invalid traffic snapshot identity")
 	}
-	if len(s.Daily) > maxDailyRecords {
+	if len(s.Daily) > maxDailyRecords || len(s.DailyReport) > 16 || len(s.LastSettledDaily) > 16 {
 		return fmt.Errorf("daily traffic capacity exceeded")
 	}
-	for i, d := range s.Daily {
-		if d == nil || d.Validate() != nil || (i > 0 && d.DayStart.Before(s.Daily[i-1].DayEnd)) {
-			return fmt.Errorf("invalid daily traffic snapshot")
+	for _, records := range [][]*v1.TelemetryDailyTraffic{s.Daily, s.DailyReport, s.LastSettledDaily} {
+		for i, d := range records {
+			if d == nil || d.Validate() != nil || i > 0 && d.DayStart.Before(records[i-1].DayEnd) {
+				return fmt.Errorf("invalid daily traffic snapshot")
+			}
 		}
 	}
 	if len(s.Calibrations) > 64 || len(s.CalibrationBefore) != len(s.Calibrations) {
@@ -157,6 +163,8 @@ func validateTrafficSnapshot(s TrafficSnapshot, panel, node string) error {
 }
 func cloneTraffic(s TrafficSnapshot) TrafficSnapshot {
 	s.Daily = cloneDaily(s.Daily)
+	s.DailyReport = cloneDaily(s.DailyReport)
+	s.LastSettledDaily = cloneDaily(s.LastSettledDaily)
 	if s.Cycle != nil {
 		v := *s.Cycle
 		s.Cycle = &v
@@ -190,6 +198,12 @@ func (l *TrafficLedger) Restore(s TrafficSnapshot) error {
 		return fmt.Errorf("traffic restore requires a fresh ledger")
 	}
 	copy := cloneTraffic(s)
+	l.reportEnabled = len(copy.DailyReport) > 0
+	l.report = copy.DailyReport
+	if len(l.report) == 0 {
+		// Pre-reconciliation checkpoints already contain a durable send baseline.
+		l.report = selectDaily(copy.Daily, copy.SampledAt)
+	}
 	l.snapshot = &copy
 	return nil
 }
@@ -228,6 +242,7 @@ func (l *TrafficLedger) Observe(at time.Time, boot, filter string, interfaces []
 	}
 	previous := l.snapshot
 	if previous != nil {
+		next.LastSettledDaily = previous.LastSettledDaily
 		if !at.After(previous.SampledAt) {
 			return l.unknown(at, filter), fmt.Errorf("traffic observation time did not advance")
 		}

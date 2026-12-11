@@ -77,8 +77,12 @@ func (c *Client) telemetryTransport(node, run string, delivery func() telemetryF
 				return &telemetryUploadError{Code: "network_error"}
 			}
 		}
-		if !flight.historical() && c.dailyTrafficSupported.Load() && c.dailyPending != nil {
-			daily, err := c.dailyPending()
+		if !flight.historical() && c.dailyTrafficSupported.Load() && c.dailyLedger != nil {
+			pending := c.dailyLedger.PendingDaily
+			if c.dailyReconcileSupported.Load() {
+				pending = c.dailyLedger.PendingDailyReport
+			}
+			daily, err := pending()
 			if err == nil {
 				c.dailyReadFailed = false
 				flight = &telemetryFlight{samples: flight.samples, daily: daily}
@@ -112,6 +116,8 @@ func (c *Client) telemetryTransport(node, run string, delivery func() telemetryF
 				}
 				return err
 			}
+			// One successful frame has already delivered these day records.
+			flight.daily = nil
 			request.send.flight.acknowledged = next
 			offset = next
 		}

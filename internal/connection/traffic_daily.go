@@ -2,7 +2,7 @@ package connection
 
 import v1 "github.com/vioira/viorka-agent/protocol/v1"
 
-func validDailyAcks(acks []*v1.TelemetryDailyTrafficAck, records []*v1.TelemetryDailyTraffic) bool {
+func validDailyAcks(acks []*v1.TelemetryDailyTrafficAck, records []*v1.TelemetryDailyTraffic, reconcile bool) bool {
 	if len(acks) != len(records) {
 		return false
 	}
@@ -14,7 +14,7 @@ func validDailyAcks(acks []*v1.TelemetryDailyTrafficAck, records []*v1.Telemetry
 		seen[a.DayStart.UnixMilli()] = true
 		found := false
 		for _, d := range records {
-			if d.DayStart.Equal(a.DayStart) && d.Revision == a.Revision {
+			if a.Matches(d, reconcile) {
 				found = true
 				break
 			}

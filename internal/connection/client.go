@@ -52,38 +52,38 @@ type incomingMessage struct {
 }
 
 type Client struct {
-	engineWork             *engineWork
-	cpuCores               cpuCoreSample
-	activeOrigin           atomic.Pointer[string]
-	activeSocket           atomic.Pointer[websocket.Conn]
-	dailyReadFailed        bool // owned by the telemetry sender
-	userTrafficSupported   atomic.Bool
-	activitySupported      atomic.Bool
-	resourcesSupported     atomic.Bool
-	slowUptimeSupported    atomic.Bool
-	historyReplaySupported atomic.Bool
-	dailyTrafficSupported  atomic.Bool
-	dailyPending           func() ([]*v1.TelemetryDailyTraffic, error)
-	dailyAck               func([]*v1.TelemetryDailyTrafficAck)
-	icmpProbeSupported     atomic.Bool
-	tcpProbeSupported      atomic.Bool
-	trafficCalibrate       func(context.Context, string, v1.TrafficCalibration, time.Time) (*v1.TrafficCalibration, error)
-	lifecycleLogger        *slog.Logger
-	logger                 *slog.Logger
-	logLevel               *slog.LevelVar
-	telemetrySource        func() (telemetrySources, error)
-	telemetryEnabled       bool // local telemetry control
-	telemetry              *telemetryRunner
-	telemetryBridge        telemetryWSS
-	sessions               sessionCoordinator
-	cfg                    config.Local
-	http                   *http.Client
-	store                  *state.Store
-	inventory              func(context.Context, time.Duration) v1.NodeInventory
-	runCtx                 context.Context
-	assets                 *assetSampling
-	addresses              *collector.PublicIPs
-	probeBudget            *network.ProbeBudget
+	engineWork              *engineWork
+	cpuCores                cpuCoreSample
+	activeOrigin            atomic.Pointer[string]
+	activeSocket            atomic.Pointer[websocket.Conn]
+	dailyReadFailed         bool // owned by the telemetry sender
+	userTrafficSupported    atomic.Bool
+	activitySupported       atomic.Bool
+	resourcesSupported      atomic.Bool
+	slowUptimeSupported     atomic.Bool
+	historyReplaySupported  atomic.Bool
+	dailyTrafficSupported   atomic.Bool
+	dailyReconcileSupported atomic.Bool
+	dailyLedger             *state.TrafficLedger
+	icmpProbeSupported      atomic.Bool
+	tcpProbeSupported       atomic.Bool
+	trafficCalibrate        func(context.Context, string, v1.TrafficCalibration, time.Time) (*v1.TrafficCalibration, error)
+	lifecycleLogger         *slog.Logger
+	logger                  *slog.Logger
+	logLevel                *slog.LevelVar
+	telemetrySource         func() (telemetrySources, error)
+	telemetryEnabled        bool // local telemetry control
+	telemetry               *telemetryRunner
+	telemetryBridge         telemetryWSS
+	sessions                sessionCoordinator
+	cfg                     config.Local
+	http                    *http.Client
+	store                   *state.Store
+	inventory               func(context.Context, time.Duration) v1.NodeInventory
+	runCtx                  context.Context
+	assets                  *assetSampling
+	addresses               *collector.PublicIPs
+	probeBudget             *network.ProbeBudget
 }
 
 func New(cfg config.Local, s *state.Store) (*Client, error) {
@@ -429,7 +429,7 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		}
 	}
 	if c.telemetryEnabled {
-		capabilities = append(capabilities, v1.TrafficCapability, v1.DailyTrafficCapability)
+		capabilities = append(capabilities, v1.TrafficCapability, v1.DailyTrafficCapability, v1.DailyTrafficReconcileCapability)
 	}
 	if c.telemetryEnabled {
 		capabilities = append(capabilities, v1.TelemetryCapability, v1.TelemetryActivationCapability, v1.TelemetryWebSocketCapability, v1.TelemetryHistoryCapability, v1.SlowUptimeCapability, v1.TCPProbeCapability, v1.TCPProbeSettingsCapability, v1.ExpandedTCPProbeCapability, v1.ICMPProbeCapability)

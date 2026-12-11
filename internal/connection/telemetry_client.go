@@ -118,7 +118,7 @@ func (t *telemetryClientSession) handle(e v1.Envelope, send func(v1.Envelope) er
 			return true, fmt.Errorf("duplicate telemetry ready")
 		}
 		var ready v1.TelemetryReady
-		if v1.ValidateTelemetryJSON(e.Payload, "TelemetryReady", false) != nil || v1.DecodeTelemetry(e.Payload, &ready, false) != nil || ready.Resources && runtime.GOOS != "linux" || (ready.UserTraffic || ready.ServiceActivity) && !managed.Supported() || !ready.WebsocketOnly || ready.Settings == nil || ready.Settings.Validate() != nil {
+		if v1.ValidateTelemetryJSON(e.Payload, "TelemetryReady", false) != nil || v1.DecodeTelemetry(e.Payload, &ready, false) != nil || ready.DailyTrafficReconcile && !ready.DailyTraffic || ready.Resources && runtime.GOOS != "linux" || (ready.UserTraffic || ready.ServiceActivity) && !managed.Supported() || !ready.WebsocketOnly || ready.Settings == nil || ready.Settings.Validate() != nil {
 			return true, fmt.Errorf("invalid telemetry ready")
 		}
 		t.client.activitySupported.Store(ready.ServiceActivity)
@@ -127,6 +127,7 @@ func (t *telemetryClientSession) handle(e v1.Envelope, send func(v1.Envelope) er
 		t.client.slowUptimeSupported.Store(ready.SlowUptime)
 		t.client.historyReplaySupported.Store(ready.HistoryReplay)
 		t.client.dailyTrafficSupported.Store(ready.DailyTraffic)
+		t.client.dailyReconcileSupported.Store(ready.DailyTrafficReconcile)
 		if !validProbeNegotiation(ready.Settings, ready.IcmpProbe && ready.TcpProbe) || ready.IcmpProbe && !ready.TcpProbe {
 			return true, fmt.Errorf("ICMP probes not negotiated")
 		}
@@ -136,10 +137,19 @@ func (t *telemetryClientSession) handle(e v1.Envelope, send func(v1.Envelope) er
 		t.readyID = e.MessageID
 		t.awaitingActivation = ready.ActivationAck
 		t.port = t.client.telemetryBridge.attach()
-		t.port.dailyAck = func(acks []*v1.TelemetryDailyTrafficAck) {
-			if t.client.dailyAck != nil {
-				t.client.dailyAck(acks)
+		t.port.reconcile = ready.DailyTrafficReconcile
+		t.port.dailyAck = func(ctx context.Context, sent []*v1.TelemetryDailyTraffic, acks []*v1.TelemetryDailyTrafficAck) {
+			ledger := t.client.dailyLedger
+			if ledger == nil {
+				return
 			}
+			if ready.DailyTrafficReconcile {
+				if err := ledger.ReconcileDaily(ctx, sent, acks); err != nil {
+					t.client.log().Warn("日流量校准未持久化", "error", err)
+				}
+				return
+			}
+			ledger.AcknowledgeDaily(acks)
 		}
 		if t.client.telemetry != nil {
 			return true, t.enqueue(telemetryEvent{kind: "ready", correlation: e.MessageID, settings: *ready.Settings, credential: t.credential, serverGeneration: ready.SessionGeneration, awaitActivation: t.awaitingActivation})
@@ -212,8 +222,7 @@ func (t *telemetryClientSession) start(ready v1.TelemetryReady, send func(v1.Env
 	if result.State != "applied" {
 		return t.control(telemetryControl{generation: t.generation, correlation: t.readyID, settings: &result}, send)
 	}
-	c.dailyPending = sources.dailyPending
-	c.dailyAck = sources.dailyAck
+	c.dailyLedger = sources.dailyLedger
 	c.trafficCalibrate = sources.calibrate
 	var run [16]byte
 	if _, err = rand.Read(run[:]); err != nil {

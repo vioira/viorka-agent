@@ -23,8 +23,7 @@ type telemetryWorkResult struct {
 	err   error
 }
 type telemetrySources struct {
-	dailyPending       func() ([]*v1.TelemetryDailyTraffic, error)
-	dailyAck           func([]*v1.TelemetryDailyTrafficAck)
+	dailyLedger        *state.TrafficLedger
 	configureProbe     func(*v1.TelemetryTCPProbeSettings)
 	validate           func(v1.TelemetryTrafficSettings) error
 	configure          func(v1.TelemetryTrafficSettings) error
@@ -126,7 +125,7 @@ func newTelemetrySources(cfg config.Local, store *state.Store, id state.Identity
 			_, err := probes.Sample(ctx, at)
 			return err
 		},
-		dailyPending: ledger.PendingDaily, dailyAck: ledger.AcknowledgeDaily,
+		dailyLedger:  ledger,
 		trafficError: ledgerErr,
 		configure:    fast.ApplyTraffic,
 		validate:     fast.ValidateTraffic,

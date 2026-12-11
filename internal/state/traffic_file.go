@@ -146,11 +146,25 @@ func (l *TrafficLedger) saveLocked(ctx context.Context, at time.Time, force bool
 	work := &TrafficLedger{store: l.store, write: l.write, etag: l.etag, nextSave: l.nextSave, dirty: l.dirty, panel: l.panel, node: l.node, persistFailed: l.persistFailed}
 	if original != nil {
 		snapshot := cloneTraffic(*original)
+		snapshot.DailyReport = nil
+		if l.reportEnabled {
+			snapshot.DailyReport = selectDaily(l.report, at)
+			if len(snapshot.DailyReport) == 0 {
+				snapshot.DailyReport = selectDaily(snapshot.Daily, at)
+			}
+		}
 		work.snapshot = &snapshot
 	}
+	wasDirty := work.dirty
 	l.mu.Unlock()
 	err := work.saveSnapshot(ctx, at, force)
 	l.mu.Lock()
+	if err == nil && wasDirty && !work.dirty && work.snapshot != nil {
+		l.report = work.snapshot.DailyReport
+		if len(l.report) == 0 && !l.reportEnabled {
+			l.report = selectDaily(work.snapshot.Daily, at)
+		}
+	}
 	l.etag = work.etag
 	l.nextSave = work.nextSave
 	l.persistFailed = work.persistFailed

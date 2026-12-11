@@ -7,6 +7,7 @@ import (
 )
 
 const DailyTrafficCapability = "node.traffic.daily.v1"
+const DailyTrafficReconcileCapability = "node.traffic.daily.reconcile.v1"
 const (
 	DailyTrafficPartial uint64 = 1 << iota
 	DailyTrafficBoundaryEstimated
@@ -39,4 +40,23 @@ func ValidateDailyTraffic(records []*TelemetryDailyTraffic, now time.Time) error
 		seen[d.DayStart.UnixMilli()] = true
 	}
 	return nil
+}
+
+// Matches binds a per-day result to the immutable report carried by this frame.
+func (a *TelemetryDailyTrafficAck) Matches(d *TelemetryDailyTraffic, reconcile bool) bool {
+	if a == nil || d == nil || !a.DayStart.Equal(d.DayStart) || a.Revision != d.Revision {
+		return false
+	}
+	if a.Correction == nil {
+		return a.Conflict == "" || reconcile
+	}
+	c := a.Correction
+	if !reconcile || a.Conflict != "" || c.Validate() != nil || !c.DayStart.Equal(d.DayStart) || !c.DayEnd.Equal(d.DayEnd) || c.Revision < d.Revision || c.SampledAt.UnixMilli() < d.SampledAt.UnixMilli() || c.Quality&d.Quality != d.Quality {
+		return false
+	}
+	oldRX, _ := TrafficBytes(d.RXBytes)
+	oldTX, _ := TrafficBytes(d.TXBytes)
+	rx, _ := TrafficBytes(c.RXBytes)
+	tx, _ := TrafficBytes(c.TXBytes)
+	return rx >= oldRX && tx >= oldTX && (rx > oldRX || tx > oldTX)
 }

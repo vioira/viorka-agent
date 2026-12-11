@@ -15,6 +15,7 @@ type telemetryFrameRequest struct {
 	count  uint64
 	daily  []*v1.TelemetryDailyTraffic
 	result chan error
+	acks   []*v1.TelemetryDailyTrafficAck
 }
 
 // telemetryWSS switches immutable connection ports. A logical transmission
@@ -25,7 +26,8 @@ type telemetryWSS struct {
 	current *telemetryWSSPort
 }
 type telemetryWSSPort struct {
-	dailyAck  func([]*v1.TelemetryDailyTrafficAck)
+	reconcile bool
+	dailyAck  func(context.Context, []*v1.TelemetryDailyTraffic, []*v1.TelemetryDailyTrafficAck)
 	requests  chan *telemetryFrameRequest
 	done      chan struct{}
 	closeOnce sync.Once
@@ -73,6 +75,10 @@ func (p *telemetryWSSPort) deliver(ctx context.Context, raw []byte, id string, c
 	}
 	select {
 	case err := <-request.result:
+		// Durability work runs on the telemetry sender, off the management writer.
+		if err == nil && len(request.acks) > 0 && p.dailyAck != nil {
+			p.dailyAck(ctx, daily, request.acks)
+		}
 		return err
 	case <-p.done:
 		return &telemetryUploadError{Code: "network_error"}
@@ -131,10 +137,10 @@ func (p *telemetryWSSPort) receipt(e v1.Envelope) bool {
 		err = &telemetryUploadError{Code: receipt.ErrorCode}
 	}
 	if err == nil {
-		if !validDailyAcks(receipt.DailyTrafficAcks, pending.daily) {
+		if !validDailyAcks(receipt.DailyTrafficAcks, pending.daily, p.reconcile) {
 			err = &telemetryUploadError{Code: "invalid_response"}
-		} else if p.dailyAck != nil {
-			p.dailyAck(receipt.DailyTrafficAcks)
+		} else {
+			pending.acks = receipt.DailyTrafficAcks
 		}
 	}
 	pending.result <- err

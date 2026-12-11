@@ -154,3 +154,191 @@ func TestDailyReportsLatestObservationAcrossWriteFailureAndRestart(t *testing.T)
 		t.Fatal("restoring an older checkpoint reused a reported revision")
 	}
 }
+
+func TestDailyReconcileDurability(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	open := func() *TrafficLedger {
+		t.Helper()
+		l, err := OpenTrafficLedger(store, "https://panel.test", "ldc")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	l := open()
+	at := time.Now().UTC().Truncate(24 * time.Hour).Add(-12 * time.Hour)
+	boot := "11111111-1111-4111-8111-111111111111"
+	filter := strings.Repeat("a", 64)
+	observe := func(sec int, rx, tx uint64) {
+		t.Helper()
+		if _, err := l.Observe(at.Add(time.Duration(sec)*time.Second), boot, filter, trafficTestInterface(rx, tx)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report := func() []*v1.TelemetryDailyTraffic {
+		t.Helper()
+		d, err := l.PendingDailyReport()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	observe(0, 1000, 2000)
+	observe(2, 1100, 2200)
+	if len(report()) != 0 {
+		t.Fatal("offered an unsaved baseline")
+	}
+	if err = l.Save(t.Context(), at.Add(2*time.Second), true); err != nil {
+		t.Fatal(err)
+	}
+	sent := report()
+	if len(sent) != 1 || sent[0].RXBytes != "100" {
+		t.Fatal(sent)
+	}
+	canonical := *sent[0]
+	canonical.RXBytes = "103"
+	acks := []*v1.TelemetryDailyTrafficAck{{DayStart: canonical.DayStart, Revision: canonical.Revision, Correction: &canonical}}
+	observe(5, 1102, 2210)
+	if err = l.Save(t.Context(), at.Add(5*time.Second), true); err != nil {
+		t.Fatal(err)
+	}
+	l = open() // receipt lost after Panel commit, later observations checkpointed
+	if replay := report(); len(replay) != 1 || *replay[0] != *sent[0] {
+		t.Fatal("changed outstanding baseline", replay)
+	}
+	write := l.write
+	diskErr := errors.New("disk full")
+	l.write = func(string, any) error { return diskErr }
+	if err = l.ReconcileDaily(t.Context(), sent, acks); !errors.Is(err, diskErr) {
+		t.Fatal(err)
+	}
+	if len(report()) != 0 {
+		t.Fatal("published undurable correction")
+	}
+	l.write = write
+	observe(6, 1103, 2211)
+	if err = l.Save(t.Context(), at.Add(6*time.Second), true); err != nil {
+		t.Fatal(err)
+	}
+	l = open()
+	corrected := report()
+	if len(corrected) != 1 || corrected[0].RXBytes != "106" || corrected[0].TXBytes != "211" {
+		t.Fatal(corrected)
+	}
+	// A duplicate following a restart cannot apply the three-byte offset again.
+	if err = l.ReconcileDaily(t.Context(), sent, acks); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ := l.Snapshot()
+	if snap.Daily[0].RXBytes != "106" || snap.RX != 103 || snap.Interfaces[0].RX != 1103 {
+		t.Fatal(snap)
+	}
+	// Reboot resets kernel counters; the durable baseline survives and the
+	// uncertain interval is marked partial. Only new same-boot deltas accrue.
+	boot = "22222222-2222-4222-8222-222222222222"
+	observe(9, 1, 2)
+	observe(10, 8, 4)
+	snap, _ = l.Snapshot()
+	if snap.Daily[0].RXBytes != "113" || snap.Daily[0].TXBytes != "213" || snap.Daily[0].Quality&v1.DailyTrafficPartial == 0 {
+		t.Fatal(snap.Daily[0])
+	}
+}
+
+func TestDailyReconcileClosedDayAcrossMidnight(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	l, err := OpenTrafficLedger(store, "https://panel.test", "ldc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	midnight := time.Now().UTC().Truncate(24 * time.Hour)
+	for i, offset := range []int{-10, -5, 5} {
+		_, err = l.Observe(midnight.Add(time.Duration(offset)*time.Second), "11111111-1111-4111-8111-111111111111", strings.Repeat("a", 64), trafficTestInterface(uint64(100*i), uint64(200*i)))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	l.PendingDailyReport()
+	if err = l.Save(t.Context(), time.Now(), true); err != nil {
+		t.Fatal(err)
+	}
+	sent, err := l.PendingDailyReport()
+	if err != nil || len(sent) != 2 {
+		t.Fatal(sent, err)
+	}
+	target := *sent[0]
+	target.RXBytes = "49097001"
+	target.TXBytes = "1578006"
+	acks := []*v1.TelemetryDailyTrafficAck{{DayStart: target.DayStart, Revision: target.Revision, Correction: &target}, {DayStart: sent[1].DayStart, Revision: sent[1].Revision}}
+	if err = l.ReconcileDaily(t.Context(), sent, acks); err != nil {
+		t.Fatal(err)
+	}
+	disk, _, err := store.readTrafficFile()
+	if err != nil || len(disk.LastSettledDaily) != 1 || *disk.LastSettledDaily[0] != target || len(disk.Daily) != 1 || *disk.Daily[0] != *sent[1] || len(disk.DailyReport) != 1 {
+		t.Fatal(disk, err)
+	}
+	l, err = OpenTrafficLedger(store, "https://panel.test", "ldc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	replay, err := l.PendingDailyReport()
+	if err != nil || len(replay) != 1 || *replay[0] != *sent[1] {
+		t.Fatal(replay, err)
+	}
+	if err = l.ReconcileDaily(t.Context(), sent, acks); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ := l.Snapshot()
+	if len(snap.LastSettledDaily) != 1 || *snap.LastSettledDaily[0] != target || len(snap.Daily) != 1 {
+		t.Fatal(snap)
+	}
+}
+
+func TestDailyCorrectionArrivesAfterRollover(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	l, err := OpenTrafficLedger(store, "https://panel.test", "ldc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	midnight := time.Now().UTC().Truncate(24 * time.Hour)
+	observe := func(seconds int, rx uint64) {
+		t.Helper()
+		_, err := l.Observe(midnight.Add(time.Duration(seconds)*time.Second), "11111111-1111-4111-8111-111111111111", strings.Repeat("a", 64), trafficTestInterface(rx, 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	observe(-10, 0)
+	observe(-5, 100)
+	if _, err = l.PendingDailyReport(); err != nil {
+		t.Fatal(err)
+	}
+	if err = l.Save(t.Context(), midnight.Add(-5*time.Second), true); err != nil {
+		t.Fatal(err)
+	}
+	sent, err := l.PendingDailyReport()
+	if err != nil || len(sent) != 1 {
+		t.Fatal(sent, err)
+	}
+	observe(5, 200) // 50 bytes on each side of midnight
+	canonical := *sent[0]
+	canonical.RXBytes = "103"
+	if err = l.ReconcileDaily(t.Context(), sent, []*v1.TelemetryDailyTrafficAck{{DayStart: canonical.DayStart, Revision: canonical.Revision, Correction: &canonical}}); err != nil {
+		t.Fatal(err)
+	}
+	disk, _, err := store.readTrafficFile()
+	if err != nil || len(disk.LastSettledDaily) != 0 || len(disk.DailyReport) != 2 || disk.DailyReport[0].RXBytes != "153" || disk.DailyReport[1].RXBytes != "50" || disk.DailyReport[0].Revision <= canonical.Revision {
+		t.Fatal(disk, err)
+	}
+}

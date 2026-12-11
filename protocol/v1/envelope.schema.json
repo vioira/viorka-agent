@@ -1809,6 +1809,10 @@
         },
         "history_replay": {
           "type": "boolean"
+        },
+        "daily_traffic_reconcile": {
+          "type": "boolean",
+          "description": "Requires node.traffic.daily.reconcile.v1 and daily_traffic."
         }
       },
       "required": [
@@ -3555,12 +3559,32 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 9223372036854775807
+        },
+        "correction": {
+          "$ref": "#/$defs/TelemetryDailyTraffic"
+        },
+        "conflict": {
+          "type": "string",
+          "enum": [
+            "overlapping_interval",
+            "day_end_changed",
+            "same_revision_different_content",
+            "sample_time_regression",
+            "quality_regression",
+            "revision_exhausted"
+          ]
         }
       },
       "required": [
         "day_start",
         "revision"
-      ]
+      ],
+      "not": {
+        "required": [
+          "correction",
+          "conflict"
+        ]
+      }
     },
     "EnginePublicEndpoint": {
       "type": "object",

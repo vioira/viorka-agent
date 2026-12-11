@@ -15,16 +15,32 @@ func TestDailyTrafficReceiptAndFrame(t *testing.T) {
 	b := uploadFixture(t)
 	at := b.Fast[0].SampledAt
 	d := &v1.TelemetryDailyTraffic{DayStart: at.Truncate(24 * time.Hour), DayEnd: at.Truncate(24 * time.Hour).Add(24 * time.Hour), RXBytes: "12", TXBytes: "34", SampledAt: at, Revision: 7}
-	if validDailyAcks(nil, []*v1.TelemetryDailyTraffic{d}) {
+	if validDailyAcks(nil, []*v1.TelemetryDailyTraffic{d}, false) {
 		t.Fatal("missing durable acknowledgement accepted")
 	}
 	ack := &v1.TelemetryDailyTrafficAck{DayStart: d.DayStart, Revision: 6}
-	if validDailyAcks([]*v1.TelemetryDailyTrafficAck{ack}, []*v1.TelemetryDailyTraffic{d}) {
+	if validDailyAcks([]*v1.TelemetryDailyTrafficAck{ack}, []*v1.TelemetryDailyTraffic{d}, false) {
 		t.Fatal("wrong revision acknowledged")
 	}
 	ack.Revision = 7
-	if !validDailyAcks([]*v1.TelemetryDailyTrafficAck{ack}, []*v1.TelemetryDailyTraffic{d}) {
+	if !validDailyAcks([]*v1.TelemetryDailyTrafficAck{ack}, []*v1.TelemetryDailyTraffic{d}, false) {
 		t.Fatal("matching acknowledgement rejected")
+	}
+	correction := *d
+	correction.RXBytes = "13"
+	ack.Correction = &correction
+	if validDailyAcks([]*v1.TelemetryDailyTrafficAck{ack}, []*v1.TelemetryDailyTraffic{d}, false) ||
+		!validDailyAcks([]*v1.TelemetryDailyTrafficAck{ack}, []*v1.TelemetryDailyTraffic{d}, true) {
+		t.Fatal("correction capability fence")
+	}
+	correction.TXBytes = "33"
+	if validDailyAcks([]*v1.TelemetryDailyTrafficAck{ack}, []*v1.TelemetryDailyTraffic{d}, true) {
+		t.Fatal("correction lowered TX")
+	}
+	correction.TXBytes = "34"
+	correction.DayEnd = correction.DayEnd.Add(time.Second)
+	if validDailyAcks([]*v1.TelemetryDailyTrafficAck{ack}, []*v1.TelemetryDailyTraffic{d}, true) {
+		t.Fatal("correction changed interval")
 	}
 	var window telemetryWindow
 	if err := window.add(b.Fast[0]); err != nil {
@@ -62,7 +78,7 @@ func TestWebSocketSendsLatestDailyWithoutPersistence(t *testing.T) {
 	}
 	observe(0)
 	observe(1)
-	c := &Client{dailyPending: ledger.PendingDaily}
+	c := &Client{dailyLedger: ledger}
 	c.dailyTrafficSupported.Store(true)
 	var window telemetryWindow
 	if err := window.add(b.Fast[0]); err != nil {
