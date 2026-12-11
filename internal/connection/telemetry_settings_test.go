@@ -255,10 +255,17 @@ func TestManagedTCPProbeSettingsApply(t *testing.T) {
 	}
 	bad := next
 	bad.Revision++
-	bad.TcpProbe = &v1.TelemetryTCPProbeSettings{Targets: []string{"127.0.0.1:80"}}
+	bad.TcpProbe = &v1.TelemetryTCPProbeSettings{Targets: []string{"0.0.0.0:80"}}
 	if result := s.apply(bad); result.ErrorCode != "invalid_settings" || configured.Targets[0] != "example.com:443" {
 		t.Fatal("unsafe target applied", result)
 	}
+	loopback := next
+	loopback.Revision++
+	loopback.TcpProbe = &v1.TelemetryTCPProbeSettings{Targets: []string{"127.0.0.1:80"}}
+	if result := s.apply(loopback); result.State != "applied" || configured.Targets[0] != "127.0.0.1:80" {
+		t.Fatal("loopback target not applied", result)
+	}
+	next.Revision = loopback.Revision
 	s.write = func(string, any) error { return errors.New("disk failed") }
 	next.Revision++
 	next.TcpProbe = &v1.TelemetryTCPProbeSettings{Targets: []string{}}

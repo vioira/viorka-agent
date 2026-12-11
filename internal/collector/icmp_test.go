@@ -15,7 +15,7 @@ func TestICMPEchoLoopback(t *testing.T) {
 		t.Run(ip, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
-			ms, err := echoRTT(ctx, net.ParseIP(ip))
+			ms, err := echoRTT(ctx, net.IPAddr{IP: net.ParseIP(ip)})
 			if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EAFNOSUPPORT) {
 				t.Skip(err)
 			}

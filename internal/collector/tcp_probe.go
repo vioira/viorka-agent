@@ -266,13 +266,20 @@ func (p *TCPProbes) measure(parent context.Context, target string, timeoutMS uin
 		return 0, false, nil
 	}
 	stage = "address_validation"
-	// Reject mixed public/private answers too; never silently probe an internal IP.
+	var selected net.IPAddr
+	var hasSelected bool
 	for _, address := range addresses {
 		ip, ok := netip.AddrFromSlice(address.IP)
-		if !ok || address.Zone != "" || !config.PublicProbeIP(ip) {
-			probeErr = fmt.Errorf("probe address rejected: %s", address.String())
-			return 0, false, nil
+		if !ok || !v1.AllowedProbeIP(ip) {
+			continue
 		}
+		selected = address
+		hasSelected = true
+		break
+	}
+	if !hasSelected {
+		probeErr = fmt.Errorf("probe address rejected: %s", addresses[0].String())
+		return 0, false, nil
 	}
 	// One resolved address and one connection attempt per target per tick. DNS is
 	// outside the timer; no TLS/HTTP/application payload or retry biases the sample.
@@ -281,17 +288,17 @@ func (p *TCPProbes) measure(parent context.Context, target string, timeoutMS uin
 		return 0, false, nil
 	}
 	stage = "connect"
-	selectedIP = addresses[0].IP.String()
+	selectedIP = selected.String()
 	if isICMP {
 		stage = "icmp_echo"
-		connectMS, probeErr = echoRTT(ctx, addresses[0].IP)
+		connectMS, probeErr = echoRTT(ctx, selected)
 		if errors.Is(probeErr, errICMPSocket) {
 			return 0, false, probeErr
 		}
 		return connectMS, probeErr == nil, nil
 	}
 	start := p.now()
-	conn, err := p.dial(ctx, "tcp", net.JoinHostPort(addresses[0].IP.String(), port))
+	conn, err := p.dial(ctx, "tcp", net.JoinHostPort(selected.String(), port))
 	connectMS = p.now().Sub(start).Seconds() * 1000
 	probeErr = err
 	if err != nil {

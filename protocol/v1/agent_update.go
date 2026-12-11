@@ -123,7 +123,7 @@ func ValidUpdateProxy(prefix string) bool {
 	if port == "" {
 		port = "443"
 	}
-	return ValidateTCPProbeTargets([]string{net.JoinHostPort(u.Hostname(), port)}) == nil
+	return ValidatePublicHostPort(net.JoinHostPort(u.Hostname(), port)) == nil
 }
 
 func (d UpdateDiagnostic) Valid() bool {

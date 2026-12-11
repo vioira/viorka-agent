@@ -171,14 +171,75 @@ func TestTCPProbeMedianCapacityAndTargetChange(t *testing.T) {
 	}
 }
 func TestTCPProbeCancellationAndAddressBoundary(t *testing.T) {
-	for _, address := range []string{"127.0.0.1", "10.0.0.1", "169.254.169.254", "100.64.0.1", "::1", "fc00::1", "64:ff9b::a00:1", "::ffff:127.0.0.1"} {
-		t.Run(address, func(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		addr     net.IPAddr
+		wantDial string
+	}{
+		{"loopback4", net.IPAddr{IP: net.ParseIP("127.0.0.1")}, "127.0.0.1:443"},
+		{"private10", net.IPAddr{IP: net.ParseIP("10.0.0.1")}, "10.0.0.1:443"},
+		{"linklocal4", net.IPAddr{IP: net.ParseIP("169.254.169.254")}, "169.254.169.254:443"},
+		{"cgnat", net.IPAddr{IP: net.ParseIP("100.64.0.1")}, "100.64.0.1:443"},
+		{"fakeip", net.IPAddr{IP: net.ParseIP("198.18.0.1")}, "198.18.0.1:443"},
+		{"loopback6", net.IPAddr{IP: net.ParseIP("::1")}, "[::1]:443"},
+		{"ula6", net.IPAddr{IP: net.ParseIP("fc00::1")}, "[fc00::1]:443"},
+		{"nat64", net.IPAddr{IP: net.ParseIP("64:ff9b::a00:1")}, "[64:ff9b::a00:1]:443"},
+		{"v4mapped", net.IPAddr{IP: net.ParseIP("::ffff:127.0.0.1")}, "127.0.0.1:443"},
+		{"linklocal6zone", net.IPAddr{IP: net.ParseIP("fe80::1"), Zone: "eth0"}, "[fe80::1%eth0]:443"},
+	} {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			p := probeForTest()
+			clock := time.Now()
+			p.now = func() time.Time { return clock }
+			p.lookup = func(context.Context, string) ([]net.IPAddr, error) {
+				return []net.IPAddr{tc.addr}, nil
+			}
+			var dialed string
+			p.dial = func(_ context.Context, _, address string) (net.Conn, error) {
+				dialed = address
+				clock = clock.Add(12 * time.Millisecond)
+				a, b := net.Pipe()
+				b.Close()
+				return a, nil
+			}
+			batch, err := p.Sample(context.Background(), clock)
+			if err != nil || dialed != tc.wantDial || batch == nil || batch.Targets[0].Loss != 0 || batch.Targets[0].Ping != 12 {
+				t.Fatalf("got dialed=%q batch=%+v err=%v", dialed, batch, err)
+			}
+		})
+	}
+	t.Run("skip_unspecified_then_dial_loopback", func(t *testing.T) {
+		p := probeForTest()
+		clock := time.Now()
+		p.now = func() time.Time { return clock }
+		p.lookup = func(context.Context, string) ([]net.IPAddr, error) {
+			return []net.IPAddr{
+				{IP: net.ParseIP("0.0.0.0")},
+				{IP: net.ParseIP("224.0.0.1")},
+				{IP: net.ParseIP("127.0.0.1")},
+			}, nil
+		}
+		var dialed string
+		p.dial = func(_ context.Context, _, address string) (net.Conn, error) {
+			dialed = address
+			clock = clock.Add(5 * time.Millisecond)
+			a, b := net.Pipe()
+			b.Close()
+			return a, nil
+		}
+		batch, err := p.Sample(context.Background(), clock)
+		if err != nil || dialed != "127.0.0.1:443" || batch == nil || batch.Targets[0].Loss != 0 || batch.Targets[0].Ping != 5 {
+			t.Fatalf("got dialed=%q batch=%+v err=%v", dialed, batch, err)
+		}
+	})
+	for _, address := range []string{"0.0.0.0", "::", "::ffff:0.0.0.0", "224.0.0.1", "ff02::1", "::ffff:224.0.0.1"} {
+		t.Run("reject/"+address, func(t *testing.T) {
 			p := probeForTest()
 			p.lookup = func(context.Context, string) ([]net.IPAddr, error) {
-				return []net.IPAddr{{IP: net.ParseIP("1.1.1.1")}, {IP: net.ParseIP(address)}}, nil
+				return []net.IPAddr{{IP: net.ParseIP(address)}}, nil
 			}
 			p.dial = func(context.Context, string, string) (net.Conn, error) {
-				t.Fatal("dialed blocked address")
+				t.Fatal("dialed unspecified or multicast address")
 				return nil, nil
 			}
 			batch, err := p.Sample(context.Background(), time.Now())
@@ -253,7 +314,7 @@ func TestTCPProbeDiagnostics(t *testing.T) {
 			}
 			if scenario == "blocked" {
 				p.lookup = func(context.Context, string) ([]net.IPAddr, error) {
-					return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}}, nil
+					return []net.IPAddr{{IP: net.ParseIP("0.0.0.0")}}, nil
 				}
 			}
 			p.measure(ctx, "example.com:443", 1000)

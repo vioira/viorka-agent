@@ -6,7 +6,7 @@ import (
 )
 
 func TestTCPProbeValidation(t *testing.T) {
-	valid := TCPProbe{Targets: []string{"example.com:443", "1.1.1.1:443", "[2606:4700:4700::1111]:443"}, TimeoutMS: 1000}
+	valid := TCPProbe{Targets: []string{"example.com:443", "1.1.1.1:443", "[2606:4700:4700::1111]:443", "localhost:80", "127.0.0.1:80", "10.0.0.1:80", "169.254.169.254:80", "100.64.0.1:80", "[::1]:80"}, TimeoutMS: 1000}
 	if err := valid.Validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -17,7 +17,7 @@ func TestTCPProbeValidation(t *testing.T) {
 	if err := valid.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	for _, target := range []string{"https://example.com:443", "localhost:80", "127.0.0.1:80", "10.0.0.1:80", "169.254.169.254:80", "100.64.0.1:80", "example.com:0", "example.com:65536", "[::1]:80", "bad..example:80", "example.com:443/path"} {
+	for _, target := range []string{"https://example.com:443", "0.0.0.0:80", "[::]:80", "224.0.0.1:80", "[ff02::1]:80", "example.com:0", "example.com:65536", "bad..example:80", "example.com:443/path"} {
 		cfg := valid
 		cfg.Targets = []string{target}
 		if cfg.Validate() == nil {

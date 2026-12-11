@@ -111,7 +111,7 @@ Panel 协商 `node.tcp_probe.settings.v2` 后，可通过 `TelemetrySettings.tcp
 
 显式设置 `engine` 的节点在继承模式下使用本地 `tcp_probe`。本地没有目标时，周期线路探测保持停用。Panel 为节点单独指定的 TCP 或 ICMP 目标仍可覆盖本地设置，显式空列表可停用探测。
 
-- `targets`：最多 30 个不重复的公网 `host:port`（端口 `1..65535`，拒绝私网、保留地址与含内网解析结果的域名）。
+- `targets`：最多 30 个不重复的 `host:port`（端口 `1..65535`，允许域名及回环、私网、CGNAT 等单播地址，仅过滤 `0.0.0.0`、`::` 等未指定地址及多播地址）。
 - `timeout_ms`：本地 `tcp_probe` 非空时必填，范围 `100..1000` 毫秒（覆盖 DNS 解析与 TCP 建连总预算）。
 - 采集周期与统计窗口固定为 20 秒与 120 秒。旧配置需要删除 `interval_seconds` 和 `window_seconds`。
 

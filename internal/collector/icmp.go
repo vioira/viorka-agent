@@ -19,21 +19,22 @@ var errICMPSocket = errors.New("cannot open ICMP echo socket")
 
 // Send one Echo Request to the address already resolved and checked by measure.
 // Datagram ping sockets work without raw-socket privileges on configured Linux hosts.
-func echoRTT(ctx context.Context, ip net.IP) (float64, error) {
+func echoRTT(ctx context.Context, target net.IPAddr) (float64, error) {
+	ip := target.IP
 	network, raw, bind, proto := "udp4", "ip4:icmp", "0.0.0.0", 1
 	var request, reply icmp.Type = ipv4.ICMPTypeEcho, ipv4.ICMPTypeEchoReply
 	if ip.To4() == nil {
 		network, raw, bind, proto = "udp6", "ip6:ipv6-icmp", "::", 58
 		request, reply = ipv6.ICMPTypeEchoRequest, ipv6.ICMPTypeEchoReply
 	}
-	var dest net.Addr = &net.UDPAddr{IP: ip}
+	var dest net.Addr = &net.UDPAddr{IP: ip, Zone: target.Zone}
 	c, err := icmp.ListenPacket(network, bind)
 	if err != nil {
 		c, err = icmp.ListenPacket(raw, bind)
 		if err != nil {
 			return 0, fmt.Errorf("%w: %w", errICMPSocket, err)
 		}
-		dest = &net.IPAddr{IP: ip}
+		dest = &net.IPAddr{IP: ip, Zone: target.Zone}
 	}
 	defer c.Close()
 	stop := context.AfterFunc(ctx, func() { c.Close() })
@@ -64,13 +65,14 @@ func echoRTT(ctx context.Context, ip net.IP) (float64, error) {
 			return 0, err
 		}
 		var from net.IP
+		var fromZone string
 		switch addr := peer.(type) {
 		case *net.IPAddr:
-			from = addr.IP
+			from, fromZone = addr.IP, addr.Zone
 		case *net.UDPAddr:
-			from = addr.IP
+			from, fromZone = addr.IP, addr.Zone
 		}
-		if !ip.Equal(from) {
+		if !ip.Equal(from) || (target.Zone != "" && fromZone != "" && target.Zone != fromZone) {
 			continue
 		}
 		response, err := icmp.ParseMessage(proto, buf[:n])

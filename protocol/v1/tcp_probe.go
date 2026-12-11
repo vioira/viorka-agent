@@ -48,24 +48,12 @@ func ValidateTCPProbeTargets(targets []string) error {
 			return fmt.Errorf("tcp_probe target must be host:port")
 		}
 		if ip, err := netip.ParseAddr(host); err == nil {
-			if !PublicProbeIP(ip) {
-				return fmt.Errorf("tcp_probe target must be a public address")
+			if !AllowedProbeIP(ip) {
+				return fmt.Errorf("tcp_probe target cannot be an unspecified or multicast address")
 			}
 			host = ip.Unmap().String()
-		} else {
-			if len(host) > 253 || !strings.Contains(host, ".") {
-				return fmt.Errorf("tcp_probe requires a public DNS hostname")
-			}
-			for _, label := range strings.Split(strings.TrimSuffix(host, "."), ".") {
-				if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-					return fmt.Errorf("invalid tcp_probe hostname")
-				}
-				for _, c := range label {
-					if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') {
-						return fmt.Errorf("invalid tcp_probe hostname")
-					}
-				}
-			}
+		} else if !validHostname(host, false) {
+			return fmt.Errorf("invalid tcp_probe hostname")
 		}
 		key := net.JoinHostPort(strings.ToLower(strings.TrimSuffix(host, ".")), strconv.Itoa(n))
 		if seen[key] {
@@ -74,6 +62,54 @@ func ValidateTCPProbeTargets(targets []string) error {
 		seen[key] = true
 	}
 	return nil
+}
+
+// ValidatePublicHostPort enforces public IP or multi-label DNS host:port targets
+// for security-sensitive outbound endpoints such as update/release download proxies.
+func ValidatePublicHostPort(target string) error {
+	host, port, err := net.SplitHostPort(target)
+	n, e := strconv.Atoi(port)
+	if err != nil || e != nil || n < 1 || n > 65535 || len(target) > 259 || host == "" || strings.ContainsAny(host, "/%@\\ \t\r\n") {
+		return fmt.Errorf("target must be host:port")
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if !PublicProbeIP(ip) {
+			return fmt.Errorf("target must be a public address")
+		}
+		return nil
+	}
+	if !validHostname(host, true) {
+		return fmt.Errorf("target requires a public DNS hostname")
+	}
+	return nil
+}
+
+func validHostname(host string, requireDot bool) bool {
+	trimmed := strings.TrimSuffix(host, ".")
+	if len(host) > 253 || trimmed == "" || (requireDot && !strings.Contains(host, ".")) {
+		return false
+	}
+	for _, label := range strings.Split(trimmed, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, c := range label {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// AllowedProbeIP permits unicast probe targets including loopback, private,
+// CGNAT and link-local addresses, while rejecting unspecified and multicast IPs.
+func AllowedProbeIP(ip netip.Addr) bool {
+	if !ip.IsValid() {
+		return false
+	}
+	ip = ip.Unmap()
+	return !ip.IsUnspecified() && !ip.IsMulticast()
 }
 
 // PublicProbeIP reuses inventory public-address rules and excludes additional
