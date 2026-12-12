@@ -25,8 +25,12 @@ import (
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
-func TestTelemetryClientReadyLiveAndOrdinaryWSS(t *testing.T) { testTelemetryClientReconnect(t) }
-func testTelemetryClientReconnect(t *testing.T) {
+func TestTelemetryClientReadyLiveAndOrdinaryWSS(t *testing.T) {
+	t.Run("default", func(t *testing.T) { testTelemetryClientReconnect(t, false) })
+	t.Run("probe only", func(t *testing.T) { testTelemetryClientReconnect(t, true) })
+}
+
+func testTelemetryClientReconnect(t *testing.T, probeOnly bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	fixture := uploadFixture(t)
@@ -228,7 +232,7 @@ func testTelemetryClientReconnect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := &Client{logLevel: &logLevel, cfg: config.Local{PanelURL: origin}, http: server.Client(), store: store, telemetryEnabled: true}
+	client := &Client{logLevel: &logLevel, cfg: config.Local{PanelURL: origin, ProbeOnly: probeOnly}, http: server.Client(), store: store, telemetryEnabled: true}
 	defer client.Close()
 	logPath := filepath.Join(t.TempDir(), "lifecycle.log")
 	logFile, err := os.Create(logPath)

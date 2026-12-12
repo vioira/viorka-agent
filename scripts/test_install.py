@@ -232,7 +232,7 @@ else:
             self.assertEqual(current_label.encode() in output, failure == "preinstalled")
             if token_stdin or token_arg:
                 self.assertNotIn(b'\x1b', output)
-            if failure in ("", "existing", "preinstalled") and not extra and arch != "riscv64":
+            if failure in ("", "existing", "preinstalled") and extra in ((), ("--probe-only",)) and arch != "riscv64":
                 self.assertEqual(code, 0, output.decode())
                 self.assertIn(f'目标版本          v0.1.0 ({platform})'.encode(), output)
                 total = 2 if failure == "preinstalled" else 5
@@ -256,6 +256,7 @@ else:
                 config = json.loads((install / "agent.json").read_text())
                 self.assertEqual(config["state_dir"], str(install.resolve() / "state"))
                 self.assertEqual(config["panel_url"], "https://localhost:8143")
+                self.assertIs(config.get("probe_only", False), "--probe-only" in extra)
                 self.assertEqual(install.stat().st_mode & 0o777, 0o755 if failure == "existing" else 0o700)
                 self.assertEqual((install / "agent.json").stat().st_mode & 0o777, 0o600)
                 self.assertEqual((install / "state").stat().st_mode & 0o777, 0o700)
@@ -568,6 +569,13 @@ else:
         for failure in ("", "existing", "download", "checksum", "config", "enroll"):
             with self.subTest(failure=failure):
                 self.run_install(failure=failure, token_arg=True, retry=True)
+
+    def test_probe_only(self):
+        self.run_install(extra=("--probe-only",), token_stdin=True, arch="aarch64")
+        for args in (("--probe-only", "--engine=realm"), ("--engine=xray", "--probe-only"),
+                     ("--probe-only", "--probe-only")):
+            with self.subTest(args=args):
+                self.run_install(extra=args, token_stdin=True, expected_downloads=[])
 
     def test_install_and_permissions(self):
         for arch in ("x86_64", "aarch64"):

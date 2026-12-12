@@ -203,6 +203,7 @@ func TestEngineProfileOnlySuppressesInheritedProbeTargets(t *testing.T) {
 		on   bool
 	}{
 		{"generic inherits", config.Local{}, true},
+		{"probe only inherits", config.Local{ProbeOnly: true}, true},
 		{"profile defaults to idle", config.Local{Engine: "realm"}, false},
 		{"profile preserves local targets", config.Local{Engine: "realm", TCPProbe: local}, true},
 	} {
@@ -210,6 +211,9 @@ func TestEngineProfileOnlySuppressesInheritedProbeTargets(t *testing.T) {
 			sources, err := newTelemetrySources(tt.cfg, store, id, nil, off, off, off, off, off, collector.NewPublicIPs(), nil)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if tt.cfg.ProbeOnly && (sources.meter != nil || sources.meterEnabled != nil || sources.setPeerDiagnostics != nil) {
+				t.Fatal("probe-only source initialized engine collectors")
 			}
 			sources.configureProbe(global)
 			if sources.probeEnabled() != tt.on {

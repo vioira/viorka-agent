@@ -25,7 +25,7 @@ make release     # 启动交互式发布流程（scripts/release.py）
 1. `gofmt` 格式检查
 2. `sh -n install.sh` 语法检查
 3. `python3 scripts/test_install.py`（安装器离线回归：真实 shell、PTY、权限与 SHA-256）
-4. `python3 scripts/test_services.py`（服务模板保护与错误处理回归）
+4. `python3 scripts/test_services.py`（systemd、OpenRC 和 procd 服务模板保护与错误处理回归，含 BusyBox 参数兼容）
 5. `python3 scripts/test_uninstall.py`（卸载保护、数据保留与锁回归）
 6. `python3 scripts/test_release.py`（交互式发布脚本临时仓库回归）
 7. `go test ./...`
@@ -67,8 +67,9 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o dist/viorka-agent-li
   go build -o /tmp/viorka-agent ./cmd/viorka-agent
   (cd ../viorka && VIORKA_TEST_AGENT_BINARY=/tmp/viorka-agent go test ./internal/httpapi -run '^TestTelemetryAgentProcess' -count=1 -v)
   ```
+  其中 `TestTelemetryAgentProcessProbeOnly` 以显式纯探针配置注册并连接，覆盖引擎与 REALITY 能力关闭、主机监控、实时切换、`node.inspect` 和优雅退出。
 - **一次性可丢弃 Linux root 服务测试**（仅限 CI 或可丢弃测试机，禁止用于生产主机）：
-  - `VIORKA_DISPOSABLE_SERVICE_TEST=yes sh scripts/test_services_linux.sh`
+  - `VIORKA_DISPOSABLE_SERVICE_TEST=yes sh scripts/test_services_linux.sh` 使用本地 Agent 夹具。除 systemd/OpenRC 外，可在 PID 1 为 procd 且 ubus 可用的临时 OpenWrt 环境验证启停、自启链接、更新、重复安装、卸载与状态保留。procd 不做崩溃自动重启测试。
   - `VIORKA_DISPOSABLE_SERVICE_TEST=yes sh scripts/test_update_recovery_linux.sh /path/to/signed-agent`
   - 无 init 容器可运行 Linux runtime 测试二进制的 `-test.run '^TestContainerEngineLifecycle$'`。设置 `VIORKA_DISPOSABLE_CONTAINER_TEST=yes`，用 `VIORKA_TEST_INSTALLER` 和 `VIORKA_TEST_AGENT_BINARY` 指向安装脚本和同版本的 Linux Agent，用 `VIORKA_TEST_REALM`、`VIORKA_TEST_XRAY`、`VIORKA_TEST_SINGBOX` 指向已校验的对应架构引擎。测试通过本地 TLS 注册夹具安装 Agent，检查身份保留、服务启停、引擎转发和卸载。
 

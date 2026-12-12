@@ -96,12 +96,14 @@ func newTelemetrySources(cfg config.Local, store *state.Store, id state.Identity
 		return telemetrySources{}, fmt.Errorf("open traffic ledger: %w", ledgerErr)
 	}
 	fast.SetTrafficLedger(ledger)
-	engines := managed.NewManaged(logger)
+	var engines *managed.Managed
+	if !cfg.ProbeOnly {
+		engines = managed.NewManaged(logger)
+	}
 	full, ip := collector.NewTelemetryFull(), collector.NewTelemetryPublicIP(addresses)
 	probes := collector.NewTCPProbes(cfg.TCPProbe, cfg.DNSFallbackServers, logger).WithBudget(probeBudget)
-	var meter userTrafficCursor
 	var peerDiagnostics atomic.Bool
-	return telemetrySources{
+	sources := telemetrySources{
 		configureProbe: func(next *v1.TelemetryTCPProbeSettings) {
 			// An explicit engine profile uses local defaults for inherited probes.
 			// The Panel's revision and explicit per-node settings retain their meaning.
@@ -143,7 +145,7 @@ func newTelemetrySources(cfg config.Local, store *state.Store, id state.Identity
 			if err == nil {
 				value.TcpProbes = snapshot
 
-				if serviceActivity() {
+				if engines != nil && serviceActivity() {
 					if peerDiagnostics.Load() {
 						value.ServiceActivity = engines.ServiceActivity(ctx)
 					} else {
@@ -153,16 +155,20 @@ func newTelemetrySources(cfg config.Local, store *state.Store, id state.Identity
 			}
 			return value, err
 		},
-		meterEnabled:       userTraffic,
-		setPeerDiagnostics: peerDiagnostics.Store,
-		meter: func(ctx context.Context, at time.Time) (any, error) {
-			return meter.next(ctx, at, userTraffic(), engines.UserTraffic), nil
-		},
 		ip: func(ctx context.Context, at time.Time) (any, error) {
 			return ip.SampleWithUptime(ctx, at, slowUptime())
 		},
 		save: ledger.Save,
-	}, nil
+	}
+	if engines != nil {
+		var meter userTrafficCursor
+		sources.meterEnabled = userTraffic
+		sources.setPeerDiagnostics = peerDiagnostics.Store
+		sources.meter = func(ctx context.Context, at time.Time) (any, error) {
+			return meter.next(ctx, at, userTraffic(), engines.UserTraffic), nil
+		}
+	}
+	return sources, nil
 }
 
 // Fixed workers and an independent TCP round worker. The scheduler owns busy

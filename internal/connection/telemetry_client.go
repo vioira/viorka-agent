@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	managed "github.com/vioira/viorka-agent/internal/runtime"
 	"github.com/vioira/viorka-agent/internal/state"
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
@@ -17,14 +16,16 @@ import (
 var errTelemetryStopped = errors.New("telemetry scheduler stopped")
 
 type telemetryClientSession struct {
-	client              *Client
-	identity            state.Identity
-	credential          sessionCredential
-	port                *telemetryWSSPort
-	generation, readyID string
-	activationResultID  string
-	awaitingActivation  bool
-	applied             bool
+	client               *Client
+	identity             state.Identity
+	credential           sessionCredential
+	port                 *telemetryWSSPort
+	generation, readyID  string
+	activationResultID   string
+	awaitingActivation   bool
+	applied              bool
+	allowServiceActivity bool
+	allowUserTraffic     bool
 }
 
 func (t *telemetryClientSession) enqueue(event telemetryEvent) error {
@@ -118,8 +119,11 @@ func (t *telemetryClientSession) handle(e v1.Envelope, send func(v1.Envelope) er
 			return true, fmt.Errorf("duplicate telemetry ready")
 		}
 		var ready v1.TelemetryReady
-		if v1.ValidateTelemetryJSON(e.Payload, "TelemetryReady", false) != nil || v1.DecodeTelemetry(e.Payload, &ready, false) != nil || ready.DailyTrafficReconcile && !ready.DailyTraffic || ready.Resources && runtime.GOOS != "linux" || (ready.UserTraffic || ready.ServiceActivity) && !managed.Supported() || !ready.WebsocketOnly || ready.Settings == nil || ready.Settings.Validate() != nil {
+		if v1.ValidateTelemetryJSON(e.Payload, "TelemetryReady", false) != nil || v1.DecodeTelemetry(e.Payload, &ready, false) != nil || ready.DailyTrafficReconcile && !ready.DailyTraffic || ready.Resources && runtime.GOOS != "linux" || !ready.WebsocketOnly || ready.Settings == nil || ready.Settings.Validate() != nil {
 			return true, fmt.Errorf("invalid telemetry ready")
+		}
+		if ready.UserTraffic && !t.allowUserTraffic || ready.ServiceActivity && !t.allowServiceActivity {
+			return true, fmt.Errorf("engine telemetry not negotiated")
 		}
 		t.client.activitySupported.Store(ready.ServiceActivity)
 		t.client.userTrafficSupported.Store(ready.UserTraffic)
@@ -241,9 +245,6 @@ func (t *telemetryClientSession) start(ready v1.TelemetryReady, send func(v1.Env
 		return errors.Join(err, schedule.workers.stop(ctx))
 	}
 	schedule.window.maxBytes = c.cfg.TelemetryBufferBytes
-	if schedule.window.maxBytes == 0 && c.cfg.Engine != "" {
-		schedule.window.maxBytes = 256 << 10
-	}
 	schedule.features = c.telemetryFeatures
 	schedule.window.historyEnabled = c.historyReplaySupported.Load()
 	c.telemetry = startTelemetryRunner(c.runCtx, schedule, t.credential, settings, c.telemetryTransport(t.identity.NodeID, runID, c.telemetryBridge.delivery), time.Now, t.awaitingActivation)

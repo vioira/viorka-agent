@@ -9,9 +9,10 @@ Linux `amd64` / `arm64` 节点推荐使用 Panel 注册弹层生成的 `install.
 - **单节点首次安装**：由 Panel 预建节点并生成 64 字符一次性令牌，经 `--token-stdin` 传入。
 - **批量自动注册**：附加 `--registration`，同一令牌在有效期与配额内自动创建多台节点。
 - **原节点换钥重注册**：附加 `--reenroll-node=ID`，保留原节点 ID 与历史数据。
+- **仅运行探针**：新装时附加 `--probe-only`。使用 procd 的 OpenWrt 路由器后台安装会自动开启。无后台管理器时可组合 `--foreground --probe-only` 交给外部监管进程。
 - 在无 init 的 Docker 容器内以 root 运行同一条安装命令，退出 `docker exec` 后 Agent 和已启动的引擎会继续运行。无 root 或需要交给外部 supervisor 时附加 `--foreground`。
 
-完整安装参数、GitHub 下载代理、私有 CA、systemd/OpenRC 管理命令和卸载规则见 [安装与发布说明](../packaging/README.md)。
+完整安装参数、GitHub 下载代理、私有 CA、systemd/OpenRC/procd 管理命令和卸载规则见 [安装与发布说明](../packaging/README.md)。
 
 ## 2. 源码构建与运行
 
@@ -51,7 +52,7 @@ printf '%s\n' '<64位注册令牌>' | /tmp/viorka-agent register --config /absol
 | --- | --- | --- |
 | `version` | 无 | 输出 `viorka-agent <Version> (<GOOS>/<GOARCH>)` |
 | `doctor` | `--public-ip`、`--panel`、`--config PATH` | 输出本机基础信息 JSON；默认不读配置、不联网 |
-| `config-check` | `--config PATH`、`--registration-status` | 校验本地 JSON 格式（不连接 Panel）；加 `--registration-status` 检查本地状态目录返回 `registered` 或 `needs-registration` |
+| `config-check` | `--config PATH`、`--registration-status`、`--require-probe-only` | 校验本地 JSON 格式（不连接 Panel）。加 `--require-probe-only` 要求本地配置开启纯探针模式，加 `--registration-status` 检查本地状态目录返回 `registered` 或 `needs-registration` |
 | `register` | `--config PATH`、`--token-stdin`（必选）、`--name NAME`、`--replace-node ID`、`--panel-origin URL` | 单节点注册、批量注册或显式换钥重注册；`--name` 与 `--replace-node` 互斥，`--panel-origin` 须配合 `--replace-node` |
 | `run` | `--config PATH` | 使用已注册身份连接 Panel，维持管理 WSS、任务执行与 Telemetry v3 |
 | `update-check` | `--prerelease`、`--config PATH` | 只读查询官方 GitHub Releases 并输出 JSON 升级建议；仅显式传 `--config` 时读取其中的 `dns_fallback_servers` |

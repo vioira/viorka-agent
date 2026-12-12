@@ -152,12 +152,17 @@ func Main(args []string, out, errOut io.Writer) int {
 		flags.SetOutput(errOut)
 		path := flags.String("config", "", "local JSON config (default ~/.viorka-agent/agent.json)")
 		registrationStatus := flags.Bool("registration-status", false, "also check local identity and print registered or needs-registration")
-		if err := flags.Parse(args[1:]); err != nil {
+		requireProbeOnly := flags.Bool("require-probe-only", false, "require probe_only=true in the local config")
+		if err := flags.Parse(args[1:]); err != nil || flags.NArg() != 0 {
 			return 2
 		}
 		cfg, err := loadConfig(*path)
 		if err != nil {
 			fmt.Fprintf(errOut, "invalid configuration: %v\n", err)
+			return 2
+		}
+		if *requireProbeOnly && !cfg.ProbeOnly {
+			fmt.Fprintln(errOut, "invalid configuration: probe_only must be true")
 			return 2
 		}
 		if *registrationStatus {
@@ -185,7 +190,7 @@ func Main(args []string, out, errOut io.Writer) int {
 }
 
 func usage(w io.Writer) {
-	fmt.Fprintln(w, "Usage: viorka-agent [version|container-service start|stop|restart|status|update-check [--prerelease] [--config PATH]|doctor [--public-ip] [--panel --config PATH]|config-check --config PATH [--registration-status]|register --config PATH --token-stdin [--name NAME] [--replace-node ID [--panel-origin URL]]|run --config PATH|help]")
+	fmt.Fprintln(w, "Usage: viorka-agent [version|container-service start|stop|restart|status|update-check [--prerelease] [--config PATH]|doctor [--public-ip] [--panel --config PATH]|config-check --config PATH [--registration-status] [--require-probe-only]|register --config PATH --token-stdin [--name NAME] [--replace-node ID [--panel-origin URL]]|run --config PATH|help]")
 	fmt.Fprintln(w, "M0 supports enrollment, WSS and read-only node.inspect tasks.")
 }
 

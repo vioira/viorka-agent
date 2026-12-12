@@ -21,6 +21,31 @@ func TestAcceptBaseURL(t *testing.T) {
 	}
 }
 
+func TestProbeOnlyConfiguration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "agent.json")
+	for _, tc := range []struct {
+		fields       string
+		probe, valid bool
+	}{
+		{"", false, true},
+		{`,"engine":"realm"`, false, true},
+		{`,"probe_only":false,"engine":"xray"`, false, true},
+		{`,"probe_only":true`, true, true},
+		{`,"probe_only":"true"`, false, false},
+		{`,"probe_only":true,"engine":"realm"`, true, false},
+		{`,"probe_only":true,"engine_session_limits":{"tcp_idle_seconds":10}`, true, false},
+	} {
+		raw := `{"panel_url":"https://panel.test","node_name":"test","state_dir":"state"` + tc.fields + `}`
+		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadFile(path)
+		if (err == nil) != tc.valid || tc.valid && (cfg.ProbeOnly != tc.probe || !cfg.TelemetryV3) {
+			t.Fatalf("probe settings %q: %+v, %v", tc.fields, cfg, err)
+		}
+	}
+}
+
 func TestTelemetryStartupGate(t *testing.T) {
 	for _, value := range []struct {
 		field   string

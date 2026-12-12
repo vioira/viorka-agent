@@ -33,9 +33,12 @@ func (c *Client) Register(ctx context.Context, token, name string) error {
 		return fmt.Errorf("read hostname: %w", err)
 	}
 	key := ed25519.PrivateKey(id.PrivateKey).Public().(ed25519.PublicKey)
-	engines, err := managed.NewManaged(c.log()).RecoverySnapshots(ctx)
-	if err != nil {
-		return err
+	var engines []*v1.EngineRecovery
+	if !c.cfg.ProbeOnly {
+		engines, err = managed.NewManaged(c.log()).RecoverySnapshots(ctx)
+		if err != nil {
+			return err
+		}
 	}
 	request := struct {
 		Token           string               `json:"token"`

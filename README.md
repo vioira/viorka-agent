@@ -24,6 +24,7 @@
 (installer=$(mktemp) && trap 'rm -f "$installer"' 0 && curl -fsSL --proto '=https' --proto-redir '=https' 'https://raw.githubusercontent.com/vioira/viorka-agent/main/install.sh' > "$installer" && printf '%s\n' '面板生成的一次性令牌' | sh "$installer" install --url='https://panel.example.com' --token-stdin)
 ```
 
+- 仅采集主机监控和网络探测时附加 `--probe-only`。OpenWrt 系列（含使用 procd 的 NWRT）新装后台服务会自动选择纯探针模式。参阅 [OpenWrt 安装与管理](packaging/README.md#openwrt-与-procd)。
 - 原节点换钥重新注册附加 `--reenroll-node=ID`；批量注册附加 `--registration`。
 - 需要通过代理访问 GitHub Release 时附加 `--github-proxy=https://代理前缀`；无 init 的 Docker 容器可直接后台安装；无 root 时附加 `--foreground`。
 
@@ -103,7 +104,7 @@ viorka-agent/
 | [托管代理引擎](docs/RUNTIMES.md) | `sing-box` / `Xray` / `Realm` 生命周期、配置渲染、分流与出口、预检、回滚与第三方隔离 |
 | [安全与运行权限](docs/SECURITY.md) | 威胁模型、权限分层、白名单执行、文件安全、签名自更新与卸载边界 |
 | [开发、测试与发布](docs/DEVELOPMENT.md) | 构建验证、协议生成同步、测试矩阵、CI 流程与交互式发布 |
-| [安装与发布说明](packaging/README.md) | `install.sh` 全量参数、systemd/OpenRC 模板、syslog 与自更新运维 |
+| [安装与发布说明](packaging/README.md) | `install.sh` 全量参数、systemd/OpenRC/procd 模板、syslog 与自更新运维 |
 
 配套控制平面仓库位于 `github.com/vioira/viorka`，协议权威 Schema 定义于 Panel 仓库的 `api/agent/v1/`。
 

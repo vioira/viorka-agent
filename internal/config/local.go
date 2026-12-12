@@ -22,6 +22,7 @@ type Local struct {
 	StateDir             string               `json:"state_dir"`
 	LogLevel             string               `json:"log_level"`
 	CAFile               string               `json:"ca_file,omitempty"`
+	ProbeOnly            bool                 `json:"probe_only,omitempty"`
 	Engine               string               `json:"engine,omitempty"`
 	EngineSessionLimits  *EngineSessionLimits `json:"engine_session_limits,omitempty"`
 }
@@ -46,6 +47,9 @@ func LoadFile(path string) (Local, error) {
 }
 
 func (c Local) Validate() error {
+	if c.ProbeOnly && (c.Engine != "" || c.EngineSessionLimits != nil) {
+		return fmt.Errorf("probe_only cannot be combined with engine or engine_session_limits")
+	}
 	switch c.Engine {
 	case "", "realm", "sing-box", "xray":
 	default:

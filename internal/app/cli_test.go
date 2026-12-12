@@ -71,6 +71,29 @@ func TestExplicitConfigWithoutHome(t *testing.T) {
 	}
 }
 
+func TestConfigCheckRequireProbeOnly(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "agent.json")
+	stateDir := filepath.Join(dir, "state")
+	for _, fields := range []string{"", `,"probe_only":false`, `,"engine":"realm"`, `,"probe_only":true`} {
+		raw := fmt.Sprintf(`{"panel_url":"https://panel.test","node_name":"node","state_dir":%q%s}`, stateDir, fields)
+		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var out, errOut bytes.Buffer
+		code := Main([]string{"config-check", "--config", path, "--require-probe-only", "--registration-status"}, &out, &errOut)
+		if fields == `,"probe_only":true` {
+			if code != 0 || strings.TrimSpace(out.String()) != "needs-registration" {
+				t.Fatalf("probe configuration rejected: %d %s %s", code, &out, &errOut)
+			}
+		} else if code != 2 || out.Len() != 0 || !strings.Contains(errOut.String(), "probe_only") {
+			t.Fatalf("non-probe configuration %q: %d %s %s", fields, code, &out, &errOut)
+		} else if _, err := os.Stat(stateDir); !os.IsNotExist(err) {
+			t.Fatalf("state opened before checking probe configuration: %v", err)
+		}
+	}
+}
+
 func TestConfigCheckRegistrationStatus(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "agent.json")

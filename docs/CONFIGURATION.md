@@ -28,12 +28,19 @@ viorka-agent config-check --config /root/.viorka-agent/agent.json --registration
 | `log_level` | `string` | 否 | `"warn"` | 支持 `debug`、`info`、`warn`、`error`；收到 Panel 下发等级后以持久化远程设置为准 |
 | `ca_file` | `string` | 否 | `""` | 可选私有 CA PEM 文件路径，附加至系统信任池并继续严格校验主机名 |
 | `telemetry_v3` | `bool` | 否 | `true` | `true` 启用 Telemetry v3 协商；`false` 明确关闭监控采集与上报 |
+| `probe_only` | `bool` | 否 | `false` | 只运行探针，关闭引擎管理、恢复、证书、REALITY 探测及引擎计量。与 `engine` 和 `engine_session_limits` 互斥 |
 | `engine` | `string` | 否 | 省略 | 低资源节点选 `realm`、`sing-box` 或 `xray`。仅为选定引擎接受安装和运行任务，显式停止、卸载和恢复核对仍可处理已有引擎 |
 | `engine_session_limits` | `object` | 否 | 省略 | 为选定引擎配置会话策略。字段支持情况见低资源说明 |
-| `telemetry_buffer_bytes` | `int` | 否 | `0`（按节点配置选默认值） | 未确认指标内存补传上限，可设为 `262144`（256 KiB / 256 条）、`524288`（512 KiB / 512 条）或 `1048576`（1 MiB / 1024 条）。选定 `engine` 时默认 256 KiB，其余默认 512 KiB |
+| `telemetry_buffer_bytes` | `int` | 否 | `0`（按节点配置选默认值） | 未确认指标内存补传上限，可设为 `262144`（256 KiB / 256 条）、`524288`（512 KiB / 512 条）或 `1048576`（1 MiB / 1024 条）。选定 `engine` 或启用 `probe_only` 时默认 256 KiB，其余默认 512 KiB |
 | `dns_fallback_servers` | `string[]` | 否 | `[]` | 最多 3 个不重复单播 `IP:port`（端口 `1..65535`，拒绝域名、组播、未指定地址与 IPv6 zone） |
 | `network_filter` | `object` | 否 | 默认过滤 | 可选 `include` / `exclude` 网卡匹配规则 |
 | `tcp_probe` | `object` | 否 | `null` | 本地 TCP 探测目标与超时。协商远程设置后，Panel 可覆盖目标列表 |
+
+## 纯探针模式
+
+新装时使用 `--probe-only`，已有配置可显式设置 `"probe_only": true` 并重启 Agent。可先运行 `viorka-agent config-check --config /root/.viorka-agent/agent.json --require-probe-only` 核实配置。省略 `engine` 仍允许在有能力的主机上管理受支持引擎。切换到纯探针后，现有代理进程继续运行，Agent 不再处理引擎任务，包括停止、卸载与恢复。
+
+该模式保留节点检查、Telemetry v3、主机流量账本及 TCP/ICMP 探测。公网 IP 与网络探测共享两个并发名额，仍接受 Panel 的全局及节点专属探测设置。保持 `telemetry_v3` 开启才能采集和上报监控。自更新仍取决于安装环境，procd 不支持 Panel 远程自更新。
 
 ## 低资源 NAT VPS
 

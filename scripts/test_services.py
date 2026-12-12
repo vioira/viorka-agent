@@ -4,6 +4,7 @@
 The separate Linux smoke test exercises real service managers.
 """
 import hashlib
+import json
 import os
 import re
 import socket
@@ -294,6 +295,186 @@ pathlib.Path(args[args.index('--output')+1]).write_bytes(data)
 
     def test_openrc_rejects_binary_without_native_syslog(self):
         self.exercise('openrc', failure='unsupported-log')
+
+
+class ProcdServices(unittest.TestCase):
+    """Run the real installer and its generated init script with isolated rc.common and ubus."""
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = root = Path(temp.name).resolve()
+        self.home = root / 'root'
+        self.install = self.home / '.viorka-agent'
+        self.service = root / 'etc/init.d/viorka-agent'
+        self.link = root / 'etc/rc.d/S99viorka-agent'
+        self.calls = root / 'calls'
+        self.runtime = root / 'instance'
+        for d in ('root', 'bin', 'etc/init.d', 'etc/rc.d', 'lib/functions', 'proc/1', 'proc/self'):
+            (root / d).mkdir(parents=True)
+        (root / 'proc/1/comm').write_text('procd\n')
+        (root / 'proc/self/exe').symlink_to('/bin/sh')
+        (root / 'lib/functions/procd.sh').touch()
+        self.calls.touch()
+        self.script = root / 'install.sh'
+        script = re.sub(r'/(?:\.dockerenv|root|etc|run|proc|lib/functions|(?:usr/)?s?bin/ubus|var/lib)\b',
+                        lambda m: str(root) + m[0], (ROOT / 'install.sh').read_text())
+        self.script.write_text(script)
+
+        def tool(name, body, interpreter='/bin/sh'):
+            path = root / 'bin' / name
+            path.write_text(f'#!{interpreter}\n' + body)
+            path.chmod(0o700)
+
+        tool('id', 'echo 0')
+        tool('uname', 'case "$1" in -s) echo Linux;; *) echo aarch64;; esac')
+        tool('stat', 'case "$2" in %u) echo 0;; %a) echo 700;; esac')
+        tool('sleep', 'exit 0')
+        tool('flock', 'exit 0')
+        tool('tr', '''if [ "$2" = '[:space:]' ]; then cat; else exec /usr/bin/tr "$@"; fi''')
+        # BusyBox without -k must still bound commands, including the version check.
+        tool('timeout', '''[ "$1" != -k ] || exit 1
+if [ "$1" = -s ]; then [ "$2" = KILL ] || exit 1; shift 2; fi
+shift
+exec "$@"
+''')
+        tool('ubus', '''[ "$1 $2 $3" = "call service list" ] && [ "$FAIL" != ubus ] || exit 1
+if [ -f "$ROOT/instance" ]; then cat "$ROOT/instance"; else printf '{\\n\\t\\n}\\n'; fi
+''')
+        tool('jsonfilter', '''import json, sys
+instance = json.load(sys.stdin)['viorka-agent']['instances']['instance1']
+field = sys.argv[-1].split('.')[-1]
+if field == 'command[*]':
+    print(*instance['command'], sep='\\n')
+elif field == 'running':
+    print(json.dumps(instance['running']))
+else:
+    sys.exit(1)
+''', sys.executable)
+        (root / 'etc/rc.common').write_text('''set -eu
+. "$1"
+echo "$2" >> "$ROOT/calls"
+[ "$2" != "$FAIL" ] || exit 1
+procd_open_instance() { :; }
+procd_set_param() {
+    if [ "$1" = command ]; then
+        printf '{"viorka-agent":{"instances":{"instance1":{"command":["%s","%s","%s","%s"],"running":%s}}}}' \\
+            "$2" "$3" "$4" "$5" "$running" > "$ROOT/instance"
+    fi
+}
+procd_close_instance() { :; }
+cd "$ROOT/etc/rc.d"
+case "$2" in
+    enable) for f in S${START}viorka-agent K${STOP}viorka-agent; do ln -sf ../init.d/viorka-agent "$f"; done ;;
+    enabled) test -L S${START}viorka-agent ;;
+    start)
+        running=true
+        if [ "$FAIL" = dead ]; then running=false; fi
+        if [ "$FAIL" = update ] && [ ! -f "$ROOT/failed" ]; then touch "$ROOT/failed"; exit 1; fi
+        start_service ;;
+    stop) if [ "$FAIL" != stuck ]; then rm -f "$ROOT/instance"; fi ;;
+    disable) rm -f S${START}viorka-agent K${STOP}viorka-agent ;;
+    *) exit 1 ;;
+esac
+''')
+        tool('curl', '''set -eu
+while [ "$1" != --output ]; do shift; done
+case "$3" in
+    *.sha256) sha256sum < "$ROOT/payload" | cut -d ' ' -f 1 > "$2" ;;
+    *) cp "$ROOT/payload" "$2" ;;
+esac
+''')
+        (root / 'payload').write_text('''#!/bin/sh
+set -eu
+case "$1" in
+    version) echo 'viorka-agent 0.1.0 (linux/arm64)' ;;
+    config-check)
+        if [ "${4:-}" = --require-probe-only ]; then grep -q '"probe_only":true' "$3"; fi ;;
+    run) test -f state/identity.json ;;
+    register)
+        [ "$4" = --token-stdin ] && [ "$(wc -c | tr -d ' ')" = 64 ] || exit 1
+        echo register >> "$ROOT/calls"
+        echo '{"node_id":"router"}' > state/identity.json ;;
+    update-supervisor) echo agent.update.v1 ;;
+    *) exit 1 ;;
+esac
+''')
+
+    def invoke(self, *args, failure='', ok=True):
+        env = dict(os.environ, ROOT=str(self.root), HOME=str(self.home), FAIL=failure,
+                   PATH=f'{self.root}/bin:' + os.environ['PATH'])
+        token = 'f' * 64
+        result = subprocess.run(['sh', str(self.script), *args], env=env, input=token + '\n',
+                                capture_output=True, text=True, start_new_session=True, timeout=15)
+        self.assertNotIn(token, result.stdout + result.stderr)
+        self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+        return result
+
+    first = ('install', '--version=v0.1.0', '--url=https://panel.example', '--token-stdin')
+
+    def test_install_upgrade_rollback_uninstall(self):
+        result = self.invoke(*self.first)
+        self.assertIn('logread', result.stdout)
+        self.assertIn('procd', result.stdout)
+        self.assertNotIn('rc-service', result.stdout)
+        self.assertTrue(self.link.is_symlink())
+        self.assertEqual(self.service.stat().st_mode & 0o777, 0o755)
+        for word in ('respawn', 'killall', 'update-supervisor'):
+            self.assertNotIn(word, self.service.read_text())
+        self.assertFalse((self.install / 'viorka-agent-supervisor').exists())
+        cfg = self.install / 'agent.json'
+        self.assertIs(json.loads(cfg.read_text())['probe_only'], True)
+        identity = self.install / 'state/identity.json'
+        previous = self.install / 'viorka-agent'
+        payload = self.root / 'payload'
+        old = previous.read_bytes()
+        payload.write_bytes(old.replace(b'0.1.0', b'0.1.1'))
+        self.invoke('install', '--version=v0.1.1', failure='update', ok=False)
+        self.assertEqual(previous.read_bytes(), old)
+        self.assertTrue(self.runtime.exists())
+        self.invoke('install', '--version=v0.1.1')
+        self.assertEqual(previous.read_bytes(), payload.read_bytes())
+        self.assertEqual(self.calls.read_text().splitlines().count('register'), 1)
+        self.invoke('uninstall', failure='stuck', ok=False)
+        self.assertTrue(previous.exists() and self.link.is_symlink())
+        self.invoke('uninstall')
+        self.invoke('uninstall')
+        self.assertFalse(previous.exists() or self.service.exists() or self.link.is_symlink())
+        self.assertEqual(json.loads(identity.read_text())['node_id'], 'router')
+        self.assertIs(json.loads(cfg.read_text())['probe_only'], True)
+
+    def test_preflight_and_ownership(self):
+        self.invoke(*self.first, '--engine=realm', ok=False)
+        self.invoke(*self.first, '--foreground', '--engine=xray', ok=False)
+        self.invoke(*self.first, failure='ubus', ok=False)
+        self.link.symlink_to('../init.d/foreign')
+        self.invoke(*self.first, ok=False)
+        self.assertEqual(os.readlink(self.link), '../init.d/foreign')
+        self.link.unlink()
+        self.assertFalse(self.install.exists())
+        self.invoke(*self.first, failure='dead', ok=False)
+        self.assertTrue((self.install / 'state/identity.json').exists())
+        calls = self.calls.read_bytes()
+        saved = self.runtime.read_text()
+        self.runtime.write_text(saved.replace('/viorka-agent"', '/other"'))
+        self.invoke('uninstall', ok=False)
+        self.assertEqual(self.calls.read_bytes(), calls)
+        self.runtime.write_text(saved)
+        self.service.write_text('# custom service\n')
+        self.invoke('uninstall', ok=False)
+        self.assertEqual(self.service.read_text(), '# custom service\n')
+        self.assertEqual(self.calls.read_bytes(), calls)
+
+    def test_existing_install_requires_probe_only(self):
+        self.invoke(*self.first, '--foreground')
+        config = self.install / 'agent.json'
+        original = json.loads(config.read_text())
+        self.invoke('service', ok=False)
+        self.assertFalse(self.service.exists())
+        self.assertEqual(json.loads(config.read_text()), original)
+        original['probe_only'] = True
+        config.write_text(json.dumps(original, separators=(',', ':')))
+        self.invoke('service')
+        self.assertTrue(self.runtime.exists())
 
 
 if __name__ == '__main__':

@@ -8,7 +8,13 @@ agent_dir=/root/.viorka-agent
 [ ! -e "$agent_dir" ]
 mkdir -p "$agent_dir/state"
 chmod 700 /root "$agent_dir" "$agent_dir/state"
-printf '{}\n' > "$agent_dir/agent.json"
+config='{}'
+procd=0
+if [ "$(cat /proc/1/comm)" = procd ]; then
+    procd=1
+    config='{"probe_only":true}'
+fi
+printf '%s\n' "$config" > "$agent_dir/agent.json"
 printf 'preserved identity\n' > "$agent_dir/state/identity.json"
 cat > "$agent_dir/viorka-agent" <<'AGENT'
 #!/bin/sh
@@ -18,7 +24,10 @@ version)
     if [ "${2:-}" = --openrc-syslog ]; then echo openrc.syslog.v1; exit 0; fi
     case "$(uname -m)" in x86_64) arch=amd64;; *) arch=arm64;; esac
     echo "viorka-agent 0.1.0-test (linux/$arch)" ;;
-config-check) exit 0 ;;
+config-check)
+    if [ "$(cat /proc/1/comm)" = procd ]; then
+        [ "$4" = --require-probe-only ] && grep -q '"probe_only":true' "$3" || exit 1
+    fi ;;
 run)
     echo $$ > /root/.viorka-agent/fixture.pid
     echo started >> /root/.viorka-agent/starts
@@ -60,15 +69,23 @@ for attempt in 1 2; do
     first=$next
 done
 rm -rf "$fixture_dir"
-starts_before=$(wc -l < "$agent_dir/starts")
-kill -KILL "$first"
-# Verify actual supervisor recovery, not just the invocation of its CLI.
-i=0
-while [ "$(wc -l < "$agent_dir/starts")" -le "$starts_before" ]; do
-    i=$((i + 1)); [ "$i" -lt 20 ]; sleep 1
-done
-kill -0 "$(cat "$agent_dir/fixture.pid")"
-if [ -d /run/systemd/system ]; then
+if [ "$procd" -eq 0 ]; then
+    starts_before=$(wc -l < "$agent_dir/starts")
+    kill -KILL "$first"
+    # Verify actual supervisor recovery, not just the invocation of its CLI.
+    i=0
+    while [ "$(wc -l < "$agent_dir/starts")" -le "$starts_before" ]; do
+        i=$((i + 1)); [ "$i" -lt 20 ]; sleep 1
+    done
+    kill -0 "$(cat "$agent_dir/fixture.pid")"
+fi
+if [ "$procd" -eq 1 ]; then
+    /etc/init.d/viorka-agent enabled
+    /etc/init.d/viorka-agent status
+    # A permanent refusal must not cause a respawn loop.
+    if grep -q respawn /etc/init.d/viorka-agent; then exit 1; fi
+    /etc/init.d/viorka-agent stop
+elif [ -d /run/systemd/system ]; then
     systemctl is-enabled --quiet viorka-agent
     systemctl stop viorka-agent
 else
@@ -87,7 +104,9 @@ test "$(cat "$agent_dir/state/identity.json")" = 'preserved identity'
 sleep 120 &
 unrelated_pid=$!
 trap 'kill "$unrelated_pid" 2>/dev/null || :; wait "$unrelated_pid" 2>/dev/null || :' 0
-if [ -d /run/systemd/system ]; then
+if [ "$procd" -eq 1 ]; then
+    /etc/init.d/viorka-agent start
+elif [ -d /run/systemd/system ]; then
     systemctl start viorka-agent
 else
     # Remove registrations from every populated runlevel, while leaving
@@ -109,7 +128,11 @@ test ! -e /etc/init.d/viorka-agent
 test ! -L /etc/runlevels/default/viorka-agent
 test ! -L /etc/runlevels/viorka-test/viorka-agent
 test "$(cat "$agent_dir/state/identity.json")" = 'preserved identity'
-test "$(cat "$agent_dir/agent.json")" = '{}'
+test "$(cat "$agent_dir/agent.json")" = "$config"
+if [ "$procd" -eq 1 ]; then
+    test ! -L /etc/rc.d/S99viorka-agent
+    test ! -L /etc/rc.d/K10viorka-agent
+fi
 sh install.sh uninstall
 kill -0 "$unrelated_pid"
-echo 'Service start, update, respawn, stop, uninstall and data preservation passed'
+echo 'Service start, update, stop, uninstall and data preservation passed'

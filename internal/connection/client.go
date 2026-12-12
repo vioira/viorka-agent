@@ -53,6 +53,7 @@ type incomingMessage struct {
 
 type Client struct {
 	engineWork              *engineWork
+	supportsEngines         func() bool
 	cpuCores                cpuCoreSample
 	activeOrigin            atomic.Pointer[string]
 	activeSocket            atomic.Pointer[websocket.Conn]
@@ -118,11 +119,20 @@ func New(cfg config.Local, s *state.Store) (*Client, error) {
 	level := new(slog.LevelVar)
 	level.Set(parseLogLevel(cfg.LogLevel))
 	var probeBudget *network.ProbeBudget
-	if cfg.Engine != "" {
+	if cfg.ProbeOnly || cfg.Engine != "" {
 		probeBudget = network.NewProbeBudget(2)
+		if cfg.TelemetryBufferBytes == 0 {
+			cfg.TelemetryBufferBytes = 256 << 10
+		}
 	}
 	addresses := collector.NewPublicIPs(cfg.DNSFallbackServers...).WithBudget(probeBudget)
-	return &Client{addresses: addresses, probeBudget: probeBudget, logger: slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})), logLevel: level, cfg: cfg, telemetryEnabled: cfg.TelemetryV3, http: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, store: s, inventory: collector.NewInventory(addresses).SampleEvery}, nil
+	return &Client{
+		cfg: cfg, store: s, logLevel: level, telemetryEnabled: cfg.TelemetryV3,
+		addresses: addresses, probeBudget: probeBudget, inventory: collector.NewInventory(addresses).SampleEvery,
+		supportsEngines: managed.Supported,
+		logger:          slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})),
+		http:            &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+	}, nil
 }
 func (c *Client) Close() { c.http.CloseIdleConnections() }
 func (c *Client) post(ctx context.Context, path string, v, out any) error {
@@ -366,7 +376,10 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		}
 		return nil
 	}
-	capabilities := []string{"node.inspect", "node.inventory.v1", v1.OriginMigrationCapability, v1.RealityProbeCapability, v1.SessionRenewalCapability}
+	capabilities := []string{"node.inspect", "node.inventory.v1", v1.OriginMigrationCapability, v1.SessionRenewalCapability}
+	if !c.cfg.ProbeOnly {
+		capabilities = append(capabilities, v1.RealityProbeCapability)
+	}
 	if runtime.GOOS == "linux" {
 		capabilities = append(capabilities, "node.cpu_cores.v1")
 		if c.telemetryEnabled {
@@ -381,7 +394,7 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 	if canUpdate {
 		capabilities = append(capabilities, v1.AgentUpdateCapability)
 	}
-	managedEnabled := managed.Supported()
+	managedEnabled := !c.cfg.ProbeOnly && c.supportsEngines != nil && c.supportsEngines()
 	engineSelected := func(name string) bool { return c.cfg.Engine == "" || c.cfg.Engine == name }
 	relayEnabled := managedEnabled && engineSelected("realm")
 	proxyEnabled := managedEnabled && (engineSelected("sing-box") || engineSelected("xray"))
@@ -390,6 +403,7 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		capabilities = append(capabilities, v1.EngineRelayAdmissionCapability)
 	}
 	singboxUsers := c.telemetryEnabled && managedEnabled && engineSelected("sing-box") && managed.SupportsSingboxUsers()
+	xrayUsers := c.telemetryEnabled && managedEnabled && engineSelected("xray")
 	if singboxUsers {
 		capabilities = append(capabilities, v1.EngineSingboxUserCapability)
 	}
@@ -414,7 +428,7 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		}
 		if c.telemetryEnabled {
 			capabilities = append(capabilities, v1.EngineServiceActivityCapability)
-			if engineSelected("xray") {
+			if xrayUsers {
 				capabilities = append(capabilities, v1.EngineUserCapability)
 			}
 		}
@@ -455,6 +469,9 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		return connectionError("handshake", "unsupported_hello", nil)
 	}
 	certificates := ack.CertificateManagement && quicEnabled
+	if ack.RealityProbe && c.cfg.ProbeOnly {
+		return connectionError("handshake", "unexpected_reality_probe_capability", nil)
+	}
 	if ack.CertificateManagement && !quicEnabled {
 		return connectionError("handshake", "unexpected_certificate_capability", nil)
 	}
@@ -600,7 +617,11 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 	}()
 	tick := time.NewTicker(time.Duration(ack.HeartbeatSeconds) * time.Second)
 	defer tick.Stop()
-	telemetry := &telemetryClientSession{client: c, identity: id, credential: credential}
+	telemetry := &telemetryClientSession{
+		client: c, identity: id, credential: credential,
+		allowServiceActivity: managedEnabled && c.telemetryEnabled,
+		allowUserTraffic:     xrayUsers || singboxUsers,
+	}
 	defer telemetry.close()
 	// Keep the negotiation deadline until the Panel confirms activation when
 	// the capability was negotiated.
@@ -915,7 +936,10 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 			}
 			if e.Type == "engine.endpoints" {
 				var b v1.EngineEndpointBackup
-				if !managedEnabled || e.Revision != nil || e.CorrelationID != "" || v1.Decode(e.Payload, &b) != nil {
+				if !managedEnabled {
+					return connectionError("engine.endpoints", "engine_unavailable", nil)
+				}
+				if e.Revision != nil || e.CorrelationID != "" || v1.Decode(e.Payload, &b) != nil {
 					return errors.New("invalid engine endpoint backup")
 				}
 				switch b.Name {
@@ -976,6 +1000,9 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 				return errors.New("unexpected update payload")
 			}
 			if certTask || v1.EngineOperation(d.Operation) {
+				if !managedEnabled {
+					return connectionError("task", "engine_unavailable", nil)
+				}
 				if offProfile && d.Operation != v1.EngineRecoverOperation && d.Operation != "engine.stop" && d.Operation != "engine.uninstall" {
 					return connectionError("task", "engine_profile_mismatch", nil)
 				}
@@ -989,7 +1016,7 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 						}
 					}
 				}
-				if d.Engine != nil && !offProfile && (d.Operation == v1.EngineUserOperation || d.Operation == v1.EngineUserListOperation || d.Engine.UsesSharedUsers()) && (!managedEnabled || !c.telemetryEnabled) {
+				if d.Engine != nil && !offProfile && (d.Operation == v1.EngineUserOperation || d.Operation == v1.EngineUserListOperation || d.Engine.UsesSharedUsers()) && !c.telemetryEnabled {
 					return connectionError("task", "shared_users_unavailable", nil)
 				}
 				if d.Engine != nil && !offProfile && d.Engine.Name == "sing-box" && (d.Engine.SingboxMetering || d.Operation == v1.EngineSingboxUserOperation || d.Engine.UsesSharedUsers()) && !singboxUsers {

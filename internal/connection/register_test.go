@@ -15,6 +15,11 @@ import (
 )
 
 func TestRegisterPersistsIdentityAndRetries(t *testing.T) {
+	t.Run("default", func(t *testing.T) { testRegisterPersistsIdentityAndRetries(t, false) })
+	t.Run("probe only", func(t *testing.T) { testRegisterPersistsIdentityAndRetries(t, true) })
+}
+
+func testRegisterPersistsIdentityAndRetries(t *testing.T, probeOnly bool) {
 	var keys []string
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/v1/agents/register" {
@@ -43,7 +48,7 @@ func TestRegisterPersistsIdentityAndRetries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &Client{cfg: config.Local{PanelURL: server.URL}, store: store, http: server.Client()}
+	c := &Client{cfg: config.Local{PanelURL: server.URL, ProbeOnly: probeOnly}, store: store, http: server.Client()}
 	token := strings.Repeat("a", 64)
 	if err = c.Register(context.Background(), token, " 自定义节点 "); err == nil {
 		t.Fatal("502 accepted")

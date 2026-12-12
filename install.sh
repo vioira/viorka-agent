@@ -94,9 +94,26 @@ main() {
         validate_version "$release_tag"
         case "${release_tag%%+*}" in *-*) fail 'Latest 指向预发布，请显式指定 --version。' ;; esac
     }
+    check_timeout() {
+        # Older BusyBox timeout can send KILL directly but lacks GNU -k.
+        if timeout -k 1 2 true >/dev/null 2>&1; then
+            timeout_mode=grace
+        elif timeout -s KILL 2 true >/dev/null 2>&1; then
+            timeout_mode=kill
+        else
+            fail '需要支持 timeout -k 或 timeout -s KILL 的工具，请检查 BusyBox 或安装 coreutils-timeout。'
+        fi
+    }
+    bounded() {
+        if [ "$timeout_mode" = grace ]; then
+            timeout -k 2 "$@"
+        else
+            timeout -s KILL "$@"
+        fi
+    }
     read_agent_version() {
         # Limit both runtime and stdout before reading the version into the shell.
-        (ulimit -f 2 && timeout -k 2 10 "$1" version </dev/null > "$staging/version") || return 1
+        (ulimit -f 2 && bounded 10 "$1" version </dev/null > "$staging/version") || return 1
         cat "$staging/version"
     }
     probe_current_version() {
@@ -128,6 +145,7 @@ agent identity rejected; contact administrator
 手动恢复（默认路径）：
 1. OpenRC 执行 rc-service viorka-agent stop 和 rc-service viorka-agent status；
    systemd 执行 systemctl stop viorka-agent 和 systemctl is-active viorka-agent；
+   procd 执行 /etc/init.d/viorka-agent stop 和 /etc/init.d/viorka-agent status；
    无 init 容器执行 /root/.viorka-agent/viorka-agent container-service stop。
 2. 确认已停止，且 agent.json 的 state_dir 是安装目录下的 state 后，备份隔离：
    (set -eu; umask 077; cd "$HOME/.viorka-agent"; test -d state; test ! -L state;
@@ -141,6 +159,26 @@ HELP
     render_service() {
         if [ "$service_manager" = container ]; then
             printf '%s\n' '# Managed exclusively by Viorka Agent' 'container agent'
+            return
+        fi
+        if [ "$service_manager" = procd ]; then
+            cat <<'PROCD'
+#!/bin/sh /etc/rc.common
+# Managed exclusively by Viorka Agent
+START=99
+STOP=10
+USE_PROCD=1
+
+start_service() {
+    timeout 15 /root/.viorka-agent/viorka-agent config-check --config /root/.viorka-agent/agent.json --require-probe-only >/dev/null || exit 1
+    procd_open_instance
+    procd_set_param command /root/.viorka-agent/viorka-agent run --config /root/.viorka-agent/agent.json
+    procd_set_param term_timeout 20
+    procd_set_param stdout 1
+    procd_set_param stderr 1
+    procd_close_instance
+}
+PROCD
             return
         fi
         if [ "$service_manager" = systemd ]; then
@@ -251,11 +289,19 @@ RC
         if [ "${update_service:-0}" = 1 ]; then render_update_service; else render_service; fi
     }
     check_service_binary() {
-        if [ "$service_manager" = container ] && [ "$(timeout -k 2 10 "$1" container-service --supported 2>/dev/null || :)" != container.service.v1 ]; then
+        if [ "$service_manager" = container ] && [ "$(bounded 10 "$1" container-service --supported 2>/dev/null || :)" != container.service.v1 ]; then
             fail '容器后台模式需要支持 container-service 的 Agent 版本和可用的 Linux pidfd。'
         fi
-        if [ "$service_manager" = openrc ] && [ "$(timeout -k 2 10 "$1" version --openrc-syslog 2>/dev/null || :)" != openrc.syslog.v1 ]; then
+        if [ "$service_manager" = openrc ] && [ "$(bounded 10 "$1" version --openrc-syslog 2>/dev/null || :)" != openrc.syslog.v1 ]; then
             fail 'OpenRC 服务要求支持内置 syslog 的 Agent 版本。'
+        fi
+    }
+    check_install_config() {
+        if [ "$probe_only" -eq 1 ]; then
+            bounded 15 "$1" config-check --config "$2" --require-probe-only ||
+                fail '纯探针模式需要支持 --require-probe-only 的 Agent 和有效配置。请核对 agent.json，设置 "probe_only":true 并移除 engine 和 engine_session_limits；已有配置不会自动改写。' "$?"
+        else
+            "$1" config-check --config "$2" || fail '配置校验失败，请根据上方诊断检查配置后重试。' "$?"
         fi
     }
     backup_openrc_template() {
@@ -306,6 +352,93 @@ RC
         if [ "$created_install_dir" -eq 1 ]; then rmdir "$install_dir" 2>/dev/null || :; fi
         exit "$code"
     }
+    agent_running() {
+        for proc in /proc/[0-9]*/exe; do
+            executable=$(readlink "$proc" 2>/dev/null || :)
+            case "$executable" in "$1/viorka-agent"|"$1/viorka-agent (deleted)") return 0 ;; esac
+        done
+        return 1
+    }
+    # rc.common's disable removes S??/K?? entries. Refuse even dangling or
+    # nonstandard links before delegating enable/disable to it.
+    procd_links() {
+        for link in /etc/rc.d/[SK]??viorka-agent; do
+            if [ ! -e "$link" ] && [ ! -L "$link" ]; then continue; fi
+            [ "$1" != absent ] && [ -L "$link" ] || return 1
+            case "$link" in /etc/rc.d/S99viorka-agent|/etc/rc.d/K10viorka-agent) ;; *) return 1 ;; esac
+            case "$(readlink "$link")" in ../init.d/viorka-agent|"$service_file") ;; *) return 1 ;; esac
+        done
+        if [ "$1" = enabled ]; then
+            [ -L /etc/rc.d/S99viorka-agent ] && [ -L /etc/rc.d/K10viorka-agent ]
+        fi
+    }
+    # A successful rc.common status may just mean "active with no instances".
+    # Query only this service and verify the single instance's command, too.
+    read_procd_state() {
+        procd_info=$(bounded 5 "$ubus" call service list '{"name":"viorka-agent"}') || return 1
+        # Minimal OpenWrt BusyBox tr omits character class support.
+        if [ "$(printf '%s' "$procd_info" | tr -d ' \t\r\n')" = '{}' ]; then
+            procd_state=absent
+            return 0
+        fi
+        procd_command=$(printf '%s' "$procd_info" | jsonfilter -e '@["viorka-agent"].instances[*].command[*]') || return 1
+        [ "$procd_command" = '/root/.viorka-agent/viorka-agent
+run
+--config
+/root/.viorka-agent/agent.json' ] || return 1
+        procd_state=$(printf '%s' "$procd_info" | jsonfilter -e '@["viorka-agent"].instances[*].running') || return 1
+        case "$procd_state" in true|false) ;; *) return 1 ;; esac
+    }
+    running_procd() {
+        [ "$(cat /proc/1/comm 2>/dev/null || :)" = procd ] || [ "$(readlink /proc/1/exe 2>/dev/null || :)" = /sbin/procd ]
+    }
+    procd_preflight() {
+        probe_only=1
+        [ -r /etc/rc.common ] && [ -r /lib/functions/procd.sh ] || fail '缺少 OpenWrt 的 rc.common 或 procd.sh，请检查系统或使用 install --foreground --probe-only。'
+        for part in /etc /etc/init.d /etc/rc.d; do
+            [ -d "$part" ] && [ ! -L "$part" ] && [ "$(stat -c %u "$part")" = 0 ] || fail 'procd 服务目录必须归 root 所有且不能为符号链接。'
+            mode=$(stat -c %a "$part") || fail '无法检查 procd 服务目录权限。'
+            case "$mode" in *[2367][0-7]|*[0-7][2367]) fail 'procd 服务目录权限不安全。' ;; esac
+        done
+        for tool in jsonfilter flock cmp; do
+            command -v "$tool" >/dev/null || fail "procd 服务需要 $tool。"
+        done
+        cmp -s - /dev/null </dev/null || fail 'procd 服务模板校验需要支持 cmp -s 的工具。'
+        for ubus in /bin/ubus /sbin/ubus /usr/bin/ubus /usr/sbin/ubus; do
+            if [ -x "$ubus" ]; then break; fi
+        done
+        [ -x "$ubus" ] || fail 'procd 服务需要 ubus。'
+        read_procd_state || fail '无法核实 procd 服务状态或已有同名第三方实例，请检查 ubus。'
+        if [ ! -e "$service_file" ]; then
+            [ "$procd_state" = absent ] && procd_links absent || fail '存在非本安装器管理的 procd 实例或启动链接，拒绝接管。'
+        else
+            [ -x "$service_file" ] && procd_links existing || fail 'procd 服务文件不可执行或自启链接不符，拒绝接管。'
+        fi
+    }
+    procd_control() {
+        [ -f "$service_file" ] && [ ! -L "$service_file" ] && render_service | cmp -s - "$service_file" || return 1
+        IPKG_INSTROOT= bounded 30 "$service_file" "$1"
+    }
+    stop_procd() {
+        read_procd_state || return 1
+        if [ "$procd_state" = absent ]; then return 0; fi
+        procd_control stop || return 1
+        # Deletion is asynchronous. Let the old Agent save its ledger and
+        # release the state lock before a restart or identity change.
+        remaining=21
+        while [ "$remaining" -gt 0 ]; do
+            read_procd_state || return 1
+            if [ "$procd_state" = absent ] && ! agent_running /root/.viorka-agent; then return 0; fi
+            sleep 1
+            remaining=$((remaining - 1))
+        done
+        return 1
+    }
+    start_procd() {
+        read_procd_state && [ "$procd_state" = absent ] && procd_control start || return 1
+        sleep 1
+        read_procd_state && [ "$procd_state" = true ]
+    }
     service_preflight() {
         existing_service=0 existing_update_service=0 migrate_logging_service=0
         [ "$(uname -s)" = Linux ] || fail '后台服务仅支持 Linux。'
@@ -321,6 +454,7 @@ RC
             fi
         done
         command -v timeout >/dev/null || fail '后台服务安装需要 timeout。'
+        check_timeout
         in_container=0
         if [ -f /.dockerenv ] || [ -f /run/.containerenv ]; then in_container=1; fi
         if [ -d /run/systemd/system ] && command -v systemctl >/dev/null &&
@@ -339,6 +473,10 @@ RC
                 command -v "$tool" >/dev/null || fail "OpenRC 后台服务需要 $tool。"
             done
             [ ! -e /etc/conf.d/viorka-agent ] && [ ! -L /etc/conf.d/viorka-agent ] || fail '已有 OpenRC 配置，拒绝接管。'
+        elif running_procd; then
+            service_manager=procd
+            service_file=/etc/init.d/viorka-agent
+            procd_preflight
         elif [ "$in_container" = 1 ]; then
             service_manager=container
             service_file=/root/.viorka-agent/.container-service
@@ -346,7 +484,7 @@ RC
                 [ ! -e "$path" ] && [ ! -L "$path" ] || fail '检测到已有 init 服务，拒绝创建第二个 Agent 服务。'
             done
         else
-            fail '未检测到运行中的 systemd/OpenRC 或受支持的容器；请使用 install --foreground 或外部 supervisor。'
+            fail '未检测到运行中的 systemd/OpenRC/procd 或受支持的容器；请使用 install --foreground 或外部 supervisor。'
         fi
         if [ "$service_manager" != container ] && { [ -e /root/.viorka-agent/.container-service ] || [ -L /root/.viorka-agent/.container-service ]; }; then
             fail '检测到已有容器后台服务，请先用原方式卸载 Agent 服务。'
@@ -358,7 +496,7 @@ RC
             case "$mode" in *[2367][0-7]|*[0-7][2367]) fail '服务文件权限不安全。' ;; esac
             if render_service | cmp -s - "$service_file"; then
                 [ "$action" != service ] || fail '服务文件已存在，请使用服务管理器管理。'
-            elif render_update_service | cmp -s - "$service_file"; then
+            elif [ "$service_manager" != procd ] && render_update_service | cmp -s - "$service_file"; then
                 existing_update_service=1
                 [ "$action" != service ] || fail '服务文件已存在，请使用服务管理器管理。'
             elif [ "$service_manager" = openrc ] && render_service previous | cmp -s - "$service_file"; then
@@ -386,6 +524,8 @@ RC
                 timeout 15 systemctl is-active --quiet viorka-agent.service
         elif [ "$service_manager" = container ]; then
             container_service restart
+        elif [ "$service_manager" = procd ]; then
+            stop_procd && start_procd
         else
             timeout 45 rc-service viorka-agent restart && timeout 15 rc-service viorka-agent status
         fi
@@ -465,8 +605,9 @@ RC
     }
     prepare_engine_uninstaller() {
         command -v timeout >/dev/null || fail '卸载引擎需要 timeout。'
+        check_timeout
         engine_helper="$install_dir/viorka-agent"
-        if [ "$HOME" = /root ] && [ -x "$engine_helper" ] && [ "$(timeout -k 2 10 "$engine_helper" uninstall-engine --supported </dev/null 2>/dev/null)" = local-uninstall.v1 ]; then
+        if [ "$HOME" = /root ] && [ -x "$engine_helper" ] && [ "$(bounded 10 "$engine_helper" uninstall-engine --supported </dev/null 2>/dev/null)" = local-uninstall.v1 ]; then
             return
         fi
         # Older (or previously removed) Agents need the verified release helper.
@@ -481,7 +622,7 @@ RC
         fetch_agent_asset
         verify_agent_asset
         engine_helper="$staging/viorka-agent"
-        [ "$(timeout -k 2 10 "$engine_helper" uninstall-engine --supported </dev/null)" = local-uninstall.v1 ] || fail '该正式版本尚不支持本地引擎卸载。'
+        [ "$(bounded 10 "$engine_helper" uninstall-engine --supported </dev/null)" = local-uninstall.v1 ] || fail '该正式版本尚不支持本地引擎卸载。'
     }
     uninstall_agent() {
         [ "$(uname -s)" = Linux ] || fail '卸载脚本仅支持 Linux。'
@@ -545,6 +686,10 @@ RC
                     timeout 30 systemctl disable viorka-agent.service || fail '取消 Agent 开机自启失败，保留服务文件和程序。'
                 elif [ "$service_manager" = container ]; then
                     container_service stop || fail '停止容器 Agent 失败，保留服务文件和程序。'
+                elif [ "$service_manager" = procd ]; then
+                    stop_procd || fail '无法确认 procd Agent 已停止，保留服务文件和程序。'
+                    procd_links existing && procd_control disable && procd_links absent ||
+                        fail '无法确认 procd Agent 开机自启已取消，保留服务文件和程序。'
                 else
                     timeout 45 rc-service viorka-agent stop || fail '停止 Agent 服务失败，保留服务文件和程序。'
                     status_code=0
@@ -609,7 +754,7 @@ RC
             if [ "$service_manager" = systemd ]; then
                 timeout 30 systemctl daemon-reload || fail '刷新 systemd 失败；服务文件可能已移除，程序已保留，请重试卸载。'
             fi
-            if [ "$existing_service" -eq 0 ] && [ "$service_manager" = openrc ]; then
+            if [ "$existing_service" -eq 0 ] && { [ "$service_manager" = openrc ] || [ "$service_manager" = procd ]; }; then
                 end_step "跳过（无服务文件）"
             else
                 end_step
@@ -692,6 +837,17 @@ RC
                 fi
                 print_openrc_log_commands
                 ;;
+            procd)
+                printf '  状态：/etc/init.d/viorka-agent status\n'
+                if [ "$command_detail" = full ]; then
+                    printf '  启动：/etc/init.d/viorka-agent start\n'
+                    printf '  停止：/etc/init.d/viorka-agent stop\n'
+                    printf '  重启：/etc/init.d/viorka-agent restart\n'
+                fi
+                printf "  最近日志：logread | grep 'viorka-agent' | tail -n 100\n"
+                printf "  实时日志：logread -f | grep 'viorka-agent'\n"
+                printf '  procd 仅运行探针，不支持 Panel 自更新。\n'
+                ;;
             container)
                 printf '  状态：/root/.viorka-agent/viorka-agent container-service status\n'
                 printf '  启动：/root/.viorka-agent/viorka-agent container-service start\n'
@@ -735,6 +891,23 @@ RC
             begin_step "配置并启动 $service_manager 服务"
         fi
         check_service_binary ./viorka-agent
+        if [ "$service_manager" = procd ]; then
+            if [ "$existing_service" -eq 0 ]; then
+                (set -C; render_service > "$service_file") || fail '创建 procd 服务失败，身份已保留。'
+                chmod 755 "$service_file"
+            fi
+            procd_links existing && procd_control enable && procd_control enabled && procd_links enabled ||
+                fail '无法确认 procd Agent 开机自启，请检查 /etc/rc.d。'
+            if [ "$existing_service" -eq 1 ]; then
+                restart_service || fail 'procd Agent 服务重启或状态检查失败，请检查 logread。'
+                service_result='已重启，状态检查通过 (procd)'
+            else
+                start_procd || fail 'procd Agent 启动失败；身份已保留，请检查 logread，勿重新注册。'
+                service_result='已启动并设为开机自启 (procd)'
+            fi
+            end_step
+            return
+        fi
         if [ "$service_manager" = container ]; then
             if [ "${existing_service:-0}" -eq 1 ]; then
                 restart_service || fail '容器 Agent 重启失败，请查看 container.log。'
@@ -792,9 +965,9 @@ RC
     command_detail=full
     url_given=0 ca_given=0
     action=${1:-}
-    case "$action" in install|service|uninstall) ;; *) fail '用法：sh install.sh install --url=https://panel.example.com [--engine=realm|sing-box|xray] [--token=TOKEN] [--version=vX.Y.Z] [--github-proxy=https://proxy.example.com] [--ca-file=/path/ca.pem] [--foreground] [--reenroll-node=ID] [--registration] [--token-stdin]；已有安装转后台：sh install.sh service；卸载：sh install.sh uninstall [--foreground] [--full]' ;; esac
+    case "$action" in install|service|uninstall) ;; *) fail '用法：sh install.sh install --url=https://panel.example.com [--probe-only | --engine=realm|sing-box|xray] [--version=vX.Y.Z] [--github-proxy=https://proxy.example.com] [--ca-file=/path/ca.pem] [--foreground] [--reenroll-node=ID] [--registration] [--token-stdin]；已有安装转后台：sh install.sh service；卸载：sh install.sh uninstall [--foreground] [--full]' ;; esac
     shift
-    panel_url= release_tag= github_proxy= ca_file= engine_profile= enrollment_token= token_supplied=0 foreground=0 reenroll_node= registration=0 token_stdin=0 full=0
+    panel_url= release_tag= github_proxy= ca_file= engine_profile= probe_only=0 enrollment_token= token_supplied=0 foreground=0 reenroll_node= registration=0 token_stdin=0 full=0
     for arg do
         plain_text "$arg"
         if [ "$action" = uninstall ]; then
@@ -818,6 +991,9 @@ RC
                     fail '--github-proxy 需要 HTTPS 前缀，可带端口和路径，不含凭证、查询或片段。'
                 while [ "${github_proxy%/}" != "$github_proxy" ]; do github_proxy=${github_proxy%/}; done ;;
             --ca-file=*) ca_file=${arg#*=}; ca_given=1 ;;
+            --probe-only)
+                [ "$action" = install ] && [ "$probe_only" -eq 0 ] || fail '--probe-only 只接受一次安装参数。'
+                probe_only=1 ;;
             --engine=*)
                 [ "$action" = install ] && [ -z "$engine_profile" ] || fail '--engine 只接受一次安装参数。'
                 engine_profile=${arg#*=}
@@ -826,11 +1002,12 @@ RC
                 [ "$token_supplied" -eq 0 ] || fail '请勿重复指定 --token。'
                 enrollment_token=${arg#*=}
                 token_supplied=1 ;;
-            *) fail '不支持的参数。仅支持 --url、--token、--version、--github-proxy、--ca-file、--engine、--foreground、--reenroll-node、--registration、--token-stdin。' ;;
+            *) fail '不支持的参数。仅支持 --url、--token、--version、--github-proxy、--ca-file、--engine、--probe-only、--foreground、--reenroll-node、--registration、--token-stdin。' ;;
         esac
     done
     unset arg
     set --
+    [ "$probe_only" -eq 0 ] || [ -z "$engine_profile" ] || fail '--probe-only 与 --engine 不能同时使用。'
     if [ "$action" = uninstall ]; then
         uninstall_agent
         return
@@ -852,10 +1029,13 @@ RC
         if grep -Eq '"node_id"[[:space:]]*:[[:space:]]*""' state/identity.json; then
             fail '注册尚未完成，请先使用原配置和密钥完成 register，再安装服务。'
         fi
+        if [ "$service_manager" = procd ] && agent_running /root/.viorka-agent; then
+            fail '请先停止前台 Agent 或外部 supervisor 后再创建 procd 服务。'
+        fi
         total=2
         heading 执行步骤
         begin_step "校验 Agent 配置"
-        ./viorka-agent config-check --config agent.json || fail '请检查 Agent 配置后重试。' "$?"
+        check_install_config ./viorka-agent agent.json
         end_step
         install_service
         heading "后台服务配置完成"
@@ -887,9 +1067,20 @@ RC
     fi
     [ "$(uname -s)" = Linux ] || fail '此安装包仅支持 Linux。macOS 开发请从源码构建 Agent。'
     detect_arch
+    if [ -n "$engine_profile" ]; then
+        [ "$(id -u)" -eq 0 ] || fail '托管引擎需要 root，请移除 --engine 或使用 --probe-only。'
+        if running_procd; then fail 'procd 仅支持纯探针，请移除 --engine。'; fi
+    fi
+    missing=
     for tool in curl sha256sum stat readlink cmp mktemp timeout; do
-        command -v "$tool" >/dev/null || fail "请先安装 $tool。"
+        command -v "$tool" >/dev/null || missing="${missing:+$missing }$tool"
     done
+    if [ -n "$missing" ]; then
+        if running_procd; then
+            fail "OpenWrt 缺少 $missing。请从固件软件源补齐，stat 和 timeout 可分别由 coreutils-stat 和 coreutils-timeout 提供。"
+        fi
+        fail "请先安装 $missing。"
+    fi
     case "${HOME:-}" in /*) ;; *) fail 'HOME 必须为绝对路径。' ;; esac
     plain_text "$HOME"
     plain_text "$ca_file"
@@ -901,7 +1092,7 @@ RC
     if [ ! -e "$install_dir" ] && { [ -e "$HOME/.local/share/viorka-agent" ] || [ -L "$HOME/.local/share/viorka-agent" ]; }; then
         fail '检测到旧目录 ~/.local/share/viorka-agent；请先按 packaging/README.md 迁移配置与身份到 ~/.viorka-agent，勿重复注册。'
     fi
-    if [ "$foreground" -eq 0 ]; then service_preflight; fi
+    if [ "$foreground" -eq 0 ]; then service_preflight; else check_timeout; fi
     # Validate even foreground paths before writing or executing anything there.
     for path in "$HOME" "$install_dir" "$install_dir/state"; do
         [ ! -L "$path" ] || fail '安装路径不能包含符号链接。'
@@ -970,6 +1161,8 @@ RC
                 printf '排查：journalctl -u viorka-agent -n 100 --no-pager\n' >&2
             elif [ "$service_manager" = container ]; then
                 printf '排查：tail -n 100 /root/.viorka-agent/container.log\n' >&2
+            elif [ "$service_manager" = procd ]; then
+                printf "排查：/etc/init.d/viorka-agent status 和 logread | grep 'viorka-agent'\n" >&2
             else
                 printf '排查：rc-service viorka-agent status\n' >&2
                 print_openrc_log_commands >&2
@@ -1036,10 +1229,7 @@ RC
         fi
     fi
     running=0
-    for proc in /proc/[0-9]*/exe; do
-        executable=$(readlink "$proc" 2>/dev/null || :)
-        case "$executable" in "$install_dir/viorka-agent"|"$install_dir/viorka-agent (deleted)") running=1 ;; esac
-    done
+    if agent_running "$install_dir"; then running=1; fi
     [ "$running" -eq 0 ] || [ "$registered" -eq 1 ] || fail 'Agent 正在运行但身份不完整，请先检查已有进程。'
     if [ "$running" -eq 1 ] && [ "$foreground" -eq 0 ] && [ "${existing_service:-0}" -eq 0 ]; then
         fail '检测到未由本安装器服务管理的 Agent，请先停止前台进程再转为后台。'
@@ -1079,6 +1269,7 @@ RC
     fi
     printf '  进程检查          %s\n' "$process_status"
     printf '  运行方式          %s\n' "${service_manager:-前台}"
+    if [ "$probe_only" -eq 1 ]; then printf '  节点模式          纯探针（不托管引擎）\n'; fi
     if [ "$foreground" -eq 0 ]; then
         if [ "${existing_service:-0}" -eq 1 ]; then
             printf '  服务操作          重启已有服务\n'
@@ -1105,12 +1296,13 @@ RC
         config_path="$staging/agent.json"
         engine_json=
         if [ -n "$engine_profile" ]; then engine_json=,"\"engine\":\"$engine_profile\""; fi
+        if [ "$probe_only" -eq 1 ]; then engine_json=',"probe_only":true'; fi
         printf '{"panel_url":"%s","node_name":"viorka-node","state_dir":"%s/state","log_level":"warn","ca_file":"%s"%s}\n' \
             "$panel_url" "$(json_string "$install_dir")" "$(json_string "$ca_file")" "$engine_json" > "$config_path"
     elif [ -n "$engine_profile" ]; then
         fail '已有配置。请在 agent.json 中显式设置 engine，再重启 Agent。'
     fi
-    "$candidate" config-check --config "$config_path" >/dev/null || fail '配置校验失败，请根据上方诊断检查配置后重试。' "$?"
+    check_install_config "$candidate" "$config_path" >/dev/null
     check_service_binary "$candidate"
     end_step
     if [ "$reinstall" -eq 1 ]; then
@@ -1123,6 +1315,8 @@ RC
                 case "$active_state" in inactive|failed) ;; *) fail 'Agent 服务尚未停止，未覆盖数据。' ;; esac
             elif [ "$service_manager" = container ]; then
                 container_service stop || fail '停止容器 Agent 失败。'
+            elif [ "$service_manager" = procd ]; then
+                stop_procd || fail '无法确认 procd Agent 已停止，未覆盖数据。'
             else
                 timeout 45 rc-service viorka-agent stop || fail '停止 Agent 管理服务失败。'
                 status_code=0
@@ -1130,12 +1324,7 @@ RC
                 [ "$status_code" -eq 3 ] || fail '无法确认 OpenRC Agent 已停止，未覆盖数据。'
             fi
         fi
-        for proc in /proc/[0-9]*/exe; do
-            executable=$(readlink "$proc" 2>/dev/null || :)
-            case "$executable" in "$install_dir/viorka-agent"|"$install_dir/viorka-agent (deleted)")
-                fail 'Agent 仍在运行，请先停止前台 Agent 或外部 supervisor 后重试。' ;;
-            esac
-        done
+        if agent_running "$install_dir"; then fail 'Agent 仍在运行，请先停止前台 Agent 或外部 supervisor 后重试。'; fi
         [ ! -L state/agent.lock ] || fail '状态锁不能为符号链接。'
         [ ! -e state/agent.lock ] || [ -f state/agent.lock ] || fail '状态锁类型不安全。'
         exec 9>>state/agent.lock
@@ -1170,6 +1359,8 @@ RC
             timeout 45 systemctl stop viorka-agent.service || fail '停止 Agent 管理服务失败。'
         elif [ "$service_manager" = container ]; then
             container_service stop || fail '停止容器 Agent 失败。'
+        elif [ "$service_manager" = procd ]; then
+            stop_procd || fail '无法确认 procd Agent 已停止，未换钥。'
         else
             timeout 45 rc-service viorka-agent stop || fail '停止 Agent 管理服务失败。'
         fi

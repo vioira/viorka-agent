@@ -19,8 +19,8 @@ Agent 常运行于具备较高权限的 VPS/NAT 节点。所有来自 Panel 或�
 
 - **无托管引擎场景**：Agent 自身采集主机监控（Linux `/proc`、`/sys`）、执行 `node.inspect` / `traffic.calibrate` 和前台运行（`install.sh install --foreground`）均不要求 root 权限。
 - **后台服务与托管引擎场景**：
-  - 官方 `install.sh` 默认后台安装要求 root、`HOME=/root` 及受支持的后台模式（systemd、OpenRC 或无 init 容器），拒绝安装路径包含符号链接或可由非 root 写入。
-  - 托管代理引擎（`engine.manage.v9`）要求 Linux `amd64`/`arm64`、root 和受支持的后台模式。容器直接启动模式使用私有文件锁核实活进程，并通过 pidfd 发送停止信号。签名自更新（`agent.update.v1`）还要求 Agent 自身的后台服务通过模板完整性检查，并由更新监管进程启动。
+  - 官方 `install.sh` 默认后台安装要求 root、`HOME=/root` 及受支持的后台模式（systemd、OpenRC、仅探针的 procd 或无 init 容器），拒绝安装路径包含符号链接或可由非 root 写入。
+  - 托管代理引擎（`engine.manage.v9`）要求 Linux `amd64`/`arm64`、root、未启用 `probe_only` 和受支持的引擎管理环境（systemd、OpenRC 或无 init 容器）。容器直接启动模式使用私有文件锁核实活进程，并通过 pidfd 发送停止信号。签名自更新（`agent.update.v1`）还要求 Agent 自身的后台服务通过模板完整性检查，并由更新监管进程启动。
   - 托管引擎的 systemd unit 启用 `NoNewPrivileges=true`、`UMask=0077`，OpenRC 脚本启用 `umask=0077`，并将业务 stdout/stderr 导向 `/dev/null`。
 
 ## 3. 签名自更新安全（`agent.update.v1`）
@@ -43,6 +43,6 @@ Panel 触发的托管自更新仅在同时满足以下前提时宣告并执行�
 `sh install.sh uninstall`（前台安装追加 `--foreground`）严格遵循以下边界：
 
 - 仅处理与安装器模板字节匹配且权限安全的 `viorka-agent` 系统服务；拒绝接管自定义服务或存在覆盖配置的服务。
-- 停止并禁用 Agent 服务（OpenRC 逐 runlevel 清理）后，通过 `/proc/[0-9]*/exe` 核对无本路径残留进程，再删除服务文件、Agent 二进制与自更新元数据。
+- 停止并禁用 Agent 服务（OpenRC 逐 runlevel 清理，procd 核对 ubus 实例命令和开机链接）后，通过 `/proc/[0-9]*/exe` 核对无本路径残留进程，再删除服务文件、Agent 二进制与自更新元数据。
 - 默认保留 `agent.json`、`state/` 目录（含身份、设置、流量账本与任务日志）及代理引擎。终端中可以按引擎选择卸载，再选择是否保留配置。显式使用 `--full` 会卸载全部有托管状态记录的引擎及其服务，并删除默认路径下的 Agent 和引擎配置。
 - 引擎卸载先锁定 Agent 状态，再核对托管记录和服务模板。第三方代理、云商 NAT 端口映射和 Panel 节点记录仍由各自的管理入口处理。

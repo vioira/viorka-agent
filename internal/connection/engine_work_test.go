@@ -21,16 +21,21 @@ import (
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
-// The worker simulates an accepted slow engine operation. Exercise real TLS
-// handshakes and attempt fencing without operating the host service manager.
-func TestEngineTaskReattachesWithoutDelayingReconnect(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
+func inspectEngineTask() v1.TaskDispatch {
 	first := uint64(1)
 	d := v1.TaskDispatch{TaskID: "test-task", Operation: "engine.inspect", ResourceKind: "engine", ResourceID: "engine", IdempotencyKey: "test-key", Attempt: &first, DeadlineAt: time.Now().Add(time.Minute).UTC(), Engine: &v1.EngineCommand{Name: "realm", Version: v1.EngineMinimumVersion("realm"), Revision: 1, RunIntent: "stopped", Services: []*v1.EngineService{}}}
 	data, _ := json.Marshal(d.Engine)
 	hash := sha256.Sum256(data)
 	d.ConfigSHA256 = hex.EncodeToString(hash[:])
+	return d
+}
+
+// The worker simulates an accepted slow engine operation. Exercise real TLS
+// handshakes and attempt fencing without operating the host service manager.
+func TestEngineTaskReattachesWithoutDelayingReconnect(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	d := inspectEngineTask()
 	release := make(chan struct{})
 	var attempts atomic.Uint64
 	serverErr := make(chan error, 2)
@@ -93,7 +98,7 @@ func TestEngineTaskReattachesWithoutDelayingReconnect(t *testing.T) {
 		}()
 	}))
 	defer server.Close()
-	client := &Client{cfg: config.Local{PanelURL: server.URL}, http: server.Client(), runCtx: ctx}
+	client := &Client{cfg: config.Local{PanelURL: server.URL}, http: server.Client(), runCtx: ctx, supportsEngines: func() bool { return true }}
 	defer client.Close()
 	client.sessions.current = sessionCredential{Token: strings.Repeat("a", 64), ExpiresAt: time.Now().Add(15 * time.Minute)}
 	client.engineWork = startEngineWork(ctx, d, func(ctx context.Context, d v1.TaskDispatch) (v1.TaskReply, error) {
