@@ -21,7 +21,7 @@ import (
 
 func TestDoctorExplicitChecks(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "agent.json")
-	if err := os.WriteFile(path, []byte(`{"panel_url":"https://panel.example.com","node_name":"node","state_dir":"/unused","dns_fallback_servers":["127.0.0.1:5353"]}`), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"panel_url":"https://panel.example.com","node_name":"node","state_dir":"/unused","probe_only":true,"dns_fallback_servers":["127.0.0.1:5353"]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {

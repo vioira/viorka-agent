@@ -7,11 +7,22 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
-
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
+	"math/big"
+	"net"
+	"net/http"
+	"os"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
 	"github.com/coder/websocket"
 	"github.com/vioira/viorka-agent/internal/collector"
 	"github.com/vioira/viorka-agent/internal/config"
@@ -24,17 +35,6 @@ import (
 	"github.com/vioira/viorka-agent/internal/updater"
 	"github.com/vioira/viorka-agent/internal/version"
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
-	"io"
-	"log/slog"
-	"math/big"
-	"net"
-	"net/http"
-	"os"
-	"runtime"
-	"strings"
-	"sync"
-	"sync/atomic"
-	"time"
 )
 
 var ErrIdentityRejected = errors.New("agent identity rejected; contact administrator")
@@ -89,6 +89,9 @@ type Client struct {
 }
 
 func New(cfg config.Local, s *state.Store) (*Client, error) {
+	if platform.ProbeOnly() {
+		cfg.ProbeOnly = true
+	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -208,12 +211,16 @@ func ID() string {
 // re-enters the stable launcher even if the last acknowledgement was lost.
 var ErrUpdatePending = errors.New("managed Agent update pending")
 
-func (c *Client) Run(ctx context.Context) (runErr error) {
+func (c *Client) Run(ctx context.Context) error {
+	return c.RunWithReady(ctx, nil)
+}
+
+// RunWithReady reports local readiness after validating identity and loading
+// persistent state. A temporary Panel outage must not block service startup.
+func (c *Client) RunWithReady(ctx context.Context, ready func() error) (runErr error) {
 	c.lifecycle().Info("Agent starting; connecting to Panel")
-	if runtime.GOOS == "linux" {
-		if _, err := c.cpuCores.observe(time.Now(), 0, collector.LogicalCPUs); err != nil {
-			c.log().Warn("CPU affinity unavailable", "error", err)
-		}
+	if _, err := c.cpuCores.observe(time.Now(), 0, collector.LogicalCPUs); err != nil {
+		c.log().Warn("logical CPU count unavailable", "error", err)
 	}
 	defer func() {
 		if errors.Is(runErr, ErrUpdatePending) {
@@ -247,6 +254,11 @@ func (c *Client) Run(ctx context.Context) (runErr error) {
 	}
 	if err = updater.Ready(); err != nil {
 		return err
+	}
+	if ready != nil {
+		if err := ready(); err != nil {
+			return err
+		}
 	}
 	exec.Logger = c.log()
 	exec.EngineProfile = c.cfg.Engine
@@ -381,11 +393,9 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 	if !c.cfg.ProbeOnly {
 		capabilities = append(capabilities, v1.RealityProbeCapability)
 	}
-	if runtime.GOOS == "linux" {
-		capabilities = append(capabilities, "node.cpu_cores.v1")
-		if c.telemetryEnabled {
-			capabilities = append(capabilities, v1.ResourceCapability)
-		}
+	capabilities = append(capabilities, "node.cpu_cores.v1")
+	if runtime.GOOS == "linux" && c.telemetryEnabled {
+		capabilities = append(capabilities, v1.ResourceCapability)
 	}
 	canUpdate := updater.CanUpdate(ctx)
 	delivery := canUpdate && updater.SupportsDelivery(ctx)
@@ -504,7 +514,7 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 	}
 	var sentCPUs uint64
 	if ack.KnownCPUCores != nil {
-		if runtime.GOOS != "linux" || *ack.KnownCPUCores > 65536 {
+		if *ack.KnownCPUCores > 65536 {
 			return connectionError("handshake", "invalid_cpu_capability", nil)
 		}
 		sentCPUs = *ack.KnownCPUCores

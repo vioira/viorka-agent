@@ -1,0 +1,86 @@
+# Offline Windows bootstrap fixture. Replace the release transport, destination
+# and service query in a private test copy. Never run the actual Agent or SCM.
+$ErrorActionPreference = 'Stop'
+$dir = Join-Path ([IO.Path]::GetTempPath()) ('viorka-test-' + [guid]::NewGuid().ToString('N'))
+$null = New-Item -ItemType Directory -Path $dir
+try {
+    $source = Join-Path $dir 'fixture.go'
+    $fixture = Join-Path $dir 'fixture.exe'
+    $marker = Join-Path $dir 'called'
+    @'
+package main
+
+import (
+    "fmt"
+    "io"
+    "os"
+    "runtime"
+    "strings"
+)
+
+func main() {
+    if len(os.Args) == 2 && os.Args[1] == "version" {
+        fmt.Printf("viorka-agent 1.2.3 (windows/%s)\n", runtime.GOARCH)
+        return
+    }
+    b,err:=io.ReadAll(io.LimitReader(os.Stdin,130))
+    if err!=nil || strings.TrimSpace(string(b))!=strings.Repeat("a",64) ||
+        strings.Join(os.Args[1:]," ")!="probe-install --url=https://panel.test --registration --token-stdin" {
+        os.Exit(3)
+    }
+    if os.WriteFile(os.Getenv("VIORKA_FIXTURE_MARKER"),[]byte("called"),0600)!=nil {os.Exit(4)}
+}
+'@ | Set-Content -LiteralPath $source -Encoding Ascii
+    $env:VIORKA_FIXTURE_MARKER = $marker
+    go build -o $fixture $source
+    if ($LASTEXITCODE) { throw 'Fixture build failed' }
+    $script = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\install.ps1'))
+    [void][scriptblock]::Create($script)
+    $script = $script.Replace("[Environment]::GetFolderPath('ProgramFiles')", '$dir')
+    $script = $script.Replace('Get-Service -Name ViorkaAgent', 'Test-Path -LiteralPath $marker')
+    # PowerShell Core on a development Mac can run the same offline checks.
+    # Substitute only the Windows-specific privilege, registry and DLL paths.
+    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
+        $before = $script.IndexOf('$principal = ')
+        $after = $script.IndexOf('if ($Url -and')
+        if ($before -lt 0 -or $after -lt $before) { throw 'Unexpected privilege check' }
+        $script = $script.Substring(0,$before) + $script.Substring($after)
+        $hostMachine = (go env GOARCH).ToUpperInvariant()
+        $script = $script -replace '(?m)^    \$machine = .*$', '    $machine = $hostMachine'
+        $script = $script -replace '(?m)^    \$curl = .*$', ''
+    }
+    $start = $script.IndexOf('    function Get-ProbeAsset(')
+    $end = $script.IndexOf('    if (!$Version)')
+    if ($start -lt 0 -or $end -le $start -or $script.Contains('GetFolderPath(')) { throw 'Unexpected installer structure' }
+    $fakeDownload = @'
+    function Get-ProbeAsset([string]$Source,[string]$Destination,[int]$Limit) {
+        if (!$Source.EndsWith("viorka-agent-windows-$arch.exe") -and !$Source.EndsWith("viorka-agent-windows-$arch.exe.sha256")) { throw 'Wrong asset URL' }
+        if ($Source.EndsWith('.sha256')) {
+            $hash = if ($badHash) { '0' * 64 } else { (Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash }
+            Set-Content -LiteralPath $Destination -Value $hash -Encoding ASCII
+        } else {
+            Copy-Item -LiteralPath $fixture -Destination $Destination
+        }
+    }
+'@
+    $run = [scriptblock]::Create($script.Substring(0,$start) + $fakeDownload + "`n" + $script.Substring($end))
+    foreach ($scenario in @('hash','version','good')) {
+        $badHash = $scenario -eq 'hash'
+        $tag = if ($scenario -eq 'version') { 'v1.2.4' } else { 'v1.2.3' }
+        try {
+            ('a' * 64) | & $run -Url 'https://panel.test' -Version $tag -Registration -TokenStdin
+            if ($scenario -ne 'good') { throw 'Bad candidate accepted' }
+        } catch {
+            if (($scenario -eq 'hash' -and $_.Exception.Message -eq 'SHA-256 mismatch.') -or
+                ($scenario -eq 'version' -and $_.Exception.Message -eq 'Version or platform mismatch.')) {
+                if (Test-Path -LiteralPath $marker) { throw 'Invalid candidate executed' }
+                continue
+            }
+            throw
+        }
+        if (!(Test-Path -LiteralPath $marker)) { throw 'Missing install invocation' }
+    }
+} finally {
+    Remove-Item Env:VIORKA_FIXTURE_MARKER -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $dir -Recurse -Force
+}

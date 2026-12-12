@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -95,11 +96,14 @@ func TestProbeOnlySession(t *testing.T) {
 					return
 				}
 				for _, capability := range hello.Capabilities {
+					if runtime.GOOS != "linux" && (capability == v1.AgentUpdateCapability || capability == v1.UpdateDeliveryCapability || capability == v1.ResourceCapability) {
+						t.Errorf("unsupported native capability %q", capability)
+					}
 					if strings.HasPrefix(capability, "engine.") && !(tc.unsupported && capability == v1.RealityProbeCapability) {
 						t.Errorf("unexpected engine capability %q", capability)
 					}
 				}
-				for _, capability := range []string{"node.inspect", "node.inventory.v1", v1.TelemetryCapability, v1.TrafficCapability, v1.TCPProbeCapability, v1.ICMPProbeCapability} {
+				for _, capability := range []string{"node.inspect", "node.inventory.v1", "node.cpu_cores.v1", v1.TelemetryCapability, v1.TrafficCapability, v1.TCPProbeCapability, v1.ICMPProbeCapability} {
 					if !slices.Contains(hello.Capabilities, capability) {
 						t.Errorf("missing node capability %q", capability)
 					}

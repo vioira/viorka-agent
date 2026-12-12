@@ -9,7 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"syscall"
+	"strings"
 )
 
 type Identity struct {
@@ -28,47 +28,49 @@ func Open(dir string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err = os.MkdirAll(absolute, 0700); err != nil {
+	if err = makePrivateDir(absolute); err != nil {
 		return nil, err
 	}
-	resolved, err := filepath.EvalSymlinks(absolute)
+	if err = checkPrivateDir(absolute); err != nil {
+		return nil, err
+	}
+	// Keep subsequent accesses tied to the resolved directory even if a
+	// parent alias changes (notably /var on Darwin).
+	absolute, err = filepath.EvalSymlinks(absolute)
 	if err != nil {
 		return nil, err
 	}
-	if leaf, e := os.Lstat(absolute); e != nil || leaf.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("state directory must not be a symlink")
-	}
-	absolute = resolved
-	info, err := os.Stat(absolute)
+	f, err := openPrivate(filepath.Join(absolute, "agent.lock"), true, 4096)
 	if err != nil {
-		return nil, err
-	}
-	if info.Mode().Perm()&0077 != 0 {
-		return nil, fmt.Errorf("state directory must have mode 0700")
-	}
-	// Engine and supervisor processes must not retain the lock after Agent exits.
-	fd, err := syscall.Open(filepath.Join(absolute, "agent.lock"), syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
-	if err != nil {
-		return nil, err
-	}
-	f := os.NewFile(uintptr(fd), "agent.lock")
-	if err = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		f.Close()
-		return nil, fmt.Errorf("state directory already in use: %w", err)
+		return nil, fmt.Errorf("state directory already in use or lock unsafe: %w", err)
 	}
 	return &Store{absolute, f}, nil
 }
 func (s *Store) Close() error { return s.lock.Close() }
+func validName(name string) bool {
+	return filepath.IsLocal(name) && filepath.Base(name) == name && name != "." && !strings.ContainsAny(name, "/\\:")
+}
+func (s *Store) openRead(name string, limit int64) (*os.File, error) {
+	if !validName(name) {
+		return nil, fmt.Errorf("invalid state file name")
+	}
+	if err := checkPrivateDir(s.dir); err != nil {
+		return nil, err
+	}
+	return openPrivate(filepath.Join(s.dir, name), false, limit)
+}
+
+// ReadServiceConfig validates the installer's private directory and config
+// without competing with its installation lock while it starts the service.
+func ReadServiceConfig(path string, v any) error {
+	if !filepath.IsAbs(path) || filepath.Base(path) != "agent.json" {
+		return errors.New("invalid service configuration path")
+	}
+	return (&Store{dir: filepath.Dir(path)}).Read("agent.json", v)
+}
+
 func (s *Store) Read(name string, v any) error {
-	path := filepath.Join(s.dir, name)
-	info, err := os.Lstat(path)
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 4*1024*1024 {
-		return fmt.Errorf("unsafe state file")
-	}
-	f, err := os.Open(path)
+	f, err := s.openRead(name, 4<<20)
 	if err != nil {
 		return err
 	}
@@ -85,11 +87,18 @@ func (s *Store) Read(name string, v any) error {
 	return nil
 }
 func (s *Store) Write(name string, v any) error {
+	if err := checkPrivateDir(s.dir); err != nil {
+		return err
+	}
 	return WriteFile(s.dir, name, v)
 }
 
 // WriteFile publishes JSON atomically in a caller-owned private directory.
 func WriteFile(dirPath, name string, v any) error {
+	if !validName(name) || name == "agent.lock" {
+		return fmt.Errorf("invalid state file name")
+	}
+
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -97,7 +106,7 @@ func WriteFile(dirPath, name string, v any) error {
 	if len(b) > 4*1024*1024 {
 		return fmt.Errorf("state capacity exceeded")
 	}
-	f, err := os.CreateTemp(dirPath, ".pending-")
+	f, err := createPrivateTemp(dirPath)
 	if err != nil {
 		return err
 	}
@@ -112,15 +121,7 @@ func WriteFile(dirPath, name string, v any) error {
 	if err = f.Close(); err != nil {
 		return err
 	}
-	if err = os.Rename(f.Name(), filepath.Join(dirPath, name)); err != nil {
-		return err
-	}
-	dir, err := os.Open(dirPath)
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	return dir.Sync()
+	return publishFile(dirPath, f.Name(), filepath.Join(dirPath, name))
 }
 func (s *Store) Identity(origin string, create bool) (Identity, error) {
 	var v Identity

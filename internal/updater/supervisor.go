@@ -1,3 +1,5 @@
+//go:build !windows
+
 package updater
 
 import (
@@ -6,7 +8,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	v1 "github.com/vioira/viorka-agent/protocol/v1"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -17,6 +18,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
 func serviceMatches(ctx context.Context) bool {
@@ -329,4 +332,32 @@ func (s *supervisor) recover(ctx context.Context, r receipt) error {
 		r.Diagnostic = &v1.UpdateDiagnostic{Stage: "activate", Reason: "interrupted"}
 	}
 	return s.restore(ctx, r)
+}
+
+// The service launcher passes its locked descriptor across exec. All later
+// children must close it on exec, including the next transaction launcher.
+var directService = adoptServiceLock()
+
+func adoptServiceLock() bool {
+	fd, err := strconv.Atoi(os.Getenv("VIORKA_SERVICE_LOCK_FD"))
+	if err != nil || fd < 3 || os.Getenv("VIORKA_SUPERVISED") != "service" {
+		return false
+	}
+	lock, err := os.Readlink("/proc/self/fd/" + strconv.Itoa(fd))
+	if err != nil || lock != installDir+"/.supervisor-lock" {
+		return false
+	}
+	syscall.CloseOnExec(fd)
+	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return false
+	}
+	self, err := os.Readlink("/proc/self/exe")
+	if err != nil || self != installDir+"/viorka-agent" {
+		return false
+	}
+	parent, err := os.Readlink("/proc/" + strconv.Itoa(os.Getppid()) + "/exe")
+	if err != nil {
+		return false
+	}
+	return parent == "/sbin/supervise-daemon" || (os.Getppid() == 1 && filepath.Base(parent) == "systemd")
 }

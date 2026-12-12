@@ -13,7 +13,17 @@ Agent 仅实现 **Telemetry v3**（`node.telemetry.v3`），已移除旧版 v1/v
 
 ## 2. 采集分组与口径
 
-所有 Linux 主机采集直接读取 `/proc` 与 `/sys`（受限读取 256 KiB），不调用外部命令，不要求 root。非 Linux 平台显式返回 `unsupported_platform`，缺失或失败字段通过错误码与空值表达，不补零。
+各平台共用采样时序、计数器回退检测、流量校准、账本和补传逻辑。缺失或失败字段通过错误码与空值表达，不补零。下表的文件路径和整盘 I/O 统计适用于 Linux。Linux 直接读取 `/proc` 与 `/sys`，不调用外部命令。
+
+| 原生探针 | CPU、内存和系统信息 | 网络与存储 |
+| --- | --- | --- |
+| FreeBSD | `kern.cp_time`、VM 页计数和交换设备、启动时间、进程表、负载、系统版本 | 路由接口表的 64 位字节计数、TCP/UDP PCB 数、根文件系统容量 |
+| macOS | Mach 累计 CPU 时间和 VM 统计、交换空间、启动会话 UUID、进程表、负载、系统版本 | `NET_RT_IFLIST2` 的 64 位字节计数、TCP/UDP PCB 数、根文件系统容量 |
+| Windows | 系统时间、物理内存、分页文件、启动标识和运行时长、进程数、系统版本 | IP Helper 的接口收发字节、TCP/UDP 端点表、系统卷容量 |
+
+原生探针当前不汇总整盘 I/O，标记 `disk_io_unavailable`。Windows 缺少 Unix 负载均值，标记 `load_unavailable`。三者均不声明 Linux 的 `node.resources.v1`。Windows ICMP 使用 IP Helper，Unix 使用 ICMP 套接字，实际成功率还受权限、路由和防火墙影响。
+
+Windows 网卡在协议中使用 `if` 加接口索引，例如 `if12`，回环为 `lo`。FreeBSD 和 macOS 沿用系统网卡名，默认额外排除 `lo0`、`utun*`、`awdl*` 和 `llw*`。本地 `network_filter.include` 增补默认集合。只统计指定网卡时，在 Panel 流量设置中精确选择接口。
 
 | 分组 | 采集内容 | 调度周期与超时 | 说明 |
 | --- | --- | --- | --- |
@@ -27,7 +37,7 @@ Agent 仅实现 **Telemetry v3**（`node.telemetry.v3`），已移除旧版 v1/v
 另有两个独立于 Telemetry v3 的轻量资产机制：
 
 - **节点资产（`node.inventory.v1`）**：上线及每 5 分钟上报 OS 发行版与公网 IP 快照（24 秒探测超时）。
-- **逻辑 CPU 核数（`node.cpu_cores.v1`）**：Linux 下读取 `/proc/self/status` 的 `Cpus_allowed_list`，每小时复查（出错 10 分钟），仅在变化时随心跳上报。
+- **逻辑 CPU 核数（`node.cpu_cores.v1`）**：Linux 下读取 `/proc/self/status` 的 `Cpus_allowed_list`，原生探针采用 Go 运行时可见的逻辑 CPU 数，每小时复查（出错 10 分钟），仅在变化时随心跳上报。
 
 ## 3. 周期控制、实时租约与上报连接
 

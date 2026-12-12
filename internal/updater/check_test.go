@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	v1 "github.com/vioira/viorka-agent/protocol/v1"
 	"io"
 	"net"
 	"net/http"
@@ -13,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
 type roundTrip func(*http.Request) (*http.Response, error)
@@ -81,7 +82,7 @@ func TestSelection(t *testing.T) {
 		{"equal", "1.0.0+local", "linux", "amd64", "up-to-date", "v1.0.0", false, []release{fixture("v1.0.0")}},
 		{"ahead", "2.0.0", "linux", "amd64", "ahead", "v1.0.0", false, []release{fixture("v1.0.0")}},
 		{"missing", "0.1.0", "linux", "arm64", "asset-missing", "v1.0.0", false, []release{fixture("v1.0.0")}},
-		{"platform", "0.1.0", "darwin", "arm64", "unsupported-platform", "", false, nil},
+		{"platform", "0.1.0", "darwin", "armv7", "unsupported-platform", "", false, nil},
 		{"empty", "0.1.0", "linux", "amd64", "no-release", "", false, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -186,5 +187,21 @@ func TestPagination(t *testing.T) {
 	r, err := check(context.Background(), client, "1.0.0", "linux", "amd64", false)
 	if err != nil || calls != 2 || r.Candidate != "v2.0.0" {
 		t.Fatalf("%+v %v calls=%d", r, err, calls)
+	}
+}
+
+func TestNativeReleaseCheck(t *testing.T) {
+	data, _ := json.Marshal([]release{fixture("v2.0.0")})
+	for _, os := range []string{"windows", "darwin", "freebsd"} {
+		suffix, script := "amd64", "install.sh"
+		if os == "windows" {
+			suffix += ".exe"
+			script = "install.ps1"
+		}
+		body := strings.ReplaceAll(string(data), "linux-amd64", os+"-"+suffix)
+		result, err := check(t.Context(), jsonClient(body), "1.0.0", os, "amd64", false)
+		if err != nil || result.Status != "update-available" || !strings.HasSuffix(result.Installer, script) || !strings.Contains(result.Upgrade, script) {
+			t.Fatal(result, err)
+		}
 	}
 }

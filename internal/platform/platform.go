@@ -1,4 +1,4 @@
-// Package platform identifies the Linux release asset and its local capabilities.
+// Package platform identifies the release asset and its local capabilities.
 package platform
 
 import (
@@ -69,5 +69,5 @@ func isDSM(root string) bool {
 
 // ProbeOnly applies even when a DSM host also has a running systemd.
 func ProbeOnly() bool {
-	return runtime.GOOS == "linux" && (runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" || IsDSM())
+	return runtime.GOOS != "linux" || runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" || IsDSM()
 }

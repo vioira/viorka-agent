@@ -50,7 +50,7 @@ func TestSlowUptimeAndIPPartialFailures(t *testing.T) {
 	if err != nil || next.Ipv4 != "8.8.8.8" || next.Uptime.Error != "uptime_unavailable" || next.Uptime.Seconds != nil {
 		t.Fatal(next, err)
 	}
-	if runtime.GOOS != "linux" && NewMetrics().sampleUptime(t.Context()).Error != "unsupported_platform" {
+	if runtime.GOOS != "linux" && systemMetrics == nil && NewMetrics().sampleUptime(t.Context()).Error != "unsupported_platform" {
 		t.Fatal("non-Linux uptime")
 	}
 }

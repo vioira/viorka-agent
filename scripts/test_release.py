@@ -44,6 +44,22 @@ class LinuxBuildTests(unittest.TestCase):
                 else:
                     self.assertEqual(flags, "-s -w")
 
+    def test_probe_platforms(self):
+        self.assertEqual(build_linux.PROBES, ("freebsd", "darwin", "windows"))
+        for goos in build_linux.PROBES:
+            for arch in ("amd64", "arm64"):
+                with self.subTest(goos=goos, arch=arch), patch("subprocess.run") as run, patch("subprocess.check_output") as info:
+                    settings = dict(build_linux.TARGETS[arch], GOOS=goos, CGO_ENABLED="0")
+                    info.return_value = "".join(f"\tbuild\t{k}={v}\n" for k, v in settings.items())
+                    asset = build_linux.build(arch, Path("dist"), public_key="never", goos=goos)
+                    suffix = ".exe" if goos == "windows" else ""
+                    self.assertEqual(asset.name, f"viorka-agent-{goos}-{arch}{suffix}")
+                    self.assertIn("-s -w", run.call_args.args[0])
+                    self.assertNotIn("never", str(run.call_args.args[0]))
+                    self.assertEqual(run.call_args.kwargs["env"]["GOOS"], goos)
+        with self.assertRaises(ValueError):
+            build_linux.build("armv7", Path("dist"), goos="windows")
+
     def test_reject_wrong_abi_in_actual_build_info(self):
         with patch("subprocess.run"), patch("subprocess.check_output") as info:
             info.return_value = "\tbuild\tGOARCH=arm\n\tbuild\tGOARM=7,hardfloat\n"

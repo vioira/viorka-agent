@@ -5,49 +5,34 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"github.com/vioira/viorka-agent/internal/connection"
-	"github.com/vioira/viorka-agent/internal/platform"
-	managed "github.com/vioira/viorka-agent/internal/runtime"
-	"github.com/vioira/viorka-agent/internal/state"
-	"github.com/vioira/viorka-agent/internal/updater"
-	"github.com/vioira/viorka-agent/internal/version"
-	v1 "github.com/vioira/viorka-agent/protocol/v1"
 	"io"
-	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/vioira/viorka-agent/internal/config"
+	"github.com/vioira/viorka-agent/internal/connection"
+	"github.com/vioira/viorka-agent/internal/platform"
+	"github.com/vioira/viorka-agent/internal/state"
+	"github.com/vioira/viorka-agent/internal/updater"
+	"github.com/vioira/viorka-agent/internal/version"
+	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
 const Version = version.Version
 
 const enterManagedUpdate = 75
 
+var probeInstaller func(context.Context, []string, io.Writer, io.Writer) int
+
 // Main executes the small set of commands that are actually implemented.
 func Main(args []string, out, errOut io.Writer) int {
 	if len(args) == 0 {
 		usage(out)
 		return 0
-	}
-	if runtime.GOOS == "linux" && os.Getenv("VIORKA_OPENRC_SYSLOG") == "1" && (args[0] == "run" || (args[0] == "update-supervisor" && len(args) == 1)) {
-		w := &openRCLog{socket: "/dev/log", fallback: "/root/.viorka-agent/openrc-fallback.log", stderr: errOut}
-		defer w.Close()
-		errOut = w
-		if args[0] == "update-supervisor" {
-			previous := slog.Default()
-			slog.SetDefault(slog.New(slog.NewTextHandler(w, nil)))
-			defer slog.SetDefault(previous)
-		}
-	}
-	if runtime.GOOS == "linux" && args[0] == "run" && os.Getenv("VIORKA_CONTAINER_LOG") == "1" {
-		syscall.CloseOnExec(3) // Keep the service lease out of subsequent child execs.
-		errOut = privateLog("/root/.viorka-agent/container.log")
 	}
 	if platform.ProbeOnly() {
 		switch args[0] {
@@ -60,80 +45,21 @@ func Main(args []string, out, errOut io.Writer) int {
 		}
 	}
 	switch args[0] {
-	case "container-service", "container-exec":
-		if len(args) != 2 {
+	case "container-service", "container-exec", "uninstall-engine", "singbox-start", "realm-admission", "windows-service":
+		return platformCommand(args, out, errOut)
+	case "probe-install":
+		if probeInstaller == nil {
 			return 2
-		}
-		if args[0] == "container-service" && args[1] == "--supported" {
-			if !managed.ContainerSupported() {
-				return 1
-			}
-			fmt.Fprintln(out, "container.service.v1")
-			return 0
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer stop()
-		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-		var err error
-		if args[0] == "container-exec" {
-			err = managed.LaunchContainerService(ctx, args[1])
-		} else {
-			err = managed.ContainerAgentService(ctx, args[1])
-		}
-		if errors.Is(err, managed.ErrContainerStopped) {
-			fmt.Fprintln(out, "stopped")
-			return 3
-		}
-		if err != nil {
-			fmt.Fprintln(errOut, err)
-			return 1
-		}
-		if args[1] == "status" {
-			fmt.Fprintln(out, "running")
-		}
-		return 0
-	case "uninstall-engine":
-		if len(args) == 2 && args[1] == "--supported" {
-			fmt.Fprintln(out, "local-uninstall.v1")
-			return 0
-		}
-		if len(args) != 3 || (args[2] != "keep" && args[2] != "purge") {
-			return 2
-		}
-		if err := uninstallLocalEngine(args[1], args[2] == "purge"); err != nil {
-			fmt.Fprintln(errOut, err)
-			return 1
-		}
-		return 0
-	case "singbox-start":
-		if len(args) != 1 || runtime.GOOS != "linux" || os.Geteuid() != 0 {
-			return 1
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		if err := managed.LaunchManagedSingbox(ctx); err != nil {
-			fmt.Fprintln(errOut, "受管 sing-box 配置或计量恢复失败")
-			return 1
-		}
-		return 0
-	case "realm-admission":
-		if len(args) != 1 || runtime.GOOS != "linux" || os.Geteuid() != 0 {
-			return 1
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := managed.RestoreRealmAdmission(ctx); err != nil {
-			fmt.Fprintln(errOut, "受管 Realm 线路准入恢复失败")
-			return 1
-		}
-		return 0
+		return probeInstaller(ctx, args[1:], out, errOut)
 	case "version":
 		if len(args) == 2 && args[1] == "--dsm-stop" && runtime.GOOS == "linux" {
 			fmt.Fprintln(out, "dsm.stop.v1")
 			return 0
 		}
-		if len(args) == 2 && args[1] == "--openrc-syslog" {
+		if len(args) == 2 && args[1] == "--openrc-syslog" && runtime.GOOS == "linux" {
 			fmt.Fprintln(out, "openrc.syslog.v1")
 			return 0
 		}
@@ -153,7 +79,7 @@ func Main(args []string, out, errOut io.Writer) int {
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer stop()
-		if err := updater.Supervise(ctx); err != nil {
+		if err := supervise(ctx, errOut); err != nil {
 			fmt.Fprintln(errOut, err)
 			return 1
 		}
@@ -186,7 +112,9 @@ func Main(args []string, out, errOut io.Writer) int {
 		fmt.Fprintln(out, "configuration format OK (connection not attempted)")
 		return 0
 	case "run", "register":
-		code := connect(args, out, errOut)
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		code := runCommand(ctx, args, out, errOut)
 		if code == enterManagedUpdate {
 			if err := updater.EnterUpdate(); err != nil {
 				fmt.Fprintln(errOut, err)
@@ -205,11 +133,27 @@ func Main(args []string, out, errOut io.Writer) int {
 }
 
 func usage(w io.Writer) {
+	if runtime.GOOS != "linux" {
+		fmt.Fprintln(w, "Usage: viorka-agent [version|doctor|update-check|config-check|register --config PATH --token-stdin|run --config PATH|probe-install|help]")
+		fmt.Fprintln(w, "Native probes require probe_only=true. Use the platform installer for system services.")
+		return
+	}
 	fmt.Fprintln(w, "Usage: viorka-agent [version|container-service start|stop|restart|status|update-check [--prerelease] [--config PATH]|doctor [--public-ip] [--panel --config PATH]|config-check --config PATH [--registration-status] [--require-probe-only]|register --config PATH --token-stdin [--name NAME] [--replace-node ID [--panel-origin URL]]|run --config PATH|help]")
-	fmt.Fprintln(w, "M0 supports enrollment, WSS and read-only node.inspect tasks.")
+	fmt.Fprintln(w, "Use --token-stdin for registration. Native service operations use the platform installer.")
 }
 
-func connect(args []string, out, errOut io.Writer) int {
+func loadServiceConfig(path string) (config.Local, error) {
+	cfg := config.Local{TelemetryV3: true, LogLevel: "warn"}
+	if err := state.ReadServiceConfig(path, &cfg); err != nil {
+		return config.Local{}, err
+	}
+	if !cfg.ProbeOnly || cfg.StateDir != filepath.Join(filepath.Dir(path), "state") {
+		return config.Local{}, errors.New("expected private probe service configuration")
+	}
+	return cfg, cfg.Validate()
+}
+
+func connect(parent context.Context, args []string, out, errOut io.Writer, ready func() error) int {
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	flags.SetOutput(errOut)
 	path := flags.String("config", "", "local JSON config (default ~/.viorka-agent/agent.json)")
@@ -223,7 +167,11 @@ func connect(args []string, out, errOut io.Writer) int {
 	if flags.NArg() != 0 || (*origin != "" && *replaceNode == "") || (args[0] != "register" && *replaceNode != "") || (args[0] != "register" && *name != "") || (*replaceNode != "" && *name != "") || (args[0] == "run" && *tokenStdin) {
 		return 2
 	}
-	cfg, err := loadConfig(*path)
+	load := loadConfig
+	if ready != nil {
+		load = loadServiceConfig
+	}
+	cfg, err := load(*path)
 	if err != nil {
 		fmt.Fprintln(errOut, err)
 		return 2
@@ -241,9 +189,9 @@ func connect(args []string, out, errOut io.Writer) int {
 	}
 	defer client.Close()
 	client.SetLogOutput(errOut)
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	ctx, stop := context.WithCancel(parent)
 	defer stop()
-	if args[0] == "run" && os.Getenv("VIORKA_DSM_SERVICE") == "1" {
+	if runtime.GOOS == "linux" && args[0] == "run" && os.Getenv("VIORKA_DSM_SERVICE") == "1" {
 		if !cfg.ProbeOnly {
 			fmt.Fprintln(errOut, "DSM service requires probe_only")
 			return 2
@@ -273,7 +221,7 @@ func connect(args []string, out, errOut io.Writer) int {
 			}
 		}
 	} else {
-		err = client.Run(ctx)
+		err = client.RunWithReady(ctx, ready)
 	}
 	if err != nil {
 		fmt.Fprintln(errOut, err)

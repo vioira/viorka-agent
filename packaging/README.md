@@ -1,6 +1,6 @@
 # Agent 发布与安装
 
-`.github/workflows/release.yml` 在推送 `v*` tag 后运行测试并构建下表中的 Linux 静态二进制，所有检查和构建成功后自动公开发布 Release：
+`.github/workflows/release.yml` 在推送 `v*` tag 后运行测试并构建八种 Linux 静态二进制和六种原生探针程序，所有检查和构建成功后自动公开发布 Release：
 
 | 运行平台 | `viorka-agent-linux-` 后缀 | 使用范围 |
 | --- | --- | --- |
@@ -10,13 +10,86 @@
 | MIPS32 或 MIPS64 内核运行 o32 用户空间 | `mips` 大端、`mipsle` 小端 | 软浮点，仅纯探针 |
 | MIPS64 内核运行 64 位用户空间 | `mips64` 大端、`mips64le` 小端 | 软浮点，仅纯探针 |
 
-每个程序同时发布单行十六进制摘要 `.sha256` 和 Ed25519 签名 `.sig`。安装器先校验摘要，再限时运行候选程序的 `version`，要求版本和架构都与目标一致。仅 amd64 和 arm64 发行程序内置更新公钥，Panel 远程更新还需符合监管条件。
+每个程序同时发布单行十六进制摘要 `.sha256` 和 Ed25519 签名 `.sig`。安装器先校验摘要，再限时运行候选程序的 `version`，要求版本和架构都与目标一致。仅 Linux amd64 和 arm64 发行程序内置更新公钥，Panel 远程更新还需符合监管条件。
 
 ARM32 和 MIPS 会自动开启纯探针，包括前台安装。ARMv5、大端 ARM、无法确认代际的 `arm` 和 MIPS n32 不受支持。MIPS 安装需要 `od` 或 `hexdump`，参考 [cfsm-agent 的架构检测](https://github.com/huilang-me/cfsm-agent/blob/main/install.sh#L71-L115)，从当前 shell 的 `/proc/$$/exe` 读取 ELF 位数、机器类型、字节序以及 32 位 ABI 标志。检测失败或与内核架构矛盾时停止，不猜测字节序。可在设备执行 `uname -m` 和 `od -An -v -t u1 -N 40 /proc/$$/exe` 核对。
 
 请核对 [Go 的内核与 CPU 要求](https://go.dev/wiki/MinimumRequirements)。尤其注意旧版 MIPS64 小端内核的兼容问题。软浮点构建免除了硬件浮点依赖，仍须用目标设备验证内核与指令集。
 
 正式版本自动发布后，Panel 安装脚本可通过 GitHub `releases/latest` 发现它。含预发布标识的标签会自动公开发布为 prerelease，不替换 Latest，安装时需指定 `--version=实际标签`。工作流已配置不代表已有版本发布；需推送包含此工作流的 `v*` 标签并完成真实发布验收。标签必须与代码版本一致；已有草稿不会因修改工作流自动发布。
+
+## 原生纯探针
+
+在 Panel 的安装弹层选择节点操作系统。运行命令前确认所选 Release 已包含下列文件。三个平台均只提供 amd64 和 arm64，均可注册、维持管理 WSS、上报 Telemetry v3、进行 TCP 和 ICMP 探测并保存流量账本。只读 `update-check` 可检查版本。升级使用本地安装脚本，不接受引擎操作、远程更新或通用命令。
+
+| 系统 | 发行文件，ARCH 取 amd64 或 arm64 | 开机启动 | 安装目录 |
+| --- | --- | --- | --- |
+| FreeBSD | `viorka-agent-freebsd-ARCH` | rc.d 的 `viorka_agent` | `/var/db/viorka-agent` |
+| macOS | `viorka-agent-darwin-ARCH` | 系统级 launchd 的 `com.vioira.viorka-agent` | `/var/db/viorka-agent` |
+| Windows | `viorka-agent-windows-ARCH.exe` | SCM 的 `ViorkaAgent`，自动启动，LocalSystem | `%ProgramFiles%\ViorkaAgent` |
+
+### 首次安装和升级
+
+下面的命令假定已从可信版本下载并检查仓库根目录的安装脚本。首次安装输入 Panel 签发的注册令牌。自动化时将令牌通过管道传给 `--token-stdin` 或 `-TokenStdin`。Panel 生成的整条命令包含令牌，请留意剪贴板和终端历史。批量注册分别追加 `--registration` 或 `-Registration`。只在明确换钥时使用 Panel 生成的 `--reenroll-node=ID` 或 `-ReenrollNode ID` 和新令牌。
+
+FreeBSD 和 macOS 使用 root 终端、POSIX sh、curl 和基础系统工具。FreeBSD 还需 sha256、timeout，macOS 还需 shasum、Perl。首次安装可用 `--ca-file=/绝对路径/ca.pem` 指定 Panel 私有 CA。
+
+```sh
+# 首次安装，隐藏输入令牌
+sh install.sh install --url=https://panel.example.com --probe-only
+# 后续重复安装、恢复或升级，复用现有身份
+sh install.sh install
+```
+
+Windows 使用管理员权限的 64 位 PowerShell、系统 curl.exe 和支持访问控制的本地文件系统。脚本必须符合本机执行策略。私有 CA 用 `-CaFile` 指定绝对路径。
+
+```powershell
+# 首次安装
+.\install.ps1 install -Url https://panel.example.com
+# 恢复或升级
+.\install.ps1 install
+```
+
+默认取最新正式版。可选 `--version=vX.Y.Z` 或 `-Version vX.Y.Z` 固定版本。只有在信任下载代理时才使用 `--github-proxy=https://proxy.example.com` 或 `-GitHubProxy https://proxy.example.com`。入口脚本和摘要的信任依赖 HTTPS 下载来源。安装器验证二进制 SHA-256、版本、系统和 CPU。原生探针不内置自动更新公钥。
+
+### 服务和日志
+
+FreeBSD 的 `/usr/local/etc/rc.d/viorka_agent` 默认启用。若已有 `viorka_agent_enable=NO`，请先核实本机策略。macOS 的 LaunchDaemon 在加载时启动。停机使用服务管理器正常发送停止请求，让 Agent 保存账本并关闭管理连接。
+
+```sh
+# FreeBSD
+service viorka_agent status
+service viorka_agent stop
+service viorka_agent start
+service viorka_agent restart
+
+# macOS，已加载但进程退出时使用 kickstart，卸载任务后使用 bootstrap
+launchctl print system/com.vioira.viorka-agent
+launchctl kickstart system/com.vioira.viorka-agent
+launchctl bootout system /Library/LaunchDaemons/com.vioira.viorka-agent.plist
+launchctl bootstrap system /Library/LaunchDaemons/com.vioira.viorka-agent.plist
+
+# FreeBSD 和 macOS，本地日志达到 256 KiB 后截断重写
+tail -n 100 /var/db/viorka-agent/agent.log
+```
+
+```powershell
+Get-Service ViorkaAgent
+Stop-Service ViorkaAgent
+Start-Service ViorkaAgent
+Restart-Service ViorkaAgent
+Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='ViorkaAgent'} -MaxEvents 100
+```
+
+### 恢复与卸载
+
+安装目录内的 `agent.json` 固定使用 `probe_only=true` 和同目录下的 `state`。安装器独占安装锁，核对服务定义和已装程序摘要，先同步候选程序、旧版本副本与 `probe-install.json` 中的试运行记录，再停止旧服务。启动检查失败时尝试恢复旧程序及原运行状态。安装进程意外终止后，重新运行安装器会先核对待恢复记录和文件摘要。遇到未知服务、修改过的程序、锁冲突或损坏的记录时，先检查报错，保留原文件。
+
+服务启动检查只确认本地运行情况。还需在 Panel 检查节点在线、主机指标和探测结果。身份拒绝和 TLS 校验失败会使 Agent 退出，请核对证书、配置和凭证。已完成的注册或换钥不会随程序回滚。首次注册已成功但启动失败时，直接运行无令牌的恢复命令。
+
+在 FreeBSD 或 macOS 上执行 `sh install.sh uninstall`，在 Windows 上执行 `.\install.ps1 uninstall`。卸载仅移除受管服务、程序和安装标记，保留配置、身份、账本及其他本地状态。再次安装无需换钥。原生安装器不支持 `--full`、`--foreground` 或引擎参数。
+
+## Linux 安装
 
 仓库根目录 `install.sh` 提供 POSIX sh 安装入口，Panel 注册弹框生成一行命令：
 

@@ -1,0 +1,57 @@
+name: Native probe checks
+on:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  counters:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Check PowerShell bootstrap with offline assets
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./scripts/test_native_install.ps1
+      - name: Read real counters, probe loopback and exercise private temporary state
+        run: go test -v -count=1 -run '^Test(Native|ProbeInstall|InstallerOnlyReadsTokenFromStdin|OwnedServiceTemplates|WindowsPrivateState|SCM|ProbeOnly|ICMPEchoLoopback)' ./internal/app ./internal/collector ./internal/probeinstall ./internal/state ./internal/connection
+      - name: Verify the platform build
+        run: go run ./cmd/viorka-agent version
+  freebsd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build FreeBSD test executables on the runner
+        env:
+          GOOS: freebsd
+          GOARCH: amd64
+          CGO_ENABLED: "0"
+        run: |
+          mkdir native-tests
+          go test -c -o native-tests/ ./internal/app ./internal/collector ./internal/probeinstall ./internal/state ./internal/connection
+      - name: Exercise FreeBSD kernel counters and temporary state
+        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b
+        with:
+          release: "14"
+          copyback: false
+          run: |
+            set -eu
+            for test in native-tests/*.test; do
+              "$test" -test.v -test.timeout=2m -test.run '^Test(Native|ProbeInstall|InstallerOnlyReadsTokenFromStdin|OwnedServiceTemplates|IdentityPermissionsLockAndOrigin|ProbeOnly|ICMPEchoLoopback)'
+            done

@@ -12,9 +12,12 @@ import (
 )
 
 // Metrics reads bounded kernel counters and proc directory entries; it never shells out.
-type Metrics struct{ root string }
+type Metrics struct {
+	root string
+	host nativeMetrics
+}
 
-func NewMetrics() *Metrics { return &Metrics{root: "/proc"} }
+func NewMetrics() *Metrics { return &Metrics{root: "/proc", host: systemMetrics} }
 func (m *Metrics) read(ctx context.Context, name string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err

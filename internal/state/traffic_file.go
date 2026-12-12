@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"syscall"
 	"time"
 
@@ -36,29 +35,11 @@ func encodeTraffic(s TrafficSnapshot) (trafficFileEnvelope, error) {
 }
 func (s *Store) readTrafficFile() (TrafficSnapshot, string, error) {
 	var empty TrafficSnapshot
-	info, err := os.Lstat(s.dir)
+	f, err := s.openRead(trafficFile, trafficFileLimit)
 	if err != nil {
 		return empty, "", err
 	}
-	if !info.IsDir() || info.Mode().Perm() != 0700 {
-		return empty, "", fmt.Errorf("unsafe traffic state directory")
-	}
-	fd, err := syscall.Open(filepath.Join(s.dir, trafficFile), syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return empty, "", err
-	}
-	f := os.NewFile(uintptr(fd), trafficFile)
 	defer f.Close()
-	info, err = f.Stat()
-	if err != nil {
-		return empty, "", err
-	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > trafficFileLimit {
-		return empty, "", fmt.Errorf("unsafe traffic state file")
-	}
-	if stat, ok := info.Sys().(*syscall.Stat_t); !ok || stat.Nlink != 1 || int(stat.Uid) != os.Geteuid() {
-		return empty, "", fmt.Errorf("unsafe traffic state ownership")
-	}
 	raw, err := io.ReadAll(io.LimitReader(f, trafficFileLimit+1))
 	if err != nil {
 		return empty, "", err

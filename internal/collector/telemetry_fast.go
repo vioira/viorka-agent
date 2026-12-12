@@ -56,16 +56,15 @@ func (t *TelemetryFast) SampleWithUptime(ctx context.Context, at time.Time, incl
 		f.ElapsedSeconds = elapsed
 	}
 	t.previous = at
-	if runtime.GOOS != "linux" && t.source.root == "/proc" {
+	if runtime.GOOS != "linux" && t.source.host == nil && t.source.root == "/proc" {
 		f.Errors = []string{"unsupported_platform"}
 		return f, NetworkObservation{}, nil
 	}
 	network, networkErr := t.network.Sample(ctx, at)
 	cpuInterval := valid && t.boot != "" && t.boot == network.BootID
 	t.boot = network.BootID
-	data, err := t.source.read(ctx, "stat")
-	cpu, _, parseErr := parseCPU(data)
-	if err == nil && parseErr == nil {
+	cpu, err := t.source.cpuCounters(ctx)
+	if err == nil {
 		if cpuInterval && len(cpu) == len(t.cpu) {
 			var total, idle float64
 			monotonic := true
@@ -92,9 +91,8 @@ func (t *TelemetryFast) SampleWithUptime(ctx context.Context, at time.Time, incl
 	if f.CPUPercent == nil {
 		f.Errors = append(f.Errors, "cpu_unavailable")
 	}
-	data, err = t.source.read(ctx, "meminfo")
-	total, used, swap, swapUsed, parseErr := parseTelemetryMemory(data)
-	if err != nil || parseErr != nil {
+	total, used, swap, swapUsed, err := t.source.memoryCounters(ctx)
+	if err != nil || total == 0 || used > total || swapUsed > swap || total > math.MaxInt64 || swap > math.MaxInt64 {
 		f.Errors = append(f.Errors, "memory_unavailable")
 	} else {
 		f.RamTotal = &total
@@ -110,7 +108,7 @@ func (t *TelemetryFast) SampleWithUptime(ctx context.Context, at time.Time, incl
 		}
 	}
 	tcp, udp, err := t.source.sampleSockets(ctx)
-	if err != nil {
+	if err != nil || tcp > 1048576 || udp > 1048576 {
 		f.Errors = append(f.Errors, "sockets_unavailable")
 	} else {
 		f.TcpInuse = &tcp

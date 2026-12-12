@@ -24,7 +24,7 @@ flowchart TB
 
 ## 2. 模块职责与实现状态
 
-使用 Go 1.26.0（见 `go.mod`），Linux 发行程序均以 `CGO_ENABLED=0` 静态构建。版本、节点检查、管理握手和只读版本查询使用同一[发行架构名](../packaging/README.md)。ARM32 额外从构建信息中核对 ARM 代际，ARM32 和 MIPS 构建均须使用软浮点才能匹配发行包。
+使用 Go 1.26.0（见 `go.mod`），全部发行程序以 `CGO_ENABLED=0` 构建。Linux 发行程序为静态二进制，macOS 通过系统库读取 Mach 计数器。版本、节点检查、管理握手和只读版本查询使用同一[发行架构名](../packaging/README.md)。ARM32 额外从构建信息中核对 ARM 代际，ARM32 和 MIPS 构建均须使用软浮点才能匹配发行包。
 
 | 路径 | 当前职责 | 实现状态 |
 | --- | --- | --- |
@@ -32,9 +32,10 @@ flowchart TB
 | `internal/version` | 唯一版本号常量 `Version`（CLI 与 `system.hello` 共用） | 已实现 |
 | `internal/config` | `agent.json` 严格解析与校验、`network_filter`、`tcp_probe`、`dns_fallback_servers` | 已实现（不含引擎配置 staging） |
 | `internal/network` | 系统优先、仅在 `net.DNSError` 时回退 DNS over TCP 的解析器与拨号器 | 已实现 |
-| `internal/state` | `0700` 状态目录锁（`agent.lock`）、`identity.json`、`node-telemetry-settings.json` 与月/日流量账本 `traffic.dat` | 已实现 |
+| `internal/state` | 私有状态目录锁（Unix `flock` 或 Windows `LockFileEx`）、`identity.json`、`node-telemetry-settings.json` 与月/日流量账本 `traffic.dat` | 已实现 |
 | `internal/connection` | 注册/换钥重注册、进程级 `sessionCoordinator`、Origin 迁移、管理 WSS 循环、重连退避与完整 Telemetry v3 调度/传输/补传状态机 | 已实现 |
-| `internal/collector` | 系统资产、Linux CPU 核数、fast/full/public_ip/uptime 采集、去重本地文件系统、底层整盘 I/O 汇总、公网 IP 诊断与 TCP 线路探测 | 已实现（Linux 主机指标；非 Linux 显式报 `unsupported_platform`） |
+| `internal/collector` | 系统资产、Linux CPU 核数、fast/full/public_ip/uptime 采集、去重本地文件系统、底层整盘 I/O 汇总、公网 IP 诊断与 TCP 线路探测 | 已实现，支持 Linux、FreeBSD、macOS 和 Windows，详见[指标口径](MONITORING.md) |
+| `internal/probeinstall` | FreeBSD rc.d、macOS launchd 和 Windows SCM 安装、升级恢复与安全卸载 | 仅本机安装命令可用 |
 | `internal/executor` | `node.inspect`、`traffic.calibrate`、`engine.*` 参数校验与本地任务 Journal（`tasks.json`、`engine-tasks.json`） | 已实现 |
 | `internal/runtime` | `Managed` 托管运行时：按架构和 libc 选包、流式下载与版本校验、`sing-box`/`Xray`/`Realm` 渲染与校验、预检、systemd、OpenRC 与容器进程管理、回滚、只读恢复与 Relay 探测 | 已实现（`engine.go` 中的 `Engine` 接口当前无实现体） |
 | `internal/updater` | GitHub Release 只读检查、Ed25519 签名验证、独立监管进程 `viorka-agent-supervisor` 切换与试运行回滚 | 已实现 |
@@ -49,7 +50,7 @@ flowchart TB
 | 声明条件 | 能力标识 | 用途 |
 | --- | --- | --- |
 | 始终声明 | `node.inspect`、`node.inventory.v1`、`panel.origin.v1`、`system.session.renewal.v1` | 节点检查、OS 与公网 IP 资产上报、Panel 地址迁移、管理连接原地续期 |
-| `GOOS == "linux"` | `node.cpu_cores.v1` | 逻辑 CPU 核数（`/proc/self/status` `Cpus_allowed_list`） |
+| 全部发行平台 | `node.cpu_cores.v1` | Linux 读取 CPU 亲和掩码，原生探针使用 `runtime.NumCPU()` |
 | Linux `amd64`/`arm64`，非 DSM，签名构建且官方受管服务匹配 | `agent.update.v1` | Panel 触发的签名自更新与试运行回滚 |
 | Linux `amd64`/`arm64` + root + systemd、OpenRC 或无 init 容器，排除 DSM 与纯探针 | `engine.manage.v9`、`engine.endpoints.v1`、`engine.recovery.v1`，以及所选引擎支持的能力 | 托管引擎全生命周期、已发布公网入口备份、恢复核对。配置 `engine` 时声明 `engine.profile.<engine>.v1` |
 | `telemetry_v3` 为 `true`（默认） | `node.telemetry.v3`、`node.telemetry.activation.v1`、`node.telemetry.wss.v1`、`node.traffic.v1`、`node.traffic.daily.v1`、`node.uptime.slow.v1`、`node.tcp_probe.v2`、`node.tcp_probe.settings.v2`、`node.tcp_probe.expanded.v1` | Telemetry v3 采集、激活确认、单 WSS 上报、计费周期流量、日流量、慢速运行时长、线路探测与远程配置 |
@@ -94,5 +95,5 @@ Agent 自身数据与托管代理引擎目录物理隔离：
 - **管理连接**通常为 1 条出站 WSS。启用 Telemetry v3 时，Panel 必须协商 `node.telemetry.wss.v1`，普通和实时遥测共用管理连接。HTTPS 处理注册和会话引导。
 - **网络诊断**在配置 `engine` 的节点上共享 2 个并发名额，涵盖线路探测、公网 IP 查询和按需 REALITY 探测。REALITY 同时最多运行 1 个请求，名额不足时返回 `busy`。周期线路探测到达轮次超时时只发布已完成的结果。管理连接独立于诊断额度。
 - **消息与缓存**的 WSS 单帧上限为 64 KiB，证书同步任务和引擎恢复终态回执上限为 128 KiB。本地未确认指标默认最多 512 KiB、512 条，可设为 256 KiB、256 条或 1 MiB、1024 条。单批指标编码限制为 56 KiB。
-- **状态文件上限**：通用状态文件上限 4 MiB，`node-telemetry-settings.json` 上限 16 KiB，`traffic.dat` 上限 256 KiB，`tasks.json` 与 `engine-tasks.json` 各自最多保留 1000 条记录（截止时间超过 24 小时可清理）。
+- **状态文件上限**：通用状态文件上限 4 MiB，`node-telemetry-settings.json` 上限 64 KiB，`traffic.dat` 上限 256 KiB，`tasks.json` 与 `engine-tasks.json` 各自最多保留 1000 条记录（截止时间超过 24 小时可清理）。
 - **下载流式落盘**：引擎安装包与自更新包均限制最大 128 MiB，解压落盘采用 32 KiB 固定缓冲区直接写入目标私有目录，避免占用 `/tmp`（常见 tmpfs）内存。

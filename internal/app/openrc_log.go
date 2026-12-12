@@ -1,3 +1,5 @@
+//go:build !windows
+
 package app
 
 import (
@@ -87,7 +89,7 @@ func (path privateLog) Write(p []byte) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 || st.Sys().(*syscall.Stat_t).Nlink != 1 {
+	if !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 || st.Sys().(*syscall.Stat_t).Nlink != 1 || int(st.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() {
 		return 0, errors.New("unsafe private log")
 	}
 	if st.Size()+int64(len(p)) > limit {

@@ -5,12 +5,16 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 )
 
-// LogicalCPUs reads the effective Linux affinity mask, including cpuset restrictions.
+// LogicalCPUs uses the Linux affinity mask or the native runtime CPU count.
 func LogicalCPUs() (uint64, error) {
+	if runtime.GOOS != "linux" {
+		return uint64(runtime.NumCPU()), nil
+	}
 	f, err := os.Open("/proc/self/status")
 	if err != nil {
 		return 0, err

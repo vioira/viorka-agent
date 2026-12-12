@@ -82,7 +82,7 @@ main() {
             "$release_repo/tag/"*) release_tag=${release_url#"$release_repo/tag/"} ;;
             *)
                 [ -n "$github_proxy" ] ||
-                    fail '未找到可用的正式 Release。请在 https://github.com/vioira/viorka-agent/releases 审核并发布含 Linux 二进制及 .sha256 的正式版本；草稿不可下载，已公开的预发布需显式指定 --version=vX.Y.Z。'
+                    fail '未找到可用的正式 Release。请在 https://github.com/vioira/viorka-agent/releases 审核并发布含目标平台二进制及 .sha256 的正式版本；草稿不可下载，已公开的预发布需显式指定 --version=vX.Y.Z。'
                 # Some proxies follow the redirect on their server and return HTML.
                 metadata=$(download https://api.github.com/repos/vioira/viorka-agent/releases/latest \
                     --max-filesize 1048576) || fail '代理查询正式 Release 失败，请更换代理或显式指定 --version=vX.Y.Z。'
@@ -105,7 +105,9 @@ main() {
         fi
     }
     bounded() {
-        if [ "$timeout_mode" = grace ]; then
+        if [ "$timeout_mode" = perl ]; then
+            perl -e 'alarm shift; exec @ARGV or die "exec failed"' "$@"
+        elif [ "$timeout_mode" = grace ]; then
             timeout -k 2 "$@"
         else
             timeout -s KILL "$@"
@@ -743,7 +745,7 @@ run
         check_space 1024
     }
     fetch_agent_asset() {
-        asset="viorka-agent-linux-$arch"
+        asset="viorka-agent-${native_os:-linux}-$arch"
         base="$release_repo/download/$release_tag"
         check_space 1024
         download "$base/$asset" --max-filesize "$download_limit" --output "$staging/viorka-agent" || {
@@ -758,12 +760,16 @@ run
         case "$checksum" in *[!a-fA-F0-9]*) fail '安装包校验文件无效。' ;; esac
         # GNU sha256sum escapes filenames containing backslashes and prefixes the
         # digest with a backslash. Hash stdin so path spelling cannot affect parsing.
-        actual=$(sha256sum < "$staging/viorka-agent")
+        case "${native_os:-linux}" in
+            darwin) actual=$(shasum -a 256 < "$staging/viorka-agent") ;;
+            freebsd) actual=$(sha256 -q < "$staging/viorka-agent") ;;
+            linux) actual=$(sha256sum < "$staging/viorka-agent") ;;
+        esac
         actual=${actual%% *}
         checksum=$(printf '%s' "$checksum" | tr 'A-F' 'a-f')
         [ "$actual" = "$checksum" ] || fail '安装包 SHA-256 校验失败。'
         chmod 700 "$staging/viorka-agent"
-        binary_version=$(read_agent_version "$staging/viorka-agent") || fail "无法执行下载的 linux/$arch Agent，请检查内核版本、CPU、ABI 和目录执行权限。"
+        binary_version=$(read_agent_version "$staging/viorka-agent") || fail "无法执行下载的 ${native_os:-linux}/$arch Agent，请检查内核版本、CPU、ABI 和目录执行权限。"
         [ "$binary_version" = "$target_version" ] || fail '下载的 Agent 版本或平台与指定 Release 不符。'
     }
     uninstall_answer() {
@@ -1205,6 +1211,71 @@ run
         service_result="已启动并设为开机自启 ($service_manager)"
         end_step
     }
+    native_probe() {
+        heading "Viorka Agent 纯探针服务"
+        [ "$(id -u)" = 0 ] || fail '安装系统探针服务需要 root。'
+        [ -z "$engine_profile" ] && [ "$foreground" -eq 0 ] && [ "$full" -eq 0 ] ||
+            fail '此平台仅支持纯探针系统服务，不接受 --engine、--foreground 或 --full。'
+        if [ "$action" = uninstall ]; then
+            [ ! -L /var/db/viorka-agent ] && [ ! -L /var/db/viorka-agent/viorka-agent ] &&
+                [ "$(stat -f '%u:%Lp' /var/db/viorka-agent)" = 0:700 ] &&
+                [ "$(stat -f '%u:%Lp:%l' /var/db/viorka-agent/viorka-agent)" = 0:700:1 ] ||
+                fail '未找到受保护的 Agent 安装。'
+            /var/db/viorka-agent/viorka-agent probe-install --uninstall
+            return
+        fi
+        [ "$action" = install ] || fail '请使用 install 安装或恢复探针服务。'
+        case "$(uname -m)" in
+            amd64|x86_64) arch=amd64 ;;
+            arm64|aarch64) arch=arm64 ;;
+            *) fail '仅支持 amd64 和 arm64。' ;;
+        esac
+        case "$native_os" in
+            darwin)
+                if [ "$(sysctl -n hw.optional.arm64 2>/dev/null || :)" = 1 ]; then arch=arm64; fi
+                command -v shasum >/dev/null && command -v perl >/dev/null || fail '需要 shasum 和 perl。'
+                timeout_mode=perl ;;
+            freebsd) command -v sha256 >/dev/null || fail '需要 sha256。'; check_timeout ;;
+        esac
+        [ "$token_supplied" -eq 0 ] || [ "$token_stdin" -eq 1 ] || fail '注册令牌仅接受 --token-stdin。'
+        install_dir=/tmp
+        staging=$(mktemp -d /tmp/viorka-probe.XXXXXXXX)
+        tty_state=
+        trap 'if [ -n "$tty_state" ]; then stty "$tty_state" <&3; fi; rm -rf "$staging"' 0
+        trap 'exit 1' 1 2 15
+        resolve_release
+        target_version="viorka-agent ${release_tag#v} ($native_os/$arch)"
+        fetch_agent_asset
+        verify_agent_asset
+        set -- probe-install
+        if [ -n "$panel_url" ]; then set -- "$@" "--url=$panel_url"; fi
+        if [ -n "$ca_file" ]; then set -- "$@" "--ca-file=$ca_file"; fi
+        if [ -n "$reenroll_node" ]; then set -- "$@" "--reenroll-node=$reenroll_node"; fi
+        if [ "$registration" -eq 1 ]; then set -- "$@" --registration; fi
+        if [ "$token_supplied" -eq 0 ] && [ -n "$panel_url" ] && [ ! -f /var/db/viorka-agent/state/identity.json ]; then
+            exec 3<>/dev/tty
+            tty_state=$(stty -g <&3)
+            stty -echo <&3
+            printf '粘贴注册令牌后按 Enter（输入已隐藏）：' >&3
+            IFS= read -r enrollment_token <&3
+            stty "$tty_state" <&3
+            tty_state=
+            printf '\n' >&3
+            validate_token
+            token_supplied=1
+        fi
+        if [ "$token_supplied" -eq 1 ]; then
+            printf '%s\n' "$enrollment_token" | "$staging/viorka-agent" "$@" --token-stdin
+        else
+            "$staging/viorka-agent" "$@" </dev/null
+        fi
+        if [ "$native_os" = darwin ]; then
+            printf '%s\n' 'launchctl print system/com.vioira.viorka-agent'
+        else
+            printf '%s\n' 'service viorka_agent status'
+        fi
+        printf '%s\n' 'tail -n 100 /var/db/viorka-agent/agent.log'
+    }
     current_display= service_result= service_manager=
     command_detail=full
     url_given=0 ca_given=0
@@ -1252,6 +1323,12 @@ run
     unset arg
     set --
     [ "$probe_only" -eq 0 ] || [ -z "$engine_profile" ] || fail '--probe-only 与 --engine 不能同时使用。'
+    native_os=
+    case "$(uname -s)" in
+        Darwin) native_os=darwin ;;
+        FreeBSD) native_os=freebsd ;;
+    esac
+    if [ -n "$native_os" ] && [ "$action" != install ]; then native_probe; return; fi
     if [ "$action" = uninstall ]; then
         uninstall_agent
         return
@@ -1312,7 +1389,8 @@ run
     if [ -n "$release_tag" ]; then
         validate_version "$release_tag"
     fi
-    [ "$(uname -s)" = Linux ] || fail '此安装包仅支持 Linux。macOS 开发请从源码构建 Agent。'
+    if [ -n "$native_os" ]; then native_probe; return; fi
+    [ "$(uname -s)" = Linux ] || fail '仅支持 Linux、FreeBSD 和 macOS。Windows 请使用 install.ps1。'
     if is_dsm; then
         [ -z "$engine_profile" ] || fail 'DSM 仅支持纯探针，请移除 --engine。'
         probe_only=1

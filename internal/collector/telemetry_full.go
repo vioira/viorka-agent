@@ -46,6 +46,13 @@ func (t *TelemetryFull) SampleWithResources(ctx context.Context, at time.Time, r
 		f.ElapsedSeconds = elapsed
 	}
 	t.previous = at
+	if t.source.host != nil {
+		t.source.sampleNativeFull(f)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return f, nil
+	}
 	if runtime.GOOS != "linux" && t.source.root == "/proc" {
 		f.Errors = []string{"unsupported_platform"}
 		return f, nil

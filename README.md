@@ -13,12 +13,13 @@
 
 - **身份与管理通道**：Ed25519 本地密钥、单节点/批量注册、显式换钥重注册、Challenge-Response 短期会话复用、严格 TLS 校验、Panel 公开地址迁移（`panel.origin.v1`）、断线指数退避重连与优雅停机通知。
 - **Telemetry v3 监控与流量账本**：Linux CPU、内存/Swap、套接字、网卡速率、负载、进程数、去重本地文件系统容量、底层整盘磁盘 I/O 汇总、公网 IPv4/IPv6、TCP 线路探测（`node.tcp_probe.v2`）、本地持久化月/日流量账本（`traffic.dat`）与 `traffic.calibrate` 校准；支持无订阅 HTTP POST 与实时订阅 WSS 自动切换及有界内存补传。
+- **原生纯探针**支持 FreeBSD、macOS 和 Windows 的 amd64、arm64，分别由 rc.d、launchd 和 Windows 服务管理。采集口径和不可用指标见[监控说明](docs/MONITORING.md)。
 - **托管代理引擎（`engine.manage.v9`）**：在 Linux `amd64`/`arm64` + root + systemd、OpenRC 或无 init 的 Docker 容器环境下管理 sing-box 1.x（最低 1.14.5）、Xray 26.x（最低 26.10.31）、Realm 2.x（最低 2.9.6）。支持官方稳定版本选择与同大版本升级。支持按节点架构下载、SHA-256 校验、结构化配置渲染、端口/目标预检、原子切换、健康检查、切换后服务操作失败的有界回滚、配置只读核对、托管引擎恢复与 Realm 线路探测。安装时检测并拒绝接管第三方实例。
 - **更新与诊断**：只读版本检查（`update-check`）、官方后台安装的 Ed25519 签名自更新与试运行回滚（`agent.update.v1` + `viorka-agent-supervisor`），以及 `doctor` 本机/公网 IP/Panel 传输层诊断。
 
 ## 快速安装、更新与卸载
 
-在 Panel 添加节点后，复制生成的一行安装命令到[支持的 Linux 节点](packaging/README.md)执行（令牌通过标准输入传入）：
+在 Panel 添加节点后，选择目标操作系统并复制安装命令。FreeBSD、macOS 和 Windows 的安装、升级、日志和卸载见[原生纯探针](packaging/README.md#原生纯探针)。以下示例适用于 Linux，令牌通过标准输入传入。
 
 ```sh
 (installer=$(mktemp) && trap 'rm -f "$installer"' 0 && curl -fsSL --proto '=https' --proto-redir '=https' 'https://raw.githubusercontent.com/vioira/viorka-agent/main/install.sh' > "$installer" && printf '%s\n' '面板生成的一次性令牌' | sh "$installer" install --url='https://panel.example.com' --token-stdin)

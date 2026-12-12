@@ -4,13 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	v1 "github.com/vioira/viorka-agent/protocol/v1"
 	"io"
 	"net/http"
 	"time"
 
 	"github.com/vioira/viorka-agent/internal/network"
 	"github.com/vioira/viorka-agent/internal/platform"
+	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
 const releasesURL = "https://api.github.com/repos/vioira/viorka-agent/releases"
@@ -54,7 +54,9 @@ func check(ctx context.Context, client *http.Client, current, goos, arch string,
 	if err != nil {
 		return r, err
 	}
-	if goos != "linux" || !platform.LinuxAsset(arch) {
+	linux := goos == "linux" && platform.LinuxAsset(arch)
+	probe := (goos == "darwin" || goos == "windows" || goos == "freebsd") && (arch == "amd64" || arch == "arm64")
+	if !linux && !probe {
 		r.Status = "unsupported-platform"
 		return r, nil
 	}
@@ -123,6 +125,9 @@ func check(ctx context.Context, client *http.Client, current, goos, arch string,
 		return r, nil
 	}
 	asset := "viorka-agent-" + goos + "-" + arch
+	if goos == "windows" {
+		asset += ".exe"
+	}
 	base := "https://github.com/vioira/viorka-agent/releases/download/" + best.Tag + "/"
 	found := map[string]bool{}
 	for _, a := range best.Assets {
@@ -141,5 +146,9 @@ func check(ctx context.Context, client *http.Client, current, goos, arch string,
 	r.Status = "update-available"
 	r.Installer = "https://raw.githubusercontent.com/vioira/viorka-agent/main/install.sh"
 	r.Upgrade = "sh install.sh install --version=" + best.Tag
+	if goos == "windows" {
+		r.Installer = "https://raw.githubusercontent.com/vioira/viorka-agent/main/install.ps1"
+		r.Upgrade = `.\install.ps1 install -Version ` + best.Tag
+	}
 	return r, nil
 }

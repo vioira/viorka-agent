@@ -17,14 +17,14 @@ lane() {
   done
 }
 
-lane install release &
+lane install native_install release &
 first=$!
 lane services uninstall &
 second=$!
 result=0
 wait "$first" || result=1
 wait "$second" || result=1
-for suite in install services uninstall release; do
+for suite in install services uninstall native_install release; do
   dir="$work/$suite"
   printf '\n--- test_%s.py ---\n' "$suite"
   cat "$dir/log" || result=1

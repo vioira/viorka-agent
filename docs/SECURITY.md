@@ -7,10 +7,10 @@ Agent 常运行于具备较高权限的 VPS/NAT 节点。所有来自 Panel 或�
 | 威胁 | 已实现的控制措施 |
 | --- | --- |
 | 伪造 Panel / 中间人攻击 | 强制 TLS 1.2+ 校验系统 CA（或显式 `ca_file`）与主机名，禁用 HTTP 重定向，Challenge 绑定精确 Origin、Node ID、Nonce 与 2 分钟有效期；禁止生产跳过证书校验 |
-| 窃取或冒用节点身份 | 每节点独立 Ed25519 私钥，仅存本机 `0600` 文件；注册令牌仅经标准输入传入；短期会话凭证仅驻留内存；永久拒绝（401/403）直接阻断退出，不自动重新注册 |
+| 窃取或冒用节点身份 | 每节点独立 Ed25519 私钥，仅存本机私有文件（Unix `0600` 或 Windows 私有 DACL）；注册令牌仅经标准输入传入；短期会话凭证仅驻留内存；永久拒绝（401/403）直接阻断退出，不自动重新注册 |
 | 任务重放与中断重复副作用 | 绑定 `(node_id, idempotency_key)` 持久化 `tasks.json` / `engine-tasks.json`。有副作用的引擎任务先落盘执行意图，再记录阶段检查点。异常中断后重投返回 `engine_result_unknown` |
 | 远程命令注入 / 任意 Shell | 无通用 Shell/SSH 任务；操作严格限定白名单类型；外部进程全部使用固定路径与定长 `argv` 调用 `exec.CommandContext` 并配置最小环境变量与超时 |
-| 路径穿越与符号链接逃逸 | 本地 `state_dir` 的末级目录及常规引擎操作使用的托管目录拒绝符号链接。`node-telemetry-settings.json` 与 `traffic.dat` 使用 `O_RDONLY\|O_NOFOLLOW\|O_NONBLOCK\|O_CLOEXEC` 打开，并用 `fstat` 核验普通文件、精确 `0600`、所有者 UID 和单硬链接。`identity.json`、任务 Journal 等通用状态文件在打开前用 `lstat` 检查类型、权限和大小。状态写入使用临时文件、`fsync`、原子 `rename` 和目录 `fsync` |
+| 路径穿越与符号链接逃逸 | 本地 `state_dir` 的末级目录及常规引擎操作使用的托管目录拒绝符号链接。`node-telemetry-settings.json` 与 `traffic.dat` 使用 `O_RDONLY\|O_NOFOLLOW\|O_NONBLOCK\|O_CLOEXEC` 打开，并用 `fstat` 核验普通文件、精确 `0600`、所有者 UID 和单硬链接。Unix 的身份、任务 Journal 和锁文件同样按文件描述符检查，使用 `flock` 排他锁、临时文件、`fsync`、原子 `rename` 和目录 `fsync`。Windows 在创建目录与敏感文件时指定私有 DACL，拒绝重解析点、多硬链接、非受信所有者和额外授权，使用 `LockFileEx` 排他锁及 `MoveFileEx` 写穿替换 |
 | 误接管或破坏第三方服务 | Agent 安装器按模板、归属和权限核验自己的 `viorka-agent` 服务，拒绝 systemd drop-in 或 OpenRC `conf.d` 覆盖。托管引擎常规操作检查已有的 `engine_id` 与已读到的服务标记，安装前额外扫描常见第三方实例。注册快照和 `engine.recover` 校验完整服务模板，systemd 上另查 `FragmentPath` 与 `DropInPaths`。见 [引擎服务归属检查](RUNTIMES.md#第三方服务隔离) |
 | 供应链与恶意二进制替换 | 引擎二进制仅从固定 `engine-releases.json` HTTPS 来源下载并校验 SHA-256、ELF 头与 `version`；Agent 自更新额外验证构建期嵌入的 Ed25519 公钥签名 `.sig` |
 | 敏感凭据泄露 | 日志、诊断回执与错误消息自动脱敏，不输出注册令牌、Bearer Token、私钥、代理配置正文、下载签名 URL 或校验器原始输出 |

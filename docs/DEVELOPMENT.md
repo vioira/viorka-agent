@@ -20,7 +20,7 @@ make release     # 启动交互式发布流程（scripts/release.py）
 ./scripts/validate.sh
 ```
 
-`scripts/validate.sh` 顺序执行 13 项检查：
+`scripts/validate.sh` 顺序执行 16 项检查。
 
 1. `gofmt` 格式检查
 2. `sh -n install.sh` 语法检查
@@ -31,10 +31,13 @@ make release     # 启动交互式发布流程（scripts/release.py）
 7. `go test ./...`
 8. `python3 scripts/build_linux.py --tests` 逐个编译八种 Linux 发行架构的全包测试二进制
 9. `python3 scripts/build_linux.py` 静态构建同一组 Linux 目标并用 `go version -m` 验证构建参数
-10. `go vet ./...`
-11. `python3 scripts/generate_protocol.py --schema protocol/v1/envelope.schema.json --check`
-12. `go build -o /tmp/viorka-scaffold-agent ./cmd/viorka-agent`
-13. `python3 -m json.tool examples/agent.example.json`
+10. `python3 scripts/test_native_install.py` 检查两种 Unix 安装入口和服务模板
+11. `python3 scripts/build_linux.py --probes --tests` 编译六个原生探针目标的全包测试
+12. `python3 scripts/build_linux.py --probes` 构建并核对这六个目标的系统、架构和 ABI
+13. `go vet ./...`
+14. `python3 scripts/generate_protocol.py --schema protocol/v1/envelope.schema.json --check`
+15. `go build -o /tmp/viorka-scaffold-agent ./cmd/viorka-agent`
+16. `python3 -m json.tool examples/agent.example.json`
 
 并发、连接或状态机改动另需运行：
 
@@ -46,9 +49,10 @@ go test -race ./...
 
 ```bash
 python3 scripts/build_linux.py --output dist
+python3 scripts/build_linux.py --probes --output dist
 ```
 
-`scripts/build_linux.py` 的 `TARGETS` 列出所有[发布产物](../packaging/README.md)。`armv6` 与 `armv7` 对应 `GOARCH=arm`、`GOARM=6,softfloat` 与 `GOARM=7,softfloat`。大端和小端的 MIPS32 使用 `GOMIPS=softfloat`，MIPS64 使用 `GOMIPS64=softfloat`。这六种仅探针构建去除调试符号，保留构建信息。增加架构时需同步安装器、`internal/platform` 和只读更新测试，不能仅凭架构名开放托管能力。
+`scripts/build_linux.py` 的 `TARGETS` 和 `PROBES` 列出所有[发布产物](../packaging/README.md)。`armv6` 与 `armv7` 对应 `GOARCH=arm`、`GOARM=6,softfloat` 与 `GOARM=7,softfloat`。大端和小端的 MIPS32 使用 `GOMIPS=softfloat`，MIPS64 使用 `GOMIPS64=softfloat`。这六种仅探针构建去除调试符号，保留构建信息。增加架构时需同步安装器、`internal/platform` 和只读更新测试，不能仅凭架构名开放托管能力。
 
 低资源回归可运行 `go test ./internal/collector ./internal/state -run '^$' -bench 'Benchmark(ProbeFastSelectedInterface|TrafficObservationWithBacklog)$' -benchmem`，分别检查精确网卡选择和积压日记录对每次采集分配量的影响。常驻内存需另行测量。
 
@@ -91,9 +95,10 @@ python3 scripts/build_linux.py --output dist
 
 | 工作流 | 触发条件 | 覆盖范围 |
 | --- | --- | --- |
-| `.github/workflows/ci.yml` | 推送 `main` / PR | `gofmt`、安装/服务/卸载/发布 Python 回归、`go test -race ./...`、`go vet`、协议生成检查、八个 Linux 目标的测试编译、构建和版本与能力冒烟（含 QEMU），并调用 `service-tests.yml` |
+| `.github/workflows/ci.yml` | 推送 `main` / PR | `gofmt`、安装/服务/卸载/发布 Python 回归、`go test -race ./...`、`go vet`、协议生成检查、八个 Linux 目标的测试编译、构建和版本与能力冒烟（含 QEMU），六个原生探针目标的构建与测试编译，并调用服务与原生工作流 |
+| `.github/workflows/native-probes.yml` | 被 `ci.yml` / `release.yml` 调用 | macOS、Windows 和 FreeBSD 14 虚拟机的计数器、回环、临时状态和服务夹具。Windows 另跑 `scripts/test_native_install.ps1` 离线校验版本、摘要及令牌入口。不会安装系统服务 |
 | `.github/workflows/service-tests.yml` | 被 `ci.yml` / `release.yml` 调用 | Ubuntu 24.04 真实 systemd 服务与更新回滚测试、Alpine 3.22 真实 OpenRC 服务与更新回滚测试、Alpine 3.21 `amd64`/`arm64`（QEMU）真实 OpenRC 引擎生命周期夹具测试，并通过 `scripts/test_dsm_linux.sh` 在隔离容器中用模拟 DSM 标记验证真实 Agent 启停、升级后重启和卸载 |
-| `.github/workflows/release.yml` | 推送 `v*` 标签 | 先跑完 `service-tests.yml` 与安装器/单测，核对标签与 `internal/version/version.go` 一致，使用 `release` Environment 的 `AGENT_UPDATE_SIGNING_KEY` / `AGENT_UPDATE_PUBLIC_KEY` 完成八种架构的构建、运行检查、签名验签和发布，每种含程序、`.sha256` 与 `.sig`，仅 amd64 和 arm64 嵌入公钥 |
+| `.github/workflows/release.yml` | 推送 `v*` 标签 | 先跑完 `service-tests.yml` 与安装器/单测，核对标签与 `internal/version/version.go` 一致，使用 `release` Environment 的 `AGENT_UPDATE_SIGNING_KEY` / `AGENT_UPDATE_PUBLIC_KEY` 完成 14 个目标的构建、签名验签和发布，每种含程序、`.sha256` 与 `.sig`。只有 Linux amd64 和 arm64 嵌入公钥 |
 
 ## 4. 交互式发布流程
 
@@ -108,12 +113,13 @@ make release
 
 1. 校验位于 `main`、工作区无未提交改动、远端仅单一 push URL 且与 fetch URL 一致，同步远端分支与标签，拒绝本地落后或分叉。
 2. 交互式选择版本号（补丁/次版本/主版本/自定义/当前版本/预发布递增/转正式版），拒绝版本倒退与重复标签。
-3. 更新 `internal/version/version.go`，自动运行 `./scripts/validate.sh`，其中包含 Linux 全部发行架构的静态交叉编译。
+3. 更新 `internal/version/version.go`，自动运行 `./scripts/validate.sh`，其中包含所有发行目标的测试编译、构建和平台校验。
 4. 展示变更摘要与待推送提交，输入 `y`/`Y` 确认后再次校验远端状态，随后创建 `chore: release vX.Y.Z` 提交、附注标签并执行 `git push --atomic` 原子推送。
 5. GitHub Actions 完成测试与签名构建后自动公开发布 Release；含预发布后缀的标签自动标记为 prerelease，不覆盖 Latest。
 
 ## 5. 验收与测试边界
 
+- 原生探针可在对应系统运行 `go test -v ./internal/collector ./internal/probeinstall ./internal/state ./internal/app -run '^Test(Native|ProbeInstall|OwnedServiceTemplates|WindowsPrivateState|SCM|ICMPEchoLoopback)'`。安装事务测试使用临时 TLS 服务和模拟服务管理器。原生服务的开机启动、真实启停、系统日志、升级失败恢复和保留身份卸载仍需另行安排隔离环境验收。不要在开发宿主机安装服务。
 - 交叉编译通过与 `go test -c` 通过不代表目标发行版已完成真实运行验收。
 - 本地单元测试使用临时目录、procfs/sysfs 夹具与模拟 supervisor；真实 Debian/Ubuntu/Alpine 宿主机上的长稳监控、低内存 cgroup 压测、NAT 网关保活及外部代理客户端穿透连通性须单独开展实机验证并如实记录。
 

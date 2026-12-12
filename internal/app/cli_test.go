@@ -3,8 +3,10 @@ package app
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -37,7 +39,7 @@ func TestDefaultConfigPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "agent.json")
-	valid := []byte(`{"panel_url":"https://panel.example.com","node_name":"node","state_dir":"/tmp/state"}`)
+	valid := []byte(`{"panel_url":"https://panel.example.com","node_name":"node","state_dir":"/tmp/state","probe_only":true}`)
 	if err := os.WriteFile(path, valid, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +61,7 @@ func TestDefaultConfigPath(t *testing.T) {
 
 func TestExplicitConfigWithoutHome(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "agent.json")
-	if err := os.WriteFile(path, []byte(`{"panel_url":"https://panel.example.com","node_name":"node","state_dir":"/tmp/state"}`), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"panel_url":"https://panel.example.com","node_name":"node","state_dir":"/tmp/state","probe_only":true}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", "")
@@ -99,7 +101,7 @@ func TestConfigCheckRegistrationStatus(t *testing.T) {
 	path := filepath.Join(dir, "agent.json")
 	stateDir := filepath.Join(dir, "state")
 	const origin = "https://panel.example.com"
-	config := fmt.Sprintf(`{"panel_url":%q,"node_name":"node","state_dir":%q}`, origin, stateDir)
+	config := fmt.Sprintf(`{"panel_url":%q,"node_name":"node","state_dir":%q,"probe_only":true}`, origin, stateDir)
 	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -175,5 +177,59 @@ func TestEnrollCommandRemoved(t *testing.T) {
 	}
 	if !strings.Contains(errOut.String(), "unknown command: enroll") {
 		t.Fatal(errOut.String())
+	}
+}
+
+func TestNativeServicePrivateConfig(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "service")
+	store, err := state.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	path := filepath.Join(dir, "agent.json")
+	cfg := map[string]any{"panel_url": "https://panel.test", "node_name": "probe", "state_dir": filepath.Join(dir, "state"), "probe_only": true}
+	if err := store.Write("agent.json", cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadServiceConfig(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(path, filepath.Join(dir, "other")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadServiceConfig(path); err == nil {
+		t.Fatal("hardlinked config accepted")
+	}
+	for _, k := range []string{"probe_only", "state_dir"} {
+		bad := maps.Clone(cfg)
+		delete(bad, k)
+		if err := store.Write("agent.json", bad); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadServiceConfig(path); err == nil {
+			t.Fatal("accepted missing", k)
+		}
+	}
+}
+
+func TestNativeProbeOnlyCommands(t *testing.T) {
+	if runtime.GOOS == "linux" {
+		t.Skip("native probe platforms only")
+	}
+	for _, cmd := range []string{"update-supervisor", "container-service", "uninstall-engine", "singbox-start", "realm-admission"} {
+		var out, stderr bytes.Buffer
+		if Main([]string{cmd, "--supported"}, &out, &stderr) == 0 || out.Len() != 0 || stderr.Len() == 0 {
+			t.Fatalf("unsupported %s command", cmd)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "agent.json")
+	for _, extra := range []string{"", `,"engine":"realm"`, `,"probe_only":true,"engine":"realm"`} {
+		if err := os.WriteFile(path, []byte(`{"panel_url":"https://panel.test","node_name":"probe","state_dir":"state"`+extra+"}"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadConfig(path); err == nil {
+			t.Fatal("unsafe probe configuration", extra)
+		}
 	}
 }

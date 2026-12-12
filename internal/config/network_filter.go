@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 )
@@ -17,6 +18,12 @@ type NetworkFilter struct {
 }
 
 var defaultNetworkExclusions = []string{"lo", "docker*", "veth*", "br*", "tun*", "wg*", "tailscale*", "zerotier*", "tap*"}
+
+func init() {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "freebsd" {
+		defaultNetworkExclusions = append(defaultNetworkExclusions, "lo0", "utun*", "awdl*", "llw*")
+	}
+}
 
 func (f NetworkFilter) Validate() error {
 	for _, patterns := range [][]string{f.Include, f.Exclude} {

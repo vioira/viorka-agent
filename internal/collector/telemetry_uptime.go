@@ -11,6 +11,15 @@ import (
 
 func (m *Metrics) sampleUptime(ctx context.Context) *v1.TelemetryUptime {
 	sample := &v1.TelemetryUptime{SampledAt: time.Now().UTC()}
+	if m.host != nil {
+		seconds, err := m.host.uptime()
+		if err == nil && seconds >= 0 && seconds <= 1e20 && ctx.Err() == nil {
+			sample.Seconds = &seconds
+		} else {
+			sample.Error = "uptime_unavailable"
+		}
+		return sample
+	}
 	if runtime.GOOS != "linux" && m.root == "/proc" {
 		sample.Error = "unsupported_platform"
 		return sample

@@ -51,7 +51,9 @@ func (s *Inventory) SampleEvery(ctx context.Context, interval time.Duration) v1.
 		return s.cached
 	}
 	v := v1.NodeInventory{Errors: []string{}}
-	if runtime.GOOS == "linux" {
+	if systemMetrics != nil {
+		v.OSID, v.OSName, v.OSVersion = systemMetrics.release()
+	} else if runtime.GOOS == "linux" {
 		b, err := s.readFile("/etc/os-release")
 		if os.IsNotExist(err) {
 			b, err = s.readFile("/usr/lib/os-release")

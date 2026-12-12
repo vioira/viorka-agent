@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
@@ -149,11 +148,6 @@ func (m *Managed) observeManaged(ctx context.Context, name string, checkHealth b
 		}
 	}
 	return snapshot, ""
-}
-
-func recoveryOwned(info os.FileInfo) bool {
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	return ok && stat.Uid == uint32(os.Geteuid())
 }
 
 func (m *Managed) recoveryStatus(ctx context.Context, name string) (string, string) {

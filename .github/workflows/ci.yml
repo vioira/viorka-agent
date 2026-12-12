@@ -22,6 +22,10 @@ jobs:
         run: go vet ./...
       - name: Generated protocol check
         run: python3 scripts/generate_protocol.py --schema protocol/v1/envelope.schema.json --check
+      - name: Cross-compile probe assets and tests
+        run: |
+          python3 scripts/build_linux.py --probes --tests
+          python3 scripts/build_linux.py --probes
       - name: Compile Linux tests for all release targets
         run: python3 scripts/build_linux.py --tests
       - name: Build and smoke-test Linux assets with a temporary update trust root
@@ -35,3 +39,5 @@ jobs:
           python3 scripts/build_linux.py --public-key "$public" --smoke "$version"
   services:
     uses: ./.github/workflows/service-tests.yml
+  native-probes:
+    uses: ./.github/workflows/native-probes.yml

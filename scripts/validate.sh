@@ -7,12 +7,12 @@ check() {
   label=$1
   shift
   started=$(date +%s)
-  printf '[validate] [%s/13] %s  检查中…\n' "$step" "$label"
+  printf '[validate] [%s/16] %s  检查中…\n' "$step" "$label"
   if "$@"; then
-    printf '[validate] [%s/13] %s  通过  %s 秒\n' "$step" "$label" "$(($(date +%s) - started))"
+    printf '[validate] [%s/16] %s  通过  %s 秒\n' "$step" "$label" "$(($(date +%s) - started))"
   else
     result=$?
-    printf '[validate] [%s/13] %s  失败  %s 秒\n' "$step" "$label" "$(($(date +%s) - started))"
+    printf '[validate] [%s/16] %s  失败  %s 秒\n' "$step" "$label" "$(($(date +%s) - started))"
     exit "$result"
   fi
 }
@@ -36,6 +36,9 @@ check 'Go 全量测试' go test ./...
 # supported Linux targets as well; this does not execute Linux tests locally.
 check 'Linux 全架构测试编译' python3 scripts/build_linux.py --tests
 check 'Linux 全架构静态构建与平台校验' python3 scripts/build_linux.py
+check '原生探针安装器夹具' python3 scripts/test_native_install.py
+check 'FreeBSD、macOS、Windows 测试编译' python3 scripts/build_linux.py --probes --tests
+check 'FreeBSD、macOS、Windows 构建与平台校验' python3 scripts/build_linux.py --probes
 check 'Go 静态检查' go vet ./...
 check '协议生成一致性' python3 scripts/generate_protocol.py --schema protocol/v1/envelope.schema.json --check
 check '本机 Agent 构建' go build -o /tmp/viorka-scaffold-agent ./cmd/viorka-agent

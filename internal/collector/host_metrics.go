@@ -10,6 +10,9 @@ import (
 )
 
 func (m *Metrics) sampleSockets(ctx context.Context) (uint64, uint64, error) {
+	if m.host != nil {
+		return m.host.sockets()
+	}
 	data, err := m.read(ctx, "net/sockstat")
 	tcp, udp, parseErr := parseSockets(data, "")
 	v6, err6 := m.read(ctx, "net/sockstat6")

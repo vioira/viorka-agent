@@ -7,8 +7,10 @@ permissions:
 jobs:
   services:
     uses: ./.github/workflows/service-tests.yml
+  native-probes:
+    uses: ./.github/workflows/native-probes.yml
   release:
-    needs: services
+    needs: [services, native-probes]
     environment: release
     runs-on: ubuntu-latest
     steps:
@@ -21,6 +23,7 @@ jobs:
         run: |
           sh -n install.sh
           python3 scripts/test_install.py
+          python3 scripts/test_native_install.py
           python3 scripts/test_services.py
           python3 scripts/test_uninstall.py
           python3 scripts/test_release.py
@@ -43,6 +46,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends qemu-user
           mkdir dist
           python3 scripts/build_linux.py --output dist --public-key "$PUBLIC_KEY" --smoke "${RELEASE_TAG#v}"
+      - name: Build native probe assets
+        run: python3 scripts/build_linux.py --probes --output dist
       - name: Sign release assets
         env:
           SIGNING_KEY: ${{ secrets.AGENT_UPDATE_SIGNING_KEY }}
@@ -58,7 +63,8 @@ jobs:
           unset SIGNING_KEY
           test -n "$PUBLIC_KEY"
           test "$(openssl pkey -in "$key" -pubout -outform DER | openssl base64 -A)" = "$PUBLIC_KEY"
-          for file in dist/viorka-agent-linux-*; do
+          test "$(find dist -type f | wc -l)" -eq 14
+          for file in dist/viorka-agent-*; do
             asset=${file#dist/}
             sha256sum "dist/$asset" | cut -d ' ' -f 1 > "dist/$asset.sha256"
             printf '%s\n%s\n%s\n' "$RELEASE_TAG" "$asset" "$(cat "dist/$asset.sha256")" > "$manifest"

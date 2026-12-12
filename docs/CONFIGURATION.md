@@ -6,7 +6,9 @@ Agent 采用分层配置模型：本地 `agent.json` 仅保存启动参数，不
 
 `config-check`、`register`、`run` 默认读取 `~/.viorka-agent/agent.json`，可通过 `--config PATH` 指定。解析器启用严格校验，拒绝未知字段和尾随内容；JSON 中的路径不自动展开 `~`。
 
-校验配置文件格式（不连接 Panel）：
+FreeBSD 和 macOS 系统服务显式读取 `/var/db/viorka-agent/agent.json`，Windows 服务读取 `%ProgramFiles%\ViorkaAgent\agent.json`。这些服务要求配置保存在私有安装目录内，并将 `state_dir` 固定为同目录的 `state` 子目录。三个平台的 CLI 与服务均要求 `"probe_only": true`，拒绝 `engine` 和 `engine_session_limits`。Windows 的 JSON 路径需转义反斜杠，推荐沿用安装器生成的绝对路径。
+
+以下 Linux 示例校验配置文件格式，不连接 Panel。
 
 ```bash
 viorka-agent config-check --config examples/agent.example.json
@@ -42,7 +44,7 @@ viorka-agent config-check --config /root/.viorka-agent/agent.json --registration
 
 该模式保留节点检查、Telemetry v3、主机流量账本及 TCP/ICMP 探测。公网 IP 与网络探测共享两个并发名额，仍接受 Panel 的全局及节点专属探测设置。保持 `telemetry_v3` 开启才能采集和上报监控。纯探针合并常规写盘，详见[账本保存节奏](MONITORING.md#5-月流量账本校准与日流量)。
 
-ARM32、MIPS 及群晖 DSM 必须显式配置 `probe_only` 为 `true`，安装器会为新节点自动写入。使用 procd 的后台安装也会开启此模式。这些环境只支持用安装器升级，可运行 `viorka-agent update-check` 查询当前架构的可用版本。
+FreeBSD、macOS、Windows、ARM32、MIPS 及群晖 DSM 必须显式配置 `probe_only` 为 `true`，安装器会为新节点自动写入。使用 procd 的后台安装也会开启此模式。这些环境只支持用安装器升级，可运行 `viorka-agent update-check` 查询当前架构的可用版本。
 
 ## 低资源 NAT VPS
 
@@ -109,7 +111,7 @@ ARM32、MIPS 及群晖 DSM 必须显式配置 `probe_only` 为 `true`，安装�
 
 当 Panel 未在 `TelemetrySettings.traffic` 中指定精确网卡白名单时，Telemetry v3 网络采集按 `network_filter` 决定统计口径：
 
-- 默认排除：`lo`、`docker*`、`veth*`、`br*`、`tun*`、`wg*`、`tailscale*`、`zerotier*`、`tap*`。
+- 默认排除：`lo`、`docker*`、`veth*`、`br*`、`tun*`、`wg*`、`tailscale*`、`zerotier*`、`tap*`。FreeBSD 和 macOS 还排除 `lo0`、`utun*`、`awdl*` 和 `llw*`。Windows 的协议网卡名为 `if` 加接口索引，回环为 `lo`。
 - 优先级：先应用默认排除，再应用 `include` 覆盖默认排除，最后应用 `exclude` 强制排除。
 - 约束：`include` 与 `exclude` 各最多 64 项，每项 `1..64` 字节且列表内不可重复，仅接受 `[A-Za-z0-9._:-]` 与可选单个末尾 `*` 前缀匹配。
 - 规则经规范排序生成稳定的 SHA-256 `filter_revision`，列表重排不改变口径标识。默认排除属于启发式规则，不保证等同服务商计费流量。
@@ -141,11 +143,9 @@ Panel 协商 `node.tcp_probe.settings.v2` 后，可通过 `TelemetrySettings.tcp
 
 ### 状态目录安全要求
 
-- `state_dir` 必须为当前用户可独占的 `0700` 目录，拒绝路径末端为符号链接。
-- 打开目录时通过 `agent.lock` 获取非阻塞排他内核 `flock` 锁，禁止两个 Agent 进程共享同一状态目录。
-- 所有写盘通过同目录临时文件 `.pending-*`（`0600`）→ `fsync` → 原子 `rename` → 目录 `fsync` 完成。
-- `node-telemetry-settings.json`（上限 16 KiB）与 `traffic.dat`（上限 256 KiB）读取时使用 `O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC`，并通过 `fstat` 校验普通文件、精确 `0600` 权限、单硬链接（`Nlink == 1`）与文件所有者为当前 UID。
-- `identity.json` 和任务 Journal 等通用状态文件由 `Store.Read` 读取，打开前用 `lstat` 确认是普通文件、无组或其他用户权限，且大小在 4 MiB 以内。
+- Unix 使用当前用户所有的 `0700` 目录，拒绝末级符号链接。`agent.lock` 使用非阻塞排他 `flock`。写入时先同步同目录的 `.pending-*`，原子替换后再同步目录。
+- Unix 使用 `O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC` 打开文件，按文件描述符检查普通文件、精确 `0600`、单硬链接及当前 UID。Windows 通过文件句柄检查类型、硬链接数、所有者及私有 DACL，拒绝路径重解析点。系统服务目录仅允许 SYSTEM 和本地管理员组访问。使用 `LockFileEx` 独占状态，写入后同步并用 `MoveFileEx` 写穿替换。表中八进制权限仅适用于 Unix。
+- `node-telemetry-settings.json` 上限为 64 KiB，`traffic.dat` 上限为 256 KiB。身份与任务 Journal 等通用状态文件上限为 4 MiB。文件损坏或不满足访问限制时保留原文件。
 
 ## 4. Panel 公开地址迁移（`panel.origin.v1`）
 

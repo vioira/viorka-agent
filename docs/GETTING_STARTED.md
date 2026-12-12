@@ -4,6 +4,8 @@
 
 ## 1. 生产安装（Linux）
 
+FreeBSD、macOS 和 Windows 请先在 Panel 选择节点操作系统，并按[原生纯探针](../packaging/README.md#原生纯探针)安装。Windows 使用 `install.ps1`，FreeBSD 和 macOS 使用 `install.sh`。三个平台均由本机服务管理器开机启动。下文的 Linux 参数与路径只适用于 Linux。
+
 [受支持的 Linux 节点](../packaging/README.md)推荐使用 Panel 注册弹层生成的 `install.sh` 一行命令：
 
 - **单节点首次安装**：由 Panel 预建节点并生成 64 字符一次性令牌，经 `--token-stdin` 传入。
@@ -21,6 +23,8 @@
 ```bash
 go build -o /tmp/viorka-agent ./cmd/viorka-agent
 ```
+
+在原生纯探针平台手工运行时，须设置 `"probe_only": true`，使用本机可写的私有状态目录。Windows 可运行 `go build -o viorka-agent.exe ./cmd/viorka-agent`。
 
 准备配置文件（参考 [examples/agent.example.json](../examples/agent.example.json)），所有路径需为绝对路径，不自动展开 `~`：
 

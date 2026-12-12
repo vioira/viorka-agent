@@ -42,7 +42,7 @@ func NewTelemetryNetwork(filter config.NetworkFilter) (*TelemetryNetwork, error)
 	}
 	filter.Include = append([]string(nil), filter.Include...)
 	filter.Exclude = append([]string(nil), filter.Exclude...)
-	return &TelemetryNetwork{source: NewMetrics(), interfaces: net.Interfaces, filter: filter, revision: revision}, nil
+	return &TelemetryNetwork{source: NewMetrics(), interfaces: hostInterfaces, filter: filter, revision: revision}, nil
 }
 func validBootID(s string) bool {
 	if len(s) != 36 {
@@ -71,7 +71,7 @@ func (t *TelemetryNetwork) Sample(ctx context.Context, at time.Time) (result Net
 	if at.IsZero() {
 		return result, fmt.Errorf("missing network sample time")
 	}
-	boot, e := t.source.read(ctx, "sys/kernel/random/boot_id")
+	boot, e := t.source.bootIdentity(ctx)
 	if e != nil {
 		return result, e
 	}
@@ -80,20 +80,16 @@ func (t *TelemetryNetwork) Sample(ctx context.Context, at time.Time) (result Net
 		return result, fmt.Errorf("invalid boot identity")
 	}
 	result.BootID = boot
-	data, e := t.source.read(ctx, "net/dev")
-	if e != nil {
-		return result, e
-	}
-	counters, e := parseNetworkCounters(data, true)
-	if e != nil {
-		return result, e
-	}
 	interfaces, e := t.interfaces()
 	if e != nil {
 		return result, e
 	}
 	if len(interfaces) > 4096 {
 		return result, fmt.Errorf("interface enumeration limit exceeded")
+	}
+	counters, e := t.source.networkCounters(ctx, interfaces)
+	if e != nil {
+		return result, e
 	}
 	// Split the exact Panel selection once, not for each device and counter.
 	var selected map[string]bool
