@@ -61,6 +61,69 @@ func BenchmarkProbeFastSelectedInterface(b *testing.B) {
 	}
 }
 
+func TestFastTrafficClearingPanelSelectionRestoresLocalFilter(t *testing.T) {
+	m, write := fixtureMetrics(t)
+	if err := os.MkdirAll(filepath.Join(m.root, "sys/kernel/random"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	write("sys/kernel/random/boot_id", "11111111-1111-4111-8111-111111111111")
+	filter := config.NetworkFilter{Exclude: []string{"eth*", "lan*"}}
+	sampler, err := NewTelemetryFast(filter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sampler.source, sampler.network.source = m, m
+	sampler.network.interfaces = func() ([]net.Interface, error) {
+		return []net.Interface{{Name: "eth0", Index: 2}, {Name: "pppoe-wan", Index: 3}}, nil
+	}
+	ledger, err := state.NewTrafficLedger("https://panel.test", "node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sampler.SetTrafficLedger(ledger)
+	at := time.Date(2026, 11, 2, 0, 0, 0, 0, time.UTC)
+	sample := func(selection string, counter, wantRX uint64, baseline bool) string {
+		t.Helper()
+		settings := v1.DefaultTrafficSettings()
+		settings.Interfaces = selection
+		if err := sampler.ApplyTraffic(settings); err != nil {
+			t.Fatal(err)
+		}
+		// The underlying Ethernet device also counts bytes seen on PPPoE.
+		write("net/dev", netFixture(counter, 2*counter)+fmt.Sprintf(" pppoe-wan: %d 0 0 0 0 0 0 0 %d 0 0 0 0 0 0 0\n", counter, 2*counter))
+		at = at.Add(time.Second)
+		f, observation, err := sampler.Sample(t.Context(), at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(f.Interfaces) != 1 || f.Interfaces[0].Name != "pppoe-wan" {
+			raw, _ := json.Marshal(f.Interfaces)
+			t.Fatalf("selection %q: unexpected interfaces %s", selection, raw)
+		}
+		if (f.Interfaces[0].RXBytesPerSecond == nil) != baseline {
+			t.Fatalf("selection %q: wrong rate baseline %+v", selection, f.Interfaces[0])
+		}
+		if f.Traffic == nil || f.Traffic.RXBytes == nil || *f.Traffic.RXBytes != wantRX || f.Traffic.FilterRevision != f.FilterRevision || observation.FilterRevision != f.FilterRevision {
+			t.Fatalf("selection %q: want RX %d, got %+v", selection, wantRX, f.Traffic)
+		}
+		return f.FilterRevision
+	}
+	local := sample("", 1000, 0, true)
+	sample("", 1010, 10, false)
+	if sample("pppoe-wan", 1030, 10, true) == local {
+		t.Fatal("Panel selection retained the local revision")
+	}
+	sample("pppoe-wan", 1060, 40, false)
+	if sample("", 1100, 40, true) != local {
+		t.Fatal("clearing Panel selection did not restore the local revision")
+	}
+	sample("", 1150, 90, false)
+	snapshot, ok := ledger.Snapshot()
+	if !ok || len(snapshot.Daily) != 1 || snapshot.Daily[0].RXBytes != "90" || snapshot.Daily[0].TXBytes != "180" {
+		t.Fatalf("wrong daily accounting after filter changes: %+v", snapshot.Daily)
+	}
+}
+
 func TestFastTrafficPersistentRecoveryAndCorruption(t *testing.T) {
 	m, write := fixtureMetrics(t)
 	if err := os.MkdirAll(filepath.Join(m.root, "sys/kernel/random"), 0700); err != nil {

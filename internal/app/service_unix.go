@@ -30,6 +30,12 @@ func supervise(ctx context.Context, errOut io.Writer) error {
 }
 
 func runCommand(ctx context.Context, args []string, out, errOut io.Writer) int {
+	if args[0] == "run" && waitForProcdClock != nil {
+		waitForProcdClock(ctx, errOut)
+		if ctx.Err() != nil {
+			return 0
+		}
+	}
 	if runtime.GOOS == "linux" && os.Getenv("VIORKA_OPENRC_SYSLOG") == "1" && args[0] == "run" {
 		w := &openRCLog{socket: "/dev/log", fallback: "/root/.viorka-agent/openrc-fallback.log", stderr: errOut}
 		defer w.Close()
@@ -86,6 +92,19 @@ func platformCommand(args []string, out, errOut io.Writer) int {
 		}
 		return 0
 	case "uninstall-engine":
+		if len(args) == 2 && args[1] == "--mode" {
+			dirs, err := localEngineDirs()
+			if err != nil {
+				fmt.Fprintln(errOut, err)
+				return 1
+			}
+			if len(dirs) == 0 {
+				fmt.Fprintln(out, "protected")
+			} else {
+				fmt.Fprintln(out, "managed")
+			}
+			return 0
+		}
 		if len(args) == 2 && args[1] == "--supported" {
 			fmt.Fprintln(out, "local-uninstall.v1")
 			return 0

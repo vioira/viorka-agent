@@ -17,41 +17,72 @@ import (
 	"github.com/vioira/viorka-agent/internal/state"
 )
 
-func uninstallLocalEngine(name string, purge bool) error {
-	if !managed.Supported() {
-		return errors.New("engine uninstall requires root and a supported Linux service manager")
+// An earlier --full may already have removed the probe configuration.
+// Engine state on its own must not turn a repeated uninstall into a purge.
+func engineUninstallDirs(home, rootHome string) ([]string, error) {
+	if !filepath.IsAbs(home) {
+		return nil, errors.New("engine uninstall requires an absolute HOME")
 	}
-	home, err := os.UserHomeDir()
-	if err != nil || !filepath.IsAbs(home) {
-		return errors.New("engine uninstall requires an absolute HOME")
+	homes := []string{filepath.Clean(home)}
+	if homes[0] != rootHome {
+		homes = append(homes, rootHome)
 	}
-	// Host engines are shared by root installations, including foreground ones.
-	homes := []string{"/root"}
-	if filepath.Clean(home) != "/root" {
-		homes = append(homes, home)
-	}
-	locked := make(map[string]bool)
-	for _, home := range homes {
-		dir := filepath.Join(home, ".viorka-agent")
-		stateDir := filepath.Join(dir, "state")
+	var dirs []string
+	for i, base := range homes {
+		dir := filepath.Join(base, ".viorka-agent")
 		configPath := filepath.Join(dir, "agent.json")
 		info, err := os.Lstat(configPath)
-		if err == nil {
-			stat, ok := info.Sys().(*syscall.Stat_t)
-			if !ok || stat.Uid != 0 || !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 || info.Size() > 1<<20 {
-				return errors.New("unsafe Agent configuration for state lock")
+		if errors.Is(err, os.ErrNotExist) {
+			if i == 0 {
+				return nil, nil
 			}
-			cfg, err := config.LoadFile(configPath)
-			if err != nil {
-				return fmt.Errorf("read Agent configuration for state lock: %w", err)
-			}
-			stateDir = cfg.StateDir
-			if !filepath.IsAbs(stateDir) {
-				stateDir = filepath.Join(dir, stateDir)
-			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("inspect Agent configuration for state lock: %w", err)
+			dirs = append(dirs, filepath.Join(dir, "state"))
+			continue
 		}
+		if err != nil {
+			return nil, fmt.Errorf("inspect Agent configuration for state lock: %w", err)
+		}
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || int(stat.Uid) != os.Geteuid() || !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 || info.Size() > 1<<20 {
+			return nil, errors.New("unsafe Agent configuration for state lock")
+		}
+		cfg, err := config.LoadFile(configPath)
+		if err != nil {
+			return nil, fmt.Errorf("read Agent configuration for state lock: %w", err)
+		}
+		if cfg.ProbeOnly {
+			return nil, nil
+		}
+		stateDir := cfg.StateDir
+		if !filepath.IsAbs(stateDir) {
+			stateDir = filepath.Join(dir, stateDir)
+		}
+		dirs = append(dirs, stateDir)
+	}
+	return dirs, nil
+}
+
+func localEngineDirs() ([]string, error) {
+	if !managed.Supported() {
+		return nil, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, err
+	}
+	return engineUninstallDirs(home, "/root")
+}
+
+func uninstallLocalEngine(name string, purge bool) error {
+	dirs, err := localEngineDirs()
+	if err != nil {
+		return err
+	}
+	if len(dirs) == 0 {
+		return errors.New("engine uninstall requires a non-probe Agent configuration, root and a supported Linux service manager")
+	}
+	locked := make(map[string]bool)
+	for _, stateDir := range dirs {
 		resolved, err := filepath.EvalSymlinks(stateDir)
 		if errors.Is(err, os.ErrNotExist) {
 			if _, err := os.Lstat(stateDir); errors.Is(err, os.ErrNotExist) {
@@ -64,7 +95,7 @@ func uninstallLocalEngine(name string, purge bool) error {
 		if locked[resolved] {
 			continue
 		}
-		info, err = os.Lstat(stateDir)
+		info, err := os.Lstat(stateDir)
 		if err != nil {
 			return err
 		}

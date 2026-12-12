@@ -16,10 +16,19 @@ func Command(parent context.Context, args []string, out, errOut io.Writer) int {
 		fmt.Fprintln(errOut, err)
 		return 2
 	}
-	i, err := nativeInstallation()
+	i, err := nativeInstallation(opt.status)
 	if err != nil {
 		fmt.Fprintln(errOut, err)
 		return 1
+	}
+	if opt.status {
+		status, err := i.registrationStatus()
+		if err != nil {
+			fmt.Fprintln(errOut, err)
+			return 1
+		}
+		fmt.Fprintln(out, status)
+		return 0
 	}
 	source, err := os.Executable()
 	if err == nil {

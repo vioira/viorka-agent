@@ -60,7 +60,7 @@ type unixService struct {
 	run            func(context.Context, string, ...string) (string, error)
 }
 
-func nativeInstallation() (installation, error) {
+func nativeInstallation(readOnly bool) (installation, error) {
 	if os.Geteuid() != 0 {
 		return installation{}, errors.New("probe service installation requires root")
 	}
@@ -68,7 +68,11 @@ func nativeInstallation() (installation, error) {
 	if runtime.GOOS == "darwin" {
 		s.path, s.template, s.mode = "/Library/LaunchDaemons/"+launchLabel+".plist", launchPlist, 0644
 	}
-	for _, dir := range []string{filepath.Dir(s.path), "/var/db"} {
+	dirs := []string{"/var/db"}
+	if !readOnly {
+		dirs = append(dirs, filepath.Dir(s.path))
+	}
+	for _, dir := range dirs {
 		// /var is an OS-provided symlink to /private/var on macOS.
 		// A minimal FreeBSD system may have no third-party rc.d scripts yet.
 		var paths []string

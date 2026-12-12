@@ -1,6 +1,7 @@
 package connection
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -32,15 +33,18 @@ func (c *Client) Reenroll(ctx context.Context, token, node, origin string) error
 		return fmt.Errorf("invalid reenrollment parameters")
 	}
 	old, err := c.store.Identity(c.cfg.PanelURL, false)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	missing := errors.Is(err, os.ErrNotExist)
+	if err != nil && !missing {
 		return err
 	}
-	if err == nil {
-		if err = c.restoreOrigin(old); err != nil {
+	if missing {
+		if err := c.store.CheckUnbound(true); err != nil {
 			return err
 		}
+	} else if err = c.restoreOrigin(old); err != nil {
+		return err
 	}
-	if err == nil && old.NodeID != "" && old.NodeID != node {
+	if old.NodeID != "" && old.NodeID != node {
 		return fmt.Errorf("existing identity belongs to another node; preserved")
 	}
 	if origin == "" {
@@ -57,7 +61,11 @@ func (c *Client) Reenroll(ctx context.Context, token, node, origin string) error
 	if pending.Origin == "" {
 		pending.Origin = c.origin()
 	}
-	if errors.Is(err, os.ErrNotExist) || pending.TokenHash != hash || pending.Target != node || pending.Origin != origin {
+	matches := pending.TokenHash == hash && pending.Target == node && pending.Origin == origin
+	if missing && err == nil && !matches {
+		return errors.New("unfinished reenrollment requires the original node, Panel origin and token")
+	}
+	if errors.Is(err, os.ErrNotExist) || !matches {
 		_, key, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
 			return err
@@ -67,7 +75,9 @@ func (c *Client) Reenroll(ctx context.Context, token, node, origin string) error
 			return err
 		}
 	}
-	if pending.Identity.PanelURL != c.cfg.PanelURL || len(pending.Identity.PrivateKey) != ed25519.PrivateKeySize {
+	if pending.Identity.PanelURL != c.cfg.PanelURL || pending.Identity.NodeID != "" || pending.Identity.ActiveOrigin != "" ||
+		len(pending.Identity.PrivateKey) != ed25519.PrivateKeySize ||
+		!bytes.Equal(pending.Identity.PrivateKey, ed25519.NewKeyFromSeed(pending.Identity.PrivateKey[:ed25519.SeedSize])) {
 		return fmt.Errorf("invalid pending identity")
 	}
 	key := ed25519.PrivateKey(pending.Identity.PrivateKey).Public().(ed25519.PublicKey)

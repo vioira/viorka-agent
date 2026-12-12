@@ -11,7 +11,7 @@ FreeBSD、macOS 和 Windows 请先在 Panel 选择节点操作系统，并按[�
 - **单节点首次安装**：由 Panel 预建节点并生成 64 字符一次性令牌，经 `--token-stdin` 传入。
 - **批量自动注册**：附加 `--registration`，同一令牌在有效期与配额内自动创建多台节点。
 - **原节点换钥重注册**：附加 `--reenroll-node=ID`，保留原节点 ID 与历史数据。
-- **仅运行探针**：新装时附加 `--probe-only`。ARM32、MIPS、群晖 DSM 以及使用 procd 的 OpenWrt 路由器后台安装会自动开启。无后台管理器时可组合 `--foreground --probe-only` 交给外部监管进程。
+- 新装时可用 `--probe-only` **仅运行探针**。ARM32、MIPS、群晖 DSM 以及使用 procd 的 OpenWrt 路由器在前台与后台安装时都会自动开启。无 root 权限或没有受支持的服务管理器及容器环境时，使用 `--foreground` 交给外部监管进程，安装器会自动选择纯探针。
 - 在无 init 的 Docker 容器内以 root 运行同一条安装命令，退出 `docker exec` 后 Agent 和已启动的引擎会继续运行。无 root 或需要交给外部 supervisor 时附加 `--foreground`。
 
 完整安装参数、GitHub 下载代理、私有 CA、systemd/OpenRC/procd/DSM 管理命令和卸载规则见 [安装与发布说明](../packaging/README.md)。

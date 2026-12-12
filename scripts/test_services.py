@@ -493,10 +493,47 @@ class ProcdServices(ProbeServiceFixture):
         self.assertEqual(self.service.read_text(), '# custom service\n')
         self.assertEqual(self.calls.read_bytes(), calls)
 
+    def test_foreground_auto_probe_converts_to_service(self):
+        self.invoke(*self.first, '--foreground')
+        config = self.install / 'agent.json'
+        self.assertIs(json.loads(config.read_text())['probe_only'], True)
+        self.invoke('service')
+        self.assertTrue(self.runtime.exists())
+        self.assertEqual(self.calls.read_text().splitlines().count('register'), 1)
+
+    def test_no_init_foreground(self):
+        (self.root / 'proc/1/comm').write_text('init\n')
+        self.invoke(*self.first, '--foreground', '--engine=xray', ok=False)
+        self.assertFalse(self.install.exists())
+        self.assertNotIn('register', self.calls.read_text())
+        self.invoke(*self.first, '--foreground')
+        self.assertIs(json.loads((self.install / 'agent.json').read_text())['probe_only'], True)
+
+    def test_foreground_manager_capability(self):
+        (self.root / 'proc/1/comm').write_text('init\n')
+        (self.root / '.dockerenv').touch()
+        payload = self.root / 'payload'
+        original = payload.read_text()
+        payload.write_text(original.replace('version) echo', '''version)
+        if [ "${2:-}" = --engine-mode ]; then echo probe-only; exit; fi
+        echo'''))
+        self.invoke(*self.first, '--foreground', '--engine=xray', ok=False)
+        self.assertNotIn('register', self.calls.read_text())
+        self.assertFalse((self.install / 'agent.json').exists())
+        payload.write_text(original.replace('version) echo', '''version)
+        if [ "${2:-}" = --engine-mode ]; then echo managed; exit; fi
+        echo'''))
+        self.invoke(*self.first, '--foreground', '--engine=xray')
+        cfg = json.loads((self.install / 'agent.json').read_text())
+        self.assertEqual(cfg['engine'], 'xray')
+        self.assertNotIn('probe_only', cfg)
+
     def test_existing_install_requires_probe_only(self):
         self.invoke(*self.first, '--foreground')
         config = self.install / 'agent.json'
         original = json.loads(config.read_text())
+        del original['probe_only']  # Legacy foreground installation.
+        config.write_text(json.dumps(original))
         self.invoke('service', ok=False)
         self.assertFalse(self.service.exists())
         self.assertEqual(json.loads(config.read_text()), original)

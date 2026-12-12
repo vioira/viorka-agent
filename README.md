@@ -25,7 +25,7 @@
 (installer=$(mktemp) && trap 'rm -f "$installer"' 0 && curl -fsSL --proto '=https' --proto-redir '=https' 'https://raw.githubusercontent.com/vioira/viorka-agent/main/install.sh' > "$installer" && printf '%s\n' '面板生成的一次性令牌' | sh "$installer" install --url='https://panel.example.com' --token-stdin)
 ```
 
-- 仅采集主机监控和网络探测时附加 `--probe-only`。ARMv6、ARMv7、MIPS 32/64 位两种字节序及群晖 DSM 自动使用纯探针。OpenWrt 系列（含使用 procd 的 NWRT）新装后台服务也会开启该模式。参阅 [OpenWrt](packaging/README.md#openwrt-与-procd) 和 [群晖 DSM](packaging/README.md#群晖-synology-dsm) 安装说明。
+- 仅采集主机监控和网络探测时附加 `--probe-only`。ARMv6、ARMv7、MIPS 32/64 位两种字节序、群晖 DSM 和使用 procd 的 OpenWrt 系列（含 NWRT）在新装时自动使用纯探针。前台安装也会检查权限和引擎管理能力，条件不满足时自动使用纯探针并拒绝 `--engine`。参阅 [OpenWrt](packaging/README.md#openwrt-与-procd) 和 [群晖 DSM](packaging/README.md#群晖-synology-dsm) 安装说明。
 - 原节点换钥重新注册附加 `--reenroll-node=ID`；批量注册附加 `--registration`。
 - 需要通过代理访问 GitHub Release 时附加 `--github-proxy=https://代理前缀`；无 init 的 Docker 容器可直接后台安装；无 root 时附加 `--foreground`。
 

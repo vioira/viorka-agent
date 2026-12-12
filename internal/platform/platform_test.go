@@ -3,9 +3,34 @@ package platform
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"testing"
 )
+
+func TestProcdPID1(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "proc", "1")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, comm := range []string{"systemd", "procd-helper", "procd", "init"} {
+		if err := os.WriteFile(filepath.Join(dir, "comm"), []byte(comm+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if isProcd(root) != (comm == "procd") {
+			t.Fatalf("incorrect procd detection for %q", comm)
+		}
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink("/sbin/procd", filepath.Join(dir, "exe")); err != nil {
+			t.Fatal(err)
+		}
+		if !isProcd(root) {
+			t.Fatal("missed PID 1 running procd as init")
+		}
+	}
+}
 
 func TestLinuxReleaseArchitectures(t *testing.T) {
 	for _, tc := range []struct{ arch, key, value, want string }{

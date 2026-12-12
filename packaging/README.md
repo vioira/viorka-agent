@@ -85,6 +85,10 @@ Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='ViorkaAgent
 
 安装目录内的 `agent.json` 固定使用 `probe_only=true` 和同目录下的 `state`。安装器独占安装锁，核对服务定义和已装程序摘要，先同步候选程序、旧版本副本与 `probe-install.json` 中的试运行记录，再停止旧服务。启动检查失败时尝试恢复旧程序及原运行状态。安装进程意外终止后，重新运行安装器会先核对待恢复记录和文件摘要。遇到未知服务、修改过的程序、锁冲突或损坏的记录时，先检查报错，保留原文件。
 
+普通注册中断后，使用原安装命令和有效令牌重试。安装器会识别尚未绑定节点的密钥并提示输入令牌。已注册的设备升级时请省略令牌，重复传入普通注册令牌会在停止服务前被拒绝。新设备上重新注册既有节点时，如果上次请求中断，请使用同一节点、同一 Panel 地址和原令牌重试，详见[身份恢复](../docs/REGISTRATION.md#显式换钥重新注册保留节点历史)。
+
+Windows 安装器先在私有安装记录中保存事件日志源的归属标识。若创建服务时中断，下次安装会检查该记录并清理本次安装遗留的日志源。旧版无归属标识且没有对应服务的日志源会被保留，需先核实归属。
+
 服务启动检查只确认本地运行情况。还需在 Panel 检查节点在线、主机指标和探测结果。身份拒绝和 TLS 校验失败会使 Agent 退出，请核对证书、配置和凭证。已完成的注册或换钥不会随程序回滚。首次注册已成功但启动失败时，直接运行无令牌的恢复命令。
 
 在 FreeBSD 或 macOS 上执行 `sh install.sh uninstall`，在 Windows 上执行 `.\install.ps1 uninstall`。卸载仅移除受管服务、程序和安装标记，保留配置、身份、账本及其他本地状态。再次安装无需换钥。原生安装器不支持 `--full`、`--foreground` 或引擎参数。
@@ -99,7 +103,7 @@ Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='ViorkaAgent
 
 命令将安装脚本下载到临时文件，通过标准输入传入令牌，退出时清理脚本。单节点令牌绑定预建节点，有效期为 15 分钟。原节点重新注册时另带 `--reenroll-node=ID`。批量注册时另带 `--registration`，同一令牌可在有效期和剩余配额内注册多台新服务器。复制的完整命令包含令牌，可能留在剪贴板或 shell 历史中。手动安装时省略令牌及其输入选项，可按终端提示隐藏输入。单节点的 ID、名称和类型由 Panel 令牌绑定，无需传入 `-id` 或名称。`--url`（兼容 `-url`）仅接受 HTTPS Origin，不是 `/wss` 地址。未实现的 `-secret`、`-auto_update` 等参数明确拒绝。
 
-需要上述 Linux 平台、POSIX sh、curl、sha256sum，以及 stat、readlink、cmp、mktemp、timeout、df、awk、wc 等基础工具。默认后台安装要求 root、HOME=/root。识别到 DSM 时使用专用启动脚本，其余环境优先使用运行中的 systemd 或 OpenRC（需 supervise-daemon 和支持内置 syslog 的 Agent）。OpenWrt 系列的 procd 支持纯探针服务，见下文。在 amd64 和 arm64 上，带 `/.dockerenv` 或 `/run/.containerenv` 标记的无 init 容器支持直接后台启动，需要内核允许 pidfd 及 POSIX 文件锁。后台模式拒绝可由非 root 写入或含符号链接的安装路径。无 root 或需要外部 supervisor 时，在安装器参数中添加 `--foreground`（放在复制命令末尾的右括号前）以前台运行。仅隐藏输入模式额外需要 stty 和交互终端。可选 `--version=vX.Y.Z` 固定安装版本；省略时查询最新正式 Release。首次安装、重新注册和更新都会检查安装目录内可执行的 Agent。若其报告的版本和平台与目标完全一致，直接复用本地程序，跳过安装包和 SHA-256 文件下载。配置校验、所选注册和服务启动流程照常执行。私有 CA 可追加 `--ca-file=/absolute/path/ca.pem`，仍验证主机名。
+需要上述 Linux 平台、POSIX sh、curl、sha256sum，以及 stat、readlink、cmp、mktemp、timeout、df、awk、wc 等基础工具。默认后台安装要求 root、HOME=/root。安装器先识别 DSM 和 procd，其余环境优先使用运行中的 systemd 或 OpenRC（需 supervise-daemon 和支持内置 syslog 的 Agent）。在 amd64 和 arm64 上，带 `/.dockerenv` 或 `/run/.containerenv` 标记的无 init 容器支持直接后台启动，需要内核允许 pidfd 及 POSIX 文件锁。后台模式拒绝可由非 root 写入或含符号链接的安装路径。无 root 或需要外部 supervisor 时，在安装器参数中添加 `--foreground`（放在复制命令末尾的右括号前）以前台运行。仅隐藏输入模式额外需要 stty 和交互终端。可选 `--version=vX.Y.Z` 固定安装版本；省略时查询最新正式 Release。首次安装、重新注册和更新都会检查安装目录内可执行的 Agent。若其报告的版本和平台与目标完全一致，直接复用本地程序，跳过安装包和 SHA-256 文件下载。配置校验、所选注册和服务启动流程照常执行。私有 CA 可追加 `--ca-file=/absolute/path/ca.pem`，仍验证主机名。
 
 下载前和替换前均通过 `df -Pk` 检查安装目录。至少留出 1 MiB 用于状态、校验文件与元数据，另需容纳下载的程序及适用的监管程序副本。升级优先用同一文件系统内的硬链接备份旧程序，无法创建硬链接时按旧程序实际大小另留一份空间并先复制。空间不足时先检查 `df -Pk "$HOME"`，避免清理身份和账本所在的 `state/`。
 
@@ -131,7 +135,7 @@ curl -fsSL --proto '=https' --proto-redir '=https' 'https://raw.githubuserconten
 
 ## OpenWrt 与 procd
 
-适用于上表中由 procd 作为 PID 1 的 Linux 环境，包括采用这一启动方式的 NWRT。新装时使用 Panel 生成的原命令即可，安装器会写入 `"probe_only": true` 并拒绝 `--engine`。在其他支持的系统上，新装时也可以显式附加 `--probe-only`。前台运行可组合 `--foreground --probe-only`。详见 [纯探针模式](../docs/CONFIGURATION.md#纯探针模式)。
+适用于上表中由 procd 作为 PID 1 的 Linux 环境，包括采用这一启动方式的 NWRT。新装时使用 Panel 生成的原命令即可，安装器会写入 `"probe_only": true` 并拒绝 `--engine`。在其他支持的系统上，新装时也可以显式附加 `--probe-only`。前台安装使用 `--foreground` 即可，自动启用同样的纯探针限制。详见 [纯探针模式](../docs/CONFIGURATION.md#纯探针模式)。
 
 安装前确认设备时间已同步、系统 CA 可用，`/root` 持久可写，空间足够容纳程序、更新临时文件、上一版本和账本。除了通用依赖，后台模式需要系统提供 `/etc/rc.common`、`/lib/functions/procd.sh`、`ubus`、`jsonfilter` 和 `flock`。部分精简固件缺少 `curl`、`stat` 或 `timeout`，需从对应固件的软件源补齐。`stat` 和 `timeout` 可分别由 `coreutils-stat` 和 `coreutils-timeout` 提供。BusyBox 的 `timeout` 需支持 `-k` 或 `-s KILL`。不支持的 CPU 架构无法使用当前 Release。
 
@@ -144,9 +148,11 @@ curl -fsSL --proto '=https' --proto-redir '=https' 'https://raw.githubuserconten
 logread -e viorka-agent
 ```
 
-服务文件为 `/etc/init.d/viorka-agent`。安装器用 `ubus` 验证实例的命令与运行状态，并核对 `/etc/rc.d` 下的启动和停止链接。日志交给系统日志服务。普通断网由 Agent 退避重连。procd 模板不启用自动拉起，避免在永久身份拒绝或 TLS 校验失败后反复重启。进程退出后需检查日志，排除故障后再启动。开机时钟异常可能导致 TLS 校验失败。
+服务文件为 `/etc/init.d/viorka-agent`。安装器用 `ubus` 验证实例的命令与运行状态，并核对 `/etc/rc.d` 下的启动和停止链接。日志交给系统日志服务。普通断网由 Agent 退避重连。procd 模板不启用自动拉起，避免在永久身份拒绝或 TLS 校验失败后反复重启。进程退出后需检查日志，排除故障后再启动。
 
-从已有前台安装转后台时，先停止前台 Agent，保留现有身份，确认二进制支持 `config-check --require-probe-only`。在 `/root/.viorka-agent/agent.json` 显式设定 `"probe_only": true` 并移除 `engine` 和 `engine_session_limits`，再执行 `sh install.sh service`。更新用 `sh install.sh install`，无需令牌，procd 不支持 Panel 远程自更新。普通卸载用 `sh install.sh uninstall`，默认保留配置、身份和状态。
+开机前 120 秒内启动 Agent 时，若内核显示尚未校时或系统时间早于程序文件的修改时间，Agent 会每秒检查一次，最迟等到系统启动满 120 秒。时间正常但内核无法报告同步状态时直接继续。等待期间可停止服务。超时后仍按当前时间严格验证 TLS，若验证失败，请先校时再启动服务。
+
+从已有前台安装转后台时，先停止前台 Agent，保留现有身份，确认二进制支持 `config-check --require-probe-only`。新版前台安装可直接执行 `sh install.sh service`。旧配置缺少纯探针标志时，先在 `/root/.viorka-agent/agent.json` 设定 `"probe_only": true` 并移除 `engine` 和 `engine_session_limits`。更新用 `sh install.sh install`，无需令牌，procd 不支持 Panel 远程自更新。普通卸载用 `sh install.sh uninstall`，默认保留配置、身份和状态。
 
 在 Panel 的流量设置中选择实际出口网卡，例如 PPPoE 的 `pppoe-wan`，避免同时统计桥、物理接口和拨号接口。具体名称以设备为准。本地 `network_filter.include` 只补回默认排除的接口。
 
@@ -260,8 +266,8 @@ curl -fsSL --proto '=https' --proto-redir '=https' \
 
 - 自动识别 DSM、systemd、OpenRC、procd 或容器后台模式，只处理与本安装器模板完全匹配的 `viorka-agent` 服务；自定义服务、systemd drop-in、不安全路径或权限均拒绝操作。
 - 先停止 Agent 并确认停止，再取消开机自启（OpenRC 逐个清理实际包含该服务的 runlevel，并确认没有残留链接）、移除 Agent 服务文件及 `viorka-agent` / `viorka-agent.previous`。systemd 同步执行 daemon-reload。
-- 在终端运行时，脚本依次询问是否卸载每个检测到的托管引擎，最后询问是否保留配置。例如只卸载 sing-box 时，对 sing-box 输入 `y`，对 Realm 回车。未选择的引擎继续运行，保留自启和配置。全部回车或无终端时沿用默认行为，只卸载 Agent。
-- `sh install.sh uninstall --full` 跳过提问，卸载全部有 Agent 托管记录的引擎并清理配置。引擎卸载会停止服务、取消自启、移除 systemd unit 或 OpenRC 服务和程序。只有受支持的 root 安装可管理主机引擎。DSM、procd、ARM32 和 MIPS 上不会选择或卸载引擎。脚本优先使用本机支持卸载的 Agent。旧版本或已移除程序时，需要能访问包含卸载助手的官方 Release，脚本会下载并校验临时程序。
+- 在终端运行时，脚本核实配置允许管理引擎后，依次询问是否卸载每个检测到的托管引擎，最后询问是否保留配置。例如只卸载 sing-box 时，对 sing-box 输入 `y`，对 Realm 回车。未选择的引擎继续运行，保留自启和配置。全部回车或无终端时沿用默认行为，只卸载 Agent。
+- `sh install.sh uninstall --full` 跳过提问并清理 Agent 配置与状态。只有在支持引擎管理的主机上核实本地配置允许管理引擎后，才会同时卸载所有有 Agent 托管记录的引擎。纯探针、配置已删除或系统不支持托管引擎时，已有引擎和配置均保留。引擎卸载会停止服务、取消自启、移除 systemd unit 或 OpenRC 服务和程序。只有受支持的 root 安装可管理主机引擎。DSM、procd、ARM32 和 MIPS 上不会选择或卸载引擎。脚本优先使用本机支持 `uninstall-engine --mode` 的 Agent，清理前会再次核实权限。旧版本或已移除程序时，需要能访问包含卸载助手的官方 Release，脚本会下载并校验临时程序。
 - 选择删除配置或使用 `--full` 会删除安装目录中的 `agent.json`、`state/`（含身份、Journal 和流量账本）以及所选引擎的私有目录。保留配置时，sing-box 的本地计量数据也保留。外部 CA、自定义状态路径、退役节点备份和 Panel 上的节点记录由运维单独处理。
 - 与安装/更新共用 `.install-lock`，可重复执行。停止、状态检查或取消自启失败均返回非零并保留服务文件和程序；删除服务后刷新 systemd 失败时保留程序，修复后可重试。失败前已完成的停止或禁用操作不会自动撤销。
 - 前台安装由原用户先停止 Agent / 外部 supervisor，然后执行 `sh install.sh uninstall --foreground`（远程命令同样追加 `--foreground`）。脚本检查 `/proc` 中当前安装路径的进程；仍在运行时拒绝删除，不使用进程名批量杀进程。无法读取 `/proc/self/exe` 时拒绝卸载。

@@ -16,7 +16,7 @@ main() {
         fi
         if [ -t 2 ]; then red_err=$(printf '\033[31m'); reset_err=$(printf '\033[0m'); fi
     fi
-    step=0 total=0 stage= openrc_backup= uninstall_staging= created_install_dir=0
+    step=0 total=0 stage= openrc_backup= uninstall_staging=
     heading() { printf '\n%s==> %s%s\n\n' "$bold" "$1" "$reset"; }
     begin_step() {
         step=$((step + 1))
@@ -444,7 +444,6 @@ RC
         finish_openrc_template "$code" || printf '回滚未完成：请检查 %s 中的 OpenRC 服务备份。\n' "$openrc_backup" >&2
         if [ -n "${uninstall_staging:-}" ]; then rm -rf "$uninstall_staging"; fi
         rmdir .install-lock
-        if [ "$created_install_dir" -eq 1 ]; then rmdir "$install_dir" 2>/dev/null || :; fi
         exit "$code"
     }
     agent_running() {
@@ -577,6 +576,25 @@ run
     start_dsm() {
         dsm_control start && dsm_control status >/dev/null
     }
+    # The foreground installer must identify the same host without touching init.
+    detect_manager() {
+        detected_manager=
+        in_container=0
+        if [ -f /.dockerenv ] || [ -f /run/.containerenv ]; then in_container=1; fi
+        if is_dsm; then
+            detected_manager=dsm
+        elif running_procd; then
+            detected_manager=procd
+        elif [ -d /run/systemd/system ] && command -v systemctl >/dev/null &&
+            { [ "$in_container" = 0 ] || [ -S /run/systemd/private ]; }; then
+            detected_manager=systemd
+        elif [ -d /run/openrc ] && [ -x /sbin/openrc-run ] && command -v rc-service >/dev/null &&
+            { [ "$in_container" = 0 ] || [ -f /run/openrc/softlevel ]; }; then
+            detected_manager=openrc
+        elif [ "$in_container" = 1 ]; then
+            detected_manager=container
+        fi
+    }
     service_preflight() {
         existing_service=0 existing_update_service=0 migrate_logging_service=0
         [ "$(uname -s)" = Linux ] || fail '后台服务仅支持 Linux。'
@@ -593,23 +611,18 @@ run
         done
         command -v timeout >/dev/null || fail '后台服务安装需要 timeout。'
         check_timeout
-        in_container=0
-        if [ -f /.dockerenv ] || [ -f /run/.containerenv ]; then in_container=1; fi
-        if is_dsm; then
-            service_manager=dsm
+        detect_manager
+        service_manager=$detected_manager
+        if [ "$service_manager" = dsm ]; then
             service_file=/usr/local/etc/rc.d/viorka-agent.sh
             dsm_preflight
         elif [ -e /usr/local/etc/rc.d/viorka-agent.sh ] || [ -L /usr/local/etc/rc.d/viorka-agent.sh ]; then
             fail '检测到已有 DSM 启动脚本，但无法确认 DSM 环境，请检查原安装。'
-        elif [ -d /run/systemd/system ] && command -v systemctl >/dev/null &&
-            { [ "$in_container" = 0 ] || [ -S /run/systemd/private ]; }; then
-            service_manager=systemd
+        elif [ "$service_manager" = systemd ]; then
             service_file=/etc/systemd/system/viorka-agent.service
             load_state=$(timeout 15 systemctl show viorka-agent.service -p LoadState --value) || fail '无法访问 systemd。'
             [ "$load_state" = not-found ] || [ -f "$service_file" ] || fail '存在非本安装器服务，拒绝接管。'
-        elif [ -d /run/openrc ] && [ -x /sbin/openrc-run ] && command -v rc-service >/dev/null &&
-            { [ "$in_container" = 0 ] || [ -f /run/openrc/softlevel ]; }; then
-            service_manager=openrc
+        elif [ "$service_manager" = openrc ]; then
             service_file=/etc/init.d/viorka-agent
             service_tools='rc-update supervise-daemon'
             [ "$action" != uninstall ] || service_tools=rc-update
@@ -617,12 +630,10 @@ run
                 command -v "$tool" >/dev/null || fail "OpenRC 后台服务需要 $tool。"
             done
             [ ! -e /etc/conf.d/viorka-agent ] && [ ! -L /etc/conf.d/viorka-agent ] || fail '已有 OpenRC 配置，拒绝接管。'
-        elif running_procd; then
-            service_manager=procd
+        elif [ "$service_manager" = procd ]; then
             service_file=/etc/init.d/viorka-agent
             procd_preflight
-        elif [ "$in_container" = 1 ]; then
-            service_manager=container
+        elif [ "$service_manager" = container ]; then
             service_file=/root/.viorka-agent/.container-service
             for path in /etc/init.d/viorka-agent /etc/conf.d/viorka-agent /etc/systemd/system/viorka-agent.service; do
                 [ ! -e "$path" ] && [ ! -L "$path" ] || fail '检测到已有 init 服务，拒绝创建第二个 Agent 服务。'
@@ -798,11 +809,19 @@ run
             x86_64|amd64|aarch64|arm64) if is_dsm || running_procd; then probe_only=1; fi ;;
             *) probe_only=1 ;;
         esac
-        if [ "$(id -u)" -eq 0 ] && [ "$probe_only" -eq 0 ]; then
+        engine_helper=
+        if [ "$(id -u)" -eq 0 ] && [ "$probe_only" -eq 0 ] && [ -f "$install_dir/agent.json" ]; then
             for engine in sing-box realm xray; do
                 dir=/var/lib/viorka-engines/$engine
                 # A similarly named file or service is not evidence of ownership.
                 if [ ! -e "$dir/state.json" ] && [ ! -L "$dir/state.json" ]; then continue; fi
+                if [ -z "$engine_helper" ]; then
+                    prepare_engine_uninstaller
+                    if [ "$uninstall_mode" = protected ]; then
+                        printf '  已保护    当前配置不允许卸载托管引擎。\n'
+                        break
+                    fi
+                fi
                 if [ "$interactive" -eq 1 ]; then
                     uninstall_answer "卸载 $engine 的托管程序与服务（如已卸载则处理残留配置）？[y/N]" n
                     [ "$answer" = y ] || continue
@@ -826,8 +845,19 @@ run
         command -v timeout >/dev/null || fail '卸载引擎需要 timeout。'
         check_timeout
         engine_helper="$install_dir/viorka-agent"
-        if [ "$HOME" = /root ] && [ -x "$engine_helper" ] && [ "$(bounded 10 "$engine_helper" uninstall-engine --supported </dev/null 2>/dev/null)" = local-uninstall.v1 ]; then
-            return
+        uninstall_mode=protected
+        if [ "$HOME" = /root ] && [ -x "$engine_helper" ]; then
+            mode_status=0
+            uninstall_mode=$(bounded 10 "$engine_helper" uninstall-engine --mode </dev/null) || mode_status=$?
+            case "$mode_status:$uninstall_mode" in
+                0:managed|0:protected) return ;;
+                2:) ;; # Legacy command without the configuration check.
+                *) fail '无法核实引擎卸载权限，已停止卸载。' ;;
+            esac
+        fi
+        if [ "$interactive" -eq 1 ]; then
+            uninstall_answer '需要下载并校验新版助手才能核实引擎卸载权限，继续检查？[y/N]' n
+            if [ "$answer" != y ]; then uninstall_mode=protected; return; fi
         fi
         # Older (or previously removed) Agents need the verified release helper.
         for tool in curl sha256sum mktemp; do
@@ -842,7 +872,8 @@ run
         fetch_agent_asset
         verify_agent_asset
         engine_helper="$staging/viorka-agent"
-        [ "$(bounded 10 "$engine_helper" uninstall-engine --supported </dev/null)" = local-uninstall.v1 ] || fail '该正式版本尚不支持本地引擎卸载。'
+        uninstall_mode=$(bounded 10 "$engine_helper" uninstall-engine --mode </dev/null) || fail '助手无法核实引擎卸载权限，已停止卸载。'
+        case "$uninstall_mode" in managed|protected) ;; *) fail '助手未返回有效的引擎卸载权限。' ;; esac
     }
     uninstall_agent() {
         [ "$(uname -s)" = Linux ] || fail '卸载脚本仅支持 Linux。'
@@ -866,21 +897,13 @@ run
                 case "$mode" in *[2367][0-7]|*[0-7][2367]) fail '卸载路径不能允许组或其他用户写入。' ;; esac
             fi
         done
-        # Serialize with install/update, even when only engine state remains.
+        # Without a local configuration, a repeated purge must leave host engines alone.
         if [ -d "$install_dir" ]; then
             lock_uninstall
         fi
         heading "Viorka Agent 卸载"
         printf '  安装目录  %s\n' "$install_dir"
         choose_uninstall
-        if [ -n "$selected_engines" ]; then
-            if [ ! -d "$install_dir" ]; then
-                mkdir "$install_dir" || fail '无法创建卸载锁目录，请检查是否有安装正在进行。'
-                created_install_dir=1
-                lock_uninstall
-            fi
-            prepare_engine_uninstaller
-        fi
         total=1
         [ "$foreground" -eq 1 ] || total=3
         [ -d /proc ] && readlink /proc/self/exe >/dev/null || fail '无法检查 /proc 中的 Agent 进程，停止卸载。'
@@ -1252,7 +1275,16 @@ run
         if [ -n "$ca_file" ]; then set -- "$@" "--ca-file=$ca_file"; fi
         if [ -n "$reenroll_node" ]; then set -- "$@" "--reenroll-node=$reenroll_node"; fi
         if [ "$registration" -eq 1 ]; then set -- "$@" --registration; fi
-        if [ "$token_supplied" -eq 0 ] && [ -n "$panel_url" ] && [ ! -f /var/db/viorka-agent/state/identity.json ]; then
+        registration_status=
+        if [ "$token_supplied" -eq 0 ] && [ -n "$panel_url" ]; then
+            registration_status=needs-registration
+            if [ -z "$reenroll_node" ] && [ "$registration" -eq 0 ]; then
+                registration_status=$(bounded 10 "$staging/viorka-agent" probe-install --registration-status </dev/null) ||
+                    fail '无法核实本地注册状态，请检查身份文件与权限。'
+                case "$registration_status" in registered|needs-registration) ;; *) fail '无法识别本地注册状态。' ;; esac
+            fi
+        fi
+        if [ "$registration_status" = needs-registration ]; then
             exec 3<>/dev/tty
             tty_state=$(stty -g <&3)
             stty -echo <&3
@@ -1371,6 +1403,23 @@ run
         [ -n "$panel_url" ] || fail '批量注册需要 --url=https://面板地址。'
         [ "$token_supplied" -eq 0 ] || fail '批量注册请通过交互输入或 --token-stdin 提供令牌，不要放入命令参数。'
     fi
+    # Reject an impossible engine request before reading a token or registering.
+    if [ -z "$native_os" ]; then
+        [ "$(uname -s)" = Linux ] || fail '仅支持 Linux、FreeBSD 和 macOS。Windows 请使用 install.ps1。'
+        detect_arch
+        detect_manager
+        if [ "$detected_manager" = dsm ] && [ "$foreground" -eq 1 ] && [ "${HOME:-}" = /root ] &&
+            { [ -e /usr/local/etc/rc.d/viorka-agent.sh ] || [ -L /usr/local/etc/rc.d/viorka-agent.sh ]; }; then
+            fail '检测到已有 DSM 启动脚本，请使用后台安装方式更新。'
+        fi
+        case "$(id -u):$detected_manager" in
+            0:openrc|0:systemd|0:container) ;;
+            *) probe_only=1 ;;
+        esac
+    else
+        probe_only=1
+    fi
+    [ "$probe_only" -eq 0 ] || [ -z "$engine_profile" ] || fail '此环境仅支持纯探针，请移除 --engine。'
     if [ "$token_stdin" -eq 1 ]; then
         [ "$token_supplied" -eq 0 ] || fail '--token 与 --token-stdin 不能同时使用。'
         enrollment_token=$(dd bs=1 count=130 2>/dev/null) || fail '无法读取注册令牌。'
@@ -1378,7 +1427,7 @@ run
     fi
     if [ "$token_supplied" -eq 1 ]; then validate_token; fi
     if [ -n "$reenroll_node" ]; then
-        [ "$token_supplied" -eq 1 ] || fail '重新注册必须提供面板确认后生成的 --token。'
+        [ "$token_supplied" -eq 1 ] || [ -n "$native_os" ] || fail '重新注册必须通过 --token-stdin 提供面板生成的令牌。'
         case "$reenroll_node" in *[!a-zA-Z0-9_-]*) fail '重新注册节点 ID 无效。' ;; esac
         [ "${#reenroll_node}" -le 128 ] || fail '重新注册节点 ID 过长。'
     fi
@@ -1390,19 +1439,6 @@ run
         validate_version "$release_tag"
     fi
     if [ -n "$native_os" ]; then native_probe; return; fi
-    [ "$(uname -s)" = Linux ] || fail '仅支持 Linux、FreeBSD 和 macOS。Windows 请使用 install.ps1。'
-    if is_dsm; then
-        [ -z "$engine_profile" ] || fail 'DSM 仅支持纯探针，请移除 --engine。'
-        probe_only=1
-        if [ "$foreground" -eq 1 ] && [ "${HOME:-}" = /root ] && { [ -e /usr/local/etc/rc.d/viorka-agent.sh ] || [ -L /usr/local/etc/rc.d/viorka-agent.sh ]; }; then
-            fail '检测到已有 DSM 启动脚本，请使用后台安装方式更新。'
-        fi
-    fi
-    detect_arch
-    if [ -n "$engine_profile" ]; then
-        [ "$(id -u)" -eq 0 ] || fail '托管引擎需要 root，请移除 --engine 或使用 --probe-only。'
-        if running_procd; then fail 'procd 仅支持纯探针，请移除 --engine。'; fi
-    fi
     missing=
     for tool in curl sha256sum stat readlink cmp mktemp timeout df awk wc; do
         command -v "$tool" >/dev/null || missing="${missing:+$missing }$tool"
@@ -1635,6 +1671,18 @@ run
     begin_step "校验 Agent 配置"
     config_path=agent.json
     if [ ! -f "$config_path" ] || [ "$reinstall" -eq 1 ]; then
+        # The verified binary also checks fixed tool paths and kernel support.
+        if [ "$probe_only" -eq 0 ]; then
+            host_mode=$(bounded 10 "$candidate" version --engine-mode </dev/null) || fail '无法核实托管引擎支持。'
+            case "$host_mode" in
+                managed|"$target_version") ;; # Older releases print their normal version.
+                probe-only)
+                    [ -z "$engine_profile" ] || fail '此环境仅支持纯探针，请移除 --engine。'
+                    probe_only=1
+                    printf '  节点模式          纯探针（不托管引擎）\n' ;;
+                *) fail '无法识别 Agent 的引擎支持状态。' ;;
+            esac
+        fi
         config_path="$staging/agent.json"
         engine_json=
         if [ -n "$engine_profile" ]; then engine_json=,"\"engine\":\"$engine_profile\""; fi

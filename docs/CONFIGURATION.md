@@ -44,7 +44,9 @@ viorka-agent config-check --config /root/.viorka-agent/agent.json --registration
 
 该模式保留节点检查、Telemetry v3、主机流量账本及 TCP/ICMP 探测。公网 IP 与网络探测共享两个并发名额，仍接受 Panel 的全局及节点专属探测设置。保持 `telemetry_v3` 开启才能采集和上报监控。纯探针合并常规写盘，详见[账本保存节奏](MONITORING.md#5-月流量账本校准与日流量)。
 
-FreeBSD、macOS、Windows、ARM32、MIPS 及群晖 DSM 必须显式配置 `probe_only` 为 `true`，安装器会为新节点自动写入。使用 procd 的后台安装也会开启此模式。这些环境只支持用安装器升级，可运行 `viorka-agent update-check` 查询当前架构的可用版本。
+FreeBSD、macOS、Windows、ARM32、MIPS、群晖 DSM 和使用 procd 的系统要求 `probe_only` 为 `true`。安装器会为新节点自动写入，Linux 前台安装也适用。这些环境只支持用安装器升级，可运行 `viorka-agent update-check` 查询当前架构的可用版本。
+
+Linux 上，无 root 权限或缺少受支持的引擎管理环境时，新装默认开启纯探针。此时显式指定 `--engine` 会在注册前被拒绝。已有配置不会被安装器改写。运行时也会核实当前权限和服务管理能力，缺少能力时不读取引擎恢复记录，不声明引擎能力。
 
 ## 低资源 NAT VPS
 
@@ -109,7 +111,7 @@ FreeBSD、macOS、Windows、ARM32、MIPS 及群晖 DSM 必须显式配置 `probe
 
 ### 2.3 网卡过滤（`network_filter`）
 
-当 Panel 未在 `TelemetrySettings.traffic` 中指定精确网卡白名单时，Telemetry v3 网络采集按 `network_filter` 决定统计口径：
+Panel 指定的精确网卡白名单临时覆盖本地过滤规则。清空名单后，Telemetry v3 恢复本地 `network_filter` 和对应的 `filter_revision`，重新建立速率基线并保留账本累计值。
 
 - 默认排除：`lo`、`docker*`、`veth*`、`br*`、`tun*`、`wg*`、`tailscale*`、`zerotier*`、`tap*`。FreeBSD 和 macOS 还排除 `lo0`、`utun*`、`awdl*` 和 `llw*`。Windows 的协议网卡名为 `if` 加接口索引，回环为 `lo`。
 - 优先级：先应用默认排除，再应用 `include` 覆盖默认排除，最后应用 `exclude` 强制排除。

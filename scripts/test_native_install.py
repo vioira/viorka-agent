@@ -31,7 +31,12 @@ class Bootstrap(unittest.TestCase):
                 with self.subTest(os=osname, arch=arch, fault=fault):
                     self.run_fixture(osname, machine, arch, fault)
 
-    def run_fixture(self, osname, machine, arch, fault):
+    def test_registration_prompt(self):
+        for status in ('registered', 'needs-registration', 'invalid'):
+            with self.subTest(status=status):
+                self.run_fixture('Darwin', 'arm64', 'arm64', '', status)
+
+    def run_fixture(self, osname, machine, arch, fault, status=None):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
 
@@ -58,6 +63,7 @@ target.write_bytes(data)
             output = "invalid" if fault == "version" else f"viorka-agent 1.0.0 ({osname.lower()}/{arch})"
             tool("fixture", f"""#!/bin/sh
 if [ "$1" = version ]; then echo '{output}'; exit; fi
+if [ "$1 $2" = 'probe-install --registration-status' ]; then echo '{status}'; exit; fi
 printf '%s\\n' "$@" > args
 cat > stdin
 """)
@@ -65,12 +71,26 @@ cat > stdin
                     "--url=https://panel.test", "--token-stdin"]
             if fault == "engine":
                 args.append("--engine=realm")
-            r = subprocess.run(args, input=token, cwd=root, env=dict(os.environ, PATH=tmp+":"+os.environ["PATH"]),
+            if status:
+                # Give the prompt a separate simulated terminal. No fixture
+                # receives the token from installer stdin or process arguments.
+                tool("stty", "#!/bin/sh\nexit 0\n")
+                terminal = root / "terminal"
+                terminal.write_text(token + "\n")
+                script = (ROOT / "install.sh").read_text().replace('/dev/tty', str(terminal))
+                script = script.replace('>&3', '>&2')  # Keep prompts separate from simulated input.
+                (root / "install.sh").write_text(script)
+                args[1] = str(root / "install.sh")
+                args.remove("--token-stdin")
+            r = subprocess.run(args, input="" if status else token, cwd=root, env=dict(os.environ, PATH=tmp+":"+os.environ["PATH"]),
                                text=True, capture_output=True, timeout=10)
             self.assertNotIn(token, r.stdout + r.stderr)
-            self.assertEqual(r.returncode == 0, not fault, r.stderr)
-            if fault:
+            self.assertEqual(r.returncode == 0, not fault and status != 'invalid', r.stderr)
+            if fault or status == 'invalid':
                 self.assertFalse((root / "args").exists())
+            elif status == 'registered':
+                self.assertEqual((root / "args").read_text().splitlines(), ["probe-install", "--url=https://panel.test"])
+                self.assertEqual((root / "stdin").read_text(), "")
             else:
                 self.assertEqual((root / "args").read_text().splitlines(), ["probe-install", "--url=https://panel.test", "--token-stdin"])
                 self.assertEqual((root / "stdin").read_text().strip(), token)

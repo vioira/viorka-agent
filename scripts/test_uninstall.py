@@ -146,13 +146,21 @@ fi
             agent.write_text('#!/bin/sh\necho unexpected-agent-execution >> "$CALLS"\nexit 99\n')
             before = agent.read_bytes()
             args = ['uninstall', *(['--foreground'] if foreground or scenario == 'bypass' else [])]
-            if scenario in ('select', 'full', 'old_agent', 'orphan_engines'):
+            if scenario in ('select', 'full', 'old_agent', 'orphan_engines', 'probe_full', 'probe_select', 'invalid_mode'):
+                probe = scenario.startswith('probe_')
+                preserved[install / 'agent.json'] = (
+                    b'{"panel_url":"https://panel.test","node_name":"test","state_dir":"state","probe_only":'
+                    + (b'true' if probe else b'false') + b'}')
+                (install / 'agent.json').write_bytes(preserved[install / 'agent.json'])
                 for engine in ('sing-box', 'realm'):
                     engine_dir = root / 'var/lib/viorka-engines' / engine
                     engine_dir.mkdir(parents=True)
                     (engine_dir / 'state.json').touch()
                 agent.write_text(f"""#!/bin/sh
 case "$1 $2" in
+ 'uninstall-engine --mode')
+  if [ "$FAILURE" = invalid_mode ]; then exit 1; fi
+  if grep -q '"probe_only":true' agent.json; then echo protected; else echo managed; fi;;
  'uninstall-engine --supported') echo local-uninstall.v1;;
  'uninstall-engine sing-box'|'uninstall-engine realm')
   echo "$*" >> "$CALLS"
@@ -188,10 +196,16 @@ esac
                     agent.unlink()
                     previous.unlink()
                     install.rmdir()
-                if scenario != 'select':
+                if scenario not in ('select', 'probe_select'):
                     args.append('--full')
                 calls.write_text('')
-                if scenario == 'select':
+                if scenario == 'invalid_mode':
+                    result = run(*args, failure=scenario)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(calls.read_text(), '')
+                    self.assertTrue(service.exists() and agent.exists())
+                    return
+                if scenario in ('select', 'probe_select'):
                     pid, fd = pty.fork()
                     if pid == 0:
                         # A piped installer reads answers from its controlling terminal.
@@ -213,8 +227,8 @@ esac
                                     output += os.read(fd, 8192)
                                 except OSError:
                                     pass
-                                if not sent and b'[y/N]' in output:
-                                    os.write(fd, b'y\nn\n\n')
+                                if not sent and (b'[y/N]' in output or b'[Y/n]' in output):
+                                    os.write(fd, b'\n' if probe else b'y\nn\n\n')
                                     sent = True
                             done, value = os.waitpid(pid, os.WNOHANG)
                             if done:
@@ -226,7 +240,11 @@ esac
                             os.waitpid(pid, 0)
                         os.close(fd)
                     self.assertEqual(status, 0, output.decode())
-                    self.assertIn('uninstall-engine sing-box keep', calls.read_text())
+                    if probe:
+                        self.assertNotIn(b'[y/N]', output)
+                        self.assertNotIn('uninstall-engine', calls.read_text())
+                    else:
+                        self.assertIn('uninstall-engine sing-box keep', calls.read_text())
                     self.assertNotIn('uninstall-engine realm', calls.read_text())
                     for path, data in preserved.items():
                         self.assertEqual(path.read_bytes(), data)
@@ -234,7 +252,11 @@ esac
                     result = run(*args)
                     self.assertEqual(result.returncode, 0, result.stderr.decode())
                     for engine in ('sing-box', 'realm'):
-                        self.assertIn('uninstall-engine ' + engine + ' purge', calls.read_text())
+                        if probe or scenario == 'orphan_engines':
+                            self.assertNotIn('uninstall-engine', calls.read_text())
+                            self.assertTrue((root / 'var/lib/viorka-engines' / engine / 'state.json').exists())
+                        else:
+                            self.assertIn('uninstall-engine ' + engine + ' purge', calls.read_text())
                     self.assertFalse((install / 'agent.json').exists())
                     self.assertFalse((install / 'state').exists())
                     if scenario == 'orphan_engines':
@@ -337,7 +359,7 @@ esac
 
     def test_uninstall(self):
         for manager in ('systemd', 'openrc'):
-            scenarios = ('select', 'full', 'old_agent', 'orphan_engines', 'purge_locked', '', 'stopped', 'foreground', 'foreground_running', 'custom', 'symlink',
+            scenarios = ('select', 'full', 'probe_full', 'probe_select', 'invalid_mode', 'old_agent', 'orphan_engines', 'purge_locked', '', 'stopped', 'foreground', 'foreground_running', 'custom', 'symlink',
                          'binary_symlink', 'permissions', 'locked', 'running', 'no_proc',
                          'service_directory_permissions', 'service_ancestor_permissions',
                          'bad_args', 'nonroot', 'bypass', 'stop', 'status', 'active', 'disable')

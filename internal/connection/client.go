@@ -89,7 +89,13 @@ type Client struct {
 }
 
 func New(cfg config.Local, s *state.Store) (*Client, error) {
-	if platform.ProbeOnly() {
+	return newClient(cfg, s, managed.Supported)
+}
+
+func newClient(cfg config.Local, s *state.Store, supportsEngines func() bool) (*Client, error) {
+	// Resolve this before registration reads recovery data or allocates collectors.
+	// Revalidate support on each handshake, never upgrade a probe implicitly.
+	if !cfg.ProbeOnly && !supportsEngines() {
 		cfg.ProbeOnly = true
 	}
 	if err := cfg.Validate(); err != nil {
@@ -133,7 +139,7 @@ func New(cfg config.Local, s *state.Store) (*Client, error) {
 	return &Client{
 		cfg: cfg, store: s, logLevel: level, telemetryEnabled: cfg.TelemetryV3,
 		addresses: addresses, probeBudget: probeBudget, inventory: collector.NewInventory(addresses).SampleEvery,
-		supportsEngines: managed.Supported,
+		supportsEngines: supportsEngines,
 		logger:          slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})),
 		http:            &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}, nil
@@ -390,7 +396,8 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		return nil
 	}
 	capabilities := []string{"node.inspect", "node.inventory.v1", v1.OriginMigrationCapability, v1.SessionRenewalCapability}
-	if !c.cfg.ProbeOnly {
+	managedEnabled := !c.cfg.ProbeOnly && c.supportsEngines != nil && c.supportsEngines()
+	if managedEnabled {
 		capabilities = append(capabilities, v1.RealityProbeCapability)
 	}
 	capabilities = append(capabilities, "node.cpu_cores.v1")
@@ -405,7 +412,6 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 	if canUpdate {
 		capabilities = append(capabilities, v1.AgentUpdateCapability)
 	}
-	managedEnabled := !c.cfg.ProbeOnly && c.supportsEngines != nil && c.supportsEngines()
 	engineSelected := func(name string) bool { return c.cfg.Engine == "" || c.cfg.Engine == name }
 	relayEnabled := managedEnabled && engineSelected("realm")
 	proxyEnabled := managedEnabled && (engineSelected("sing-box") || engineSelected("xray"))
@@ -480,7 +486,7 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		return connectionError("handshake", "unsupported_hello", nil)
 	}
 	certificates := ack.CertificateManagement && quicEnabled
-	if ack.RealityProbe && c.cfg.ProbeOnly {
+	if ack.RealityProbe && !managedEnabled {
 		return connectionError("handshake", "unexpected_reality_probe_capability", nil)
 	}
 	if ack.CertificateManagement && !quicEnabled {

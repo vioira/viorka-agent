@@ -36,6 +36,8 @@ class InstallerTests(unittest.TestCase):
                 path.write_text(contents)
                 path.chmod(0o700)
             executable("uname", f'#!/bin/sh\ncase "$1" in -s) echo Linux;; *) echo {arch};; esac\n')
+            # Always exercise unprivileged foreground installs, including on root CI.
+            executable("id", "#!/bin/sh\necho 1000\n")
             if elf is not None:
                 executable("od", "#!/bin/sh\nexit 1\n")
                 executable("hexdump", "#!/bin/sh\nexit 1\n")
@@ -55,7 +57,7 @@ echo "overlay 65536 60000 $space 95% /"
             executable("stat", f'''#!{sys.executable}
 import os, sys
 s=os.stat(sys.argv[-1])
-print(s.st_uid if sys.argv[2]=='%u' else format(s.st_mode & 0o777, 'o'))
+print(1000 if sys.argv[2]=='%u' else format(s.st_mode & 0o777, 'o'))
 ''')
             executable("timeout", f'''#!{sys.executable}
 import os, subprocess, sys
@@ -275,7 +277,7 @@ else:
                 config = json.loads((install / "agent.json").read_text())
                 self.assertEqual(config["state_dir"], str(install.resolve() / "state"))
                 self.assertEqual(config["panel_url"], "https://localhost:8143")
-                self.assertIs(config.get("probe_only", False), "--probe-only" in extra or asset_arch not in ("amd64", "arm64"))
+                self.assertIs(config.get("probe_only"), True)
                 self.assertEqual(install.stat().st_mode & 0o777, 0o755 if failure == "existing" else 0o700)
                 self.assertEqual((install / "agent.json").stat().st_mode & 0o777, 0o600)
                 self.assertEqual((install / "state").stat().st_mode & 0o777, 0o700)

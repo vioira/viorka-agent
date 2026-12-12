@@ -10,13 +10,12 @@ import (
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 	"golang.org/x/sys/windows/svc"
-	"golang.org/x/sys/windows/svc/eventlog"
 	"golang.org/x/sys/windows/svc/mgr"
 )
 
-type windowsService struct{ binary, config string }
+type windowsService struct{ binary, config, sourceID string }
 
-func nativeInstallation() (installation, error) {
+func nativeInstallation(_ bool) (installation, error) {
 	if !windows.GetCurrentProcessToken().IsElevated() {
 		return installation{}, errors.New("administrator privileges required")
 	}
@@ -26,7 +25,7 @@ func nativeInstallation() (installation, error) {
 	}
 	dir := filepath.Join(programs, serviceName)
 	const exe = "viorka-agent.exe"
-	return installation{dir, exe, windowsService{filepath.Join(dir, exe), filepath.Join(dir, configName)}}, nil
+	return installation{dir, exe, &windowsService{binary: filepath.Join(dir, exe), config: filepath.Join(dir, configName)}}, nil
 }
 
 func (s windowsService) open() (*mgr.Service, error) {
@@ -45,14 +44,10 @@ func (s windowsService) open() (*mgr.Service, error) {
 		err = errors.New("foreign or modified Windows service")
 	}
 	if err == nil {
-		key, e := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services\EventLog\Application\`+serviceName, registry.QUERY_VALUE)
+		key, e := registry.OpenKey(registry.LOCAL_MACHINE, applicationLog+`\`+serviceName, registry.READ)
 		if e == nil {
 			defer key.Close()
-			var file string
-			file, _, e = key.GetStringValue("EventMessageFile")
-			if e == nil && file != `%SystemRoot%\System32\EventCreate.exe` {
-				e = errors.New("foreign event source")
-			}
+			e = verifySource(key, s.sourceID)
 		}
 		err = e
 	}
@@ -85,12 +80,18 @@ func (s windowsService) create(ctx context.Context) error {
 		return err
 	}
 	defer m.Disconnect()
-	if err = eventlog.InstallAsEventCreate(serviceName, eventlog.Info|eventlog.Warning|eventlog.Error); err != nil {
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, applicationLog, registry.WRITE)
+	if err != nil {
+		return err
+	}
+	defer key.Close()
+	if err := createSource(key, s.sourceID); err != nil {
 		return err
 	}
 	service, err := m.CreateService(serviceName, s.binary, mgr.Config{StartType: mgr.StartAutomatic, DisplayName: "Viorka Agent", ErrorControl: mgr.ErrorNormal}, "windows-service", "--config", s.config)
 	if err != nil {
-		return errors.Join(err, eventlog.Remove(serviceName))
+		// The installer rolls the event source back under the installation lock.
+		return err
 	}
 	return service.Close()
 }
@@ -171,5 +172,5 @@ func (s windowsService) remove(ctx context.Context) error {
 	if err = service.Delete(); err != nil {
 		return err
 	}
-	return eventlog.Remove(serviceName)
+	return s.removeSource(true)
 }

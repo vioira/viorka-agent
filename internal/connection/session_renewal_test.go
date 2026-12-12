@@ -97,7 +97,7 @@ func TestInPlaceWSRenewalSurvivesPreviousRotationDeadline(t *testing.T) {
 		}()
 	}))
 	defer server.Close()
-	client := &Client{cfg: config.Local{PanelURL: server.URL}, http: server.Client(), runCtx: ctx}
+	client := &Client{cfg: config.Local{PanelURL: server.URL}, http: server.Client(), runCtx: ctx, supportsEngines: func() bool { return true }}
 	defer client.Close()
 	client.sessions.current = previous
 	_ = client.connect(ctx, state.Identity{NodeID: "node", PrivateKey: privateKey}, nil)

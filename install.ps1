@@ -63,17 +63,21 @@ try {
     Get-ProbeAsset "$asset.sha256" "$exe.sha256" 128
     $digest = (Get-Content -LiteralPath "$exe.sha256" -Raw).Trim()
     if ($digest -notmatch '\A[0-9a-f]{64}\z' -or (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $digest) { throw 'SHA-256 mismatch.' }
-    $info = [Diagnostics.ProcessStartInfo]::new($exe, 'version')
-    $info.UseShellExecute = $false
-    $info.RedirectStandardOutput = $true
-    $check = [Diagnostics.Process]::Start($info)
-    try {
-        if (!$check.WaitForExit(10000)) { $check.Kill(); throw 'Version check timed out.' }
-        $actual = $check.StandardOutput.ReadToEnd().TrimEnd()
-        if ($check.ExitCode -ne 0 -or $actual -cne "viorka-agent $($Version.Substring(1)) (windows/$arch)") { throw 'Version or platform mismatch.' }
-    } finally {
-        $check.Dispose()
+    function Get-ProbeCheck([string]$Command) {
+        $info = [Diagnostics.ProcessStartInfo]::new($exe, $Command)
+        $info.UseShellExecute = $false
+        $info.RedirectStandardOutput = $true
+        $check = [Diagnostics.Process]::Start($info)
+        try {
+            if (!$check.WaitForExit(10000)) { $check.Kill(); throw "Probe check timed out ($Command)." }
+            if ($check.ExitCode -ne 0) { throw "Probe check failed ($Command)." }
+            return $check.StandardOutput.ReadToEnd().TrimEnd()
+        } finally {
+            $check.Dispose()
+        }
     }
+    $actual = Get-ProbeCheck 'version'
+    if ($actual -cne "viorka-agent $($Version.Substring(1)) (windows/$arch)") { throw 'Version or platform mismatch.' }
     $arguments = @('probe-install')
     if ($Url) { $arguments += "--url=$Url" }
     if ($CaFile) { $arguments += "--ca-file=$CaFile" }
@@ -83,9 +87,19 @@ try {
         $token = ($input -join '').Trim()
         if (!$token -and [Console]::IsInputRedirected) { $token = [Console]::ReadLine() }
         if (!$token) { throw 'Missing token on stdin.' }
-    } elseif ($Url -and !(Test-Path -LiteralPath (Join-Path $root 'state\identity.json'))) {
-        $secret = Read-Host 'Registration token' -AsSecureString
-        $token = [Net.NetworkCredential]::new('', $secret).Password
+    } elseif ($Url) {
+        $registrationStatus = 'needs-registration'
+        if (!$ReenrollNode -and !$Registration) {
+            $registrationStatus = Get-ProbeCheck 'probe-install --registration-status'
+            if ($registrationStatus -cnotin @('registered', 'needs-registration')) {
+                throw 'Cannot verify local registration. Check the identity file and its permissions.'
+            }
+        }
+        if ($registrationStatus -ceq 'needs-registration') {
+            $secret = Read-Host 'Registration token' -AsSecureString
+            $token = [Net.NetworkCredential]::new('', $secret).Password
+            if (!$token) { throw 'Missing registration token.' }
+        }
     }
     if ($token) {
         if ($token -cnotmatch '\A[a-f0-9]{64}\z') { throw 'Invalid token.' }

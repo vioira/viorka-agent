@@ -21,6 +21,24 @@ import (
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
+func TestUnsupportedManagerForcesProbeBeforeRegistration(t *testing.T) {
+	cfg := config.Local{PanelURL: "https://panel.test", NodeName: "router", StateDir: t.TempDir()}
+	for _, supported := range []bool{false, true} {
+		c, err := newClient(cfg, nil, func() bool { return supported })
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Close()
+		if c.cfg.ProbeOnly == supported || !supported && (c.probeBudget == nil || c.probeBudget.Limit() != 2 || c.cfg.TelemetryBufferBytes != 256<<10) {
+			t.Fatalf("incorrect mode for supported=%t", supported)
+		}
+	}
+	cfg.Engine = "xray"
+	if _, err := newClient(cfg, nil, func() bool { return false }); err == nil {
+		t.Fatal("accepted an explicit engine without a supported manager")
+	}
+}
+
 func TestProbeOnlyResourceLimits(t *testing.T) {
 	cfg := config.Local{PanelURL: "https://panel.test", NodeName: "router", StateDir: t.TempDir(), ProbeOnly: true}
 	for _, limit := range []int{0, 512 << 10, 1 << 20} {
@@ -60,6 +78,7 @@ func TestProbeOnlySession(t *testing.T) {
 	}{
 		{name: "engine dispatch", reason: "engine_unavailable", frame: dispatch(inspectEngineTask())},
 		{name: "unsupported host", reason: "engine_unavailable", frame: dispatch(inspectEngineTask()), unsupported: true},
+		{name: "lost manager", reason: "unexpected_reality_probe_capability", ack: v1.HelloAck{RealityProbe: true}, unsupported: true},
 		{name: "endpoint backup", reason: "engine_unavailable", frame: v1.Message("engine.endpoints", "node", ID(), v1.EngineEndpointBackup{Name: "realm"})},
 		{name: "reality negotiation", reason: "unexpected_reality_probe_capability", ack: v1.HelloAck{RealityProbe: true}},
 		{name: "reality request", reason: "invalid_request", frame: v1.Message("engine.reality_probe", "node", ID(), v1.RealityProbeRequest{Target: "example.com:443"})},
@@ -99,7 +118,7 @@ func TestProbeOnlySession(t *testing.T) {
 					if runtime.GOOS != "linux" && (capability == v1.AgentUpdateCapability || capability == v1.UpdateDeliveryCapability || capability == v1.ResourceCapability) {
 						t.Errorf("unsupported native capability %q", capability)
 					}
-					if strings.HasPrefix(capability, "engine.") && !(tc.unsupported && capability == v1.RealityProbeCapability) {
+					if strings.HasPrefix(capability, "engine.") {
 						t.Errorf("unexpected engine capability %q", capability)
 					}
 				}

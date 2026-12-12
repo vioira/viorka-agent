@@ -56,6 +56,7 @@ CLI 换钥成功后，按原运行方式启动 Agent。OpenRC 使用 `rc-service
 
 - 校验本地 `identity.json` 的 `node_id` 与 `--replace-node` 一致（跨节点拒绝）。
 - 生成新 Ed25519 密钥并存入 `0600` 的 `reenrollment.json`（仅记录令牌 SHA-256 哈希，不存明文令牌）；若响应丢失，用同一令牌重试会复用该待切换密钥。
+- 在新设备上显式重新注册时，若尚未生成 `identity.json`，只允许使用原节点 ID、同一 Panel Origin 和原令牌继续未完成的换钥。除锁和待注册记录外若还有其他状态文件，Agent 会保留它们并停止。请先核对身份与备份，避免覆盖原节点数据。
 - 向 `POST <origin>/api/v1/agents/enroll` 提交新公钥；仅在响应 `node_id` 与协议版本匹配后才原子替换 `identity.json`。失败时保留原文件，不触碰代理服务或任务 Journal。
 
 ## 共享短期会话（Challenge-Response）

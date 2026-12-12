@@ -69,6 +69,22 @@ func ReadServiceConfig(path string, v any) error {
 	return (&Store{dir: filepath.Dir(path)}).Read("agent.json", v)
 }
 
+// ServiceNodeID is a read-only snapshot for native installer prompts and
+// preflight. The service may hold the lock. Recheck under lock before writing.
+func ServiceNodeID(dir, origin string) (string, error) {
+	if !filepath.IsAbs(dir) || filepath.Base(dir) != "state" {
+		return "", errors.New("invalid service state directory")
+	}
+	id, err := (&Store{dir: dir}).Identity(origin, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return id.NodeID, nil
+}
+
 func (s *Store) Read(name string, v any) error {
 	f, err := s.openRead(name, 4<<20)
 	if err != nil {
@@ -152,14 +168,20 @@ func (s *Store) Registered(origin string) (bool, error) {
 	if !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
+	return false, s.CheckUnbound(false)
+}
+
+// CheckUnbound protects a directory with a missing identity from accidental
+// reuse. Only explicit reenrollment can validate an unfinished key exchange.
+func (s *Store) CheckUnbound(reenrolling bool) error {
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
-		return false, fmt.Errorf("read state directory: %w", err)
+		return fmt.Errorf("read state directory: %w", err)
 	}
 	for _, entry := range entries {
-		if entry.Name() != "agent.lock" {
-			return false, fmt.Errorf("identity.json is missing from a state directory that contains existing data")
+		if entry.Name() != "agent.lock" && !(reenrolling && entry.Name() == "reenrollment.json") {
+			return errors.New("identity.json is missing from a state directory that contains existing data")
 		}
 	}
-	return false, nil
+	return nil
 }

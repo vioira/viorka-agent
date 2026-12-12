@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strings"
 	"sync"
 )
 
@@ -67,7 +68,18 @@ func isDSM(root string) bool {
 	return present("synoinfo.conf") && present("VERSION")
 }
 
-// ProbeOnly applies even when a DSM host also has a running systemd.
+func IsProcd() bool { return runtime.GOOS == "linux" && isProcd("/") }
+
+func isProcd(root string) bool {
+	init := filepath.Join(root, "proc", "1")
+	if comm, err := os.ReadFile(filepath.Join(init, "comm")); err == nil && strings.TrimSpace(string(comm)) == "procd" {
+		return true
+	}
+	exe, err := os.Readlink(filepath.Join(init, "exe"))
+	return err == nil && exe == "/sbin/procd"
+}
+
+// A DSM or procd host stays probe-only even if another init system is present.
 func ProbeOnly() bool {
-	return runtime.GOOS != "linux" || runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" || IsDSM()
+	return runtime.GOOS != "linux" || runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" || IsDSM() || IsProcd()
 }

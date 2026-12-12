@@ -16,6 +16,7 @@ import (
 	"github.com/vioira/viorka-agent/internal/config"
 	"github.com/vioira/viorka-agent/internal/connection"
 	"github.com/vioira/viorka-agent/internal/platform"
+	managed "github.com/vioira/viorka-agent/internal/runtime"
 	"github.com/vioira/viorka-agent/internal/state"
 	"github.com/vioira/viorka-agent/internal/updater"
 	"github.com/vioira/viorka-agent/internal/version"
@@ -55,6 +56,14 @@ func Main(args []string, out, errOut io.Writer) int {
 		defer stop()
 		return probeInstaller(ctx, args[1:], out, errOut)
 	case "version":
+		if len(args) == 2 && args[1] == "--engine-mode" && runtime.GOOS == "linux" {
+			if managed.Supported() {
+				fmt.Fprintln(out, "managed")
+			} else {
+				fmt.Fprintln(out, "probe-only")
+			}
+			return 0
+		}
 		if len(args) == 2 && args[1] == "--dsm-stop" && runtime.GOOS == "linux" {
 			fmt.Fprintln(out, "dsm.stop.v1")
 			return 0
@@ -269,7 +278,7 @@ func loadConfig(path string) (config.Local, error) {
 		path = filepath.Join(home, ".viorka-agent", "agent.json")
 	}
 	cfg, err := config.LoadFile(path)
-	if err == nil && platform.ProbeOnly() && !cfg.ProbeOnly {
+	if err == nil && !cfg.ProbeOnly && (platform.ProbeOnly() || (cfg.Engine != "" || cfg.EngineSessionLimits != nil) && !managed.Supported()) {
 		return config.Local{}, errors.New("此平台仅支持纯探针，请设置 probe_only=true 并移除 engine 和 engine_session_limits")
 	}
 	return cfg, err

@@ -23,11 +23,20 @@ func main() {
         fmt.Printf("viorka-agent 1.2.3 (windows/%s)\n", runtime.GOARCH)
         return
     }
-    b,err:=io.ReadAll(io.LimitReader(os.Stdin,130))
-    if err!=nil || strings.TrimSpace(string(b))!=strings.Repeat("a",64) ||
-        strings.Join(os.Args[1:]," ")!="probe-install --url=https://panel.test --registration --token-stdin" {
-        os.Exit(3)
+    args := strings.Join(os.Args[1:]," ")
+    status := os.Getenv("VIORKA_FIXTURE_STATUS")
+    if args == "probe-install --registration-status" {
+        fmt.Println(status)
+        return
     }
+    expected := "probe-install --url=https://panel.test"
+    if status == "" { expected += " --registration" }
+    if status != "registered" {
+        expected += " --token-stdin"
+        b,err:=io.ReadAll(io.LimitReader(os.Stdin,130))
+        if err!=nil || strings.TrimSpace(string(b))!=strings.Repeat("a",64) { os.Exit(3) }
+    }
+    if args != expected { os.Exit(3) }
     if os.WriteFile(os.Getenv("VIORKA_FIXTURE_MARKER"),[]byte("called"),0600)!=nil {os.Exit(4)}
 }
 '@ | Set-Content -LiteralPath $source -Encoding Ascii
@@ -38,6 +47,7 @@ func main() {
     [void][scriptblock]::Create($script)
     $script = $script.Replace("[Environment]::GetFolderPath('ProgramFiles')", '$dir')
     $script = $script.Replace('Get-Service -Name ViorkaAgent', 'Test-Path -LiteralPath $marker')
+    $script = $script.Replace("Read-Host 'Registration token' -AsSecureString", "ConvertTo-SecureString ('a' * 64) -AsPlainText -Force")
     # PowerShell Core on a development Mac can run the same offline checks.
     # Substitute only the Windows-specific privilege, registry and DLL paths.
     if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
@@ -80,7 +90,21 @@ func main() {
         }
         if (!(Test-Path -LiteralPath $marker)) { throw 'Missing install invocation' }
     }
+    foreach ($status in @('registered','needs-registration','invalid')) {
+        Remove-Item -LiteralPath $marker
+        $env:VIORKA_FIXTURE_STATUS = $status
+        try {
+            & $run -Url 'https://panel.test' -Version 'v1.2.3'
+            if ($status -eq 'invalid') { throw 'Invalid registration status accepted' }
+        } catch {
+            if ($status -eq 'invalid' -and $_.Exception.Message -like 'Cannot verify local registration.*' -and
+                !(Test-Path -LiteralPath $marker)) { continue }
+            throw
+        }
+        if (!(Test-Path -LiteralPath $marker)) { throw 'Missing install invocation' }
+    }
 } finally {
+    Remove-Item Env:VIORKA_FIXTURE_STATUS -ErrorAction SilentlyContinue
     Remove-Item Env:VIORKA_FIXTURE_MARKER -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $dir -Recurse -Force
 }

@@ -180,8 +180,9 @@ func (t *TelemetryFast) ApplyTraffic(settings v1.TelemetryTrafficSettings) error
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if settings.Interfaces != t.network.selected {
-		t.network.selected = settings.Interfaces
-		filter := config.NetworkFilter{}
+		// An exact Panel selection temporarily overrides the local filter.
+		// Keep its original rules intact for when the selection is cleared.
+		filter := t.network.filter
 		if settings.Interfaces != "" {
 			filter.Include = strings.Split(settings.Interfaces, ",")
 			filter.Exclude = []string{"*"}
@@ -190,7 +191,7 @@ func (t *TelemetryFast) ApplyTraffic(settings v1.TelemetryTrafficSettings) error
 		if err != nil {
 			return err
 		}
-		t.network.filter = config.NetworkFilter{}
+		t.network.selected = settings.Interfaces
 		t.network.revision = revision
 		t.network.baseline = nil
 		t.network.previous = time.Time{}

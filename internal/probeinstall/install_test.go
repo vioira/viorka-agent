@@ -17,7 +17,10 @@ import (
 	"github.com/vioira/viorka-agent/internal/state"
 )
 
-type testService struct{ installed, running, failStart, failStop bool }
+type testService struct {
+	installed, running, failStart, failStop bool
+	stops                                   int
+}
 
 func (m *testService) inspect(context.Context) (bool, bool, error) {
 	return m.installed, m.running, nil
@@ -41,6 +44,7 @@ func (m *testService) start(context.Context) error {
 }
 
 func (m *testService) stop(context.Context) error {
+	m.stops++
 	if m.failStop {
 		return errors.New("failed to stop")
 	}
@@ -54,6 +58,76 @@ func (m *testService) remove(context.Context) error {
 	}
 	m.installed = false
 	return nil
+}
+
+type testEventService struct {
+	testService
+	owner, source string
+}
+
+func (m *testEventService) bindEventSource(id string) { m.owner = id }
+
+func (m *testEventService) removeOrphanSource() error {
+	if m.source != "" && m.source != m.owner {
+		return errors.New("foreign source")
+	}
+	m.source = ""
+	return nil
+}
+
+func TestProbeInstallEventSourceRecovery(t *testing.T) {
+	for _, phase := range []string{"creating", "uninstalling", "foreign"} {
+		t.Run(phase, func(t *testing.T) {
+			m := &testEventService{source: strings.Repeat("a", 32)}
+			i := installation{filepath.Join(t.TempDir(), "install"), "agent", m}
+			store, err := state.Open(i.dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(i.dir, i.exe)
+			if err := os.WriteFile(target, []byte("test"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			digest, err := digestFile(target, io.Discard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			saved := record{EventSource: m.source, Trial: &trial{Candidate: digest}}
+			if phase == "uninstalling" {
+				saved.Digest, saved.Trial = digest, nil
+			}
+			if phase == "foreign" {
+				m.source = strings.Repeat("b", 32)
+			}
+			if err := store.Write(ownership, saved); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			err = i.apply(t.Context(), filepath.Join(i.dir, "missing"), options{uninstall: phase == "uninstalling"})
+			if phase == "foreign" {
+				if err == nil || m.source == "" {
+					t.Fatal("foreign source removed")
+				}
+				if _, err := os.Lstat(filepath.Join(i.dir, ownership)); err != nil {
+					t.Fatal("lost recovery journal", err)
+				}
+				return
+			}
+			if phase == "creating" && !errors.Is(err, os.ErrNotExist) || phase == "uninstalling" && err != nil {
+				t.Fatal("recovery failed", err)
+			}
+			if m.source != "" {
+				t.Fatal("left owned event source behind")
+			}
+			for _, name := range []string{i.exe, ownership} {
+				if _, err := os.Lstat(filepath.Join(i.dir, name)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("left managed file behind", name, err)
+				}
+			}
+		})
+	}
 }
 
 func TestProbeInstallTransaction(t *testing.T) {
@@ -107,7 +181,12 @@ func TestProbeInstallTransaction(t *testing.T) {
 	}
 	apply(options{}, false)
 	apply(options{}, false)
+	stops := m.stops
 	apply(options{origin: server.URL, token: token}, true)
+	apply(options{origin: server.URL, token: token, node: "different"}, true)
+	if m.stops != stops || !m.running {
+		t.Fatal("invalid enrollment request interrupted running probe")
+	}
 	write(source, []byte("second"))
 	m.failStart = true
 	apply(options{}, true)
@@ -146,6 +225,97 @@ func TestProbeInstallTransaction(t *testing.T) {
 	}
 }
 
+func TestProbeInstallRetryInitialEnrollment(t *testing.T) {
+	for _, node := range []string{"", "node-1"} {
+		path := "/api/v1/agents/register"
+		if node != "" {
+			path = "/api/v1/agents/enroll"
+		}
+		t.Run(filepath.Base(path), func(t *testing.T) {
+			var calls atomic.Int32
+			var firstKey atomic.Value
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req map[string]string
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil || r.URL.Path != path || req["public_key"] == "" {
+					t.Error("unexpected request", err)
+				}
+				if calls.Add(1) == 1 {
+					firstKey.Store(req["public_key"])
+					http.Error(w, "unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				if firstKey.Load() != req["public_key"] {
+					t.Error("new key generated on retry")
+				}
+				w.Write([]byte(`{"node_id":"node-1","protocol_version":"1.0"}`))
+			}))
+			defer server.Close()
+			root := t.TempDir()
+			m := new(testService)
+			i := installation{filepath.Join(root, "install"), "agent", m}
+			status := func(want string) {
+				t.Helper()
+				if got, err := i.registrationStatus(); err != nil || got != want {
+					t.Fatalf("status %q, want %q, err %v", got, want, err)
+				}
+			}
+			status("needs-registration")
+			if _, err := os.Lstat(i.dir); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("status created an installation directory", err)
+			}
+			opt := options{origin: server.URL, ca: filepath.Join(root, "ca.pem"), token: strings.Repeat("a", 64), node: node}
+			if err := os.WriteFile(opt.ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0600); err != nil {
+				t.Fatal(err)
+			}
+			source := filepath.Join(root, "source")
+			if err := os.WriteFile(source, []byte("candidate"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := i.apply(t.Context(), source, opt); err == nil || calls.Load() != 1 || m.installed {
+				t.Fatal("unexpected first attempt", err)
+			}
+			status("needs-registration")
+			dir := filepath.Join(i.dir, "state")
+			if node != "" {
+				reject := func(bad options) {
+					t.Helper()
+					if err := i.apply(t.Context(), source, bad); err == nil || calls.Load() != 1 || m.installed {
+						t.Fatal("unsafe retry", err)
+					}
+				}
+				bad := opt
+				bad.node = ""
+				reject(bad)
+				bad.node = "other"
+				reject(bad)
+				bad = opt
+				bad.token = strings.Repeat("b", 64)
+				reject(bad)
+				bad = opt
+				bad.origin = "https://127.0.0.1:1"
+				reject(bad)
+				unrelated := filepath.Join(dir, "traffic.dat")
+				if err := os.WriteFile(unrelated, []byte("unrelated"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				reject(opt)
+				if err := os.Remove(unrelated); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := i.apply(t.Context(), source, opt); err != nil || calls.Load() != 2 || !m.running {
+				t.Fatal("retry failed", err)
+			}
+			lock, err := state.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Close()
+			status("registered")
+		})
+	}
+}
+
 func TestInstallerOnlyReadsTokenFromStdin(t *testing.T) {
 	token := strings.Repeat("b", 64)
 	for _, args := range [][]string{{"--token=" + token}, {"--engine=realm"}, {"--uninstall", "--url=x"}, {"--registration"}, {"--token-stdin", "--url=https://test", "--reenroll-node=../invalid"}} {
@@ -156,6 +326,12 @@ func TestInstallerOnlyReadsTokenFromStdin(t *testing.T) {
 	opt, err := parse([]string{"--url=https://test", "--token-stdin", "--registration"}, strings.NewReader(token+"\r\n"))
 	if err != nil || opt.token != token || !opt.batch {
 		t.Fatal(err)
+	}
+	if status, err := parse([]string{"--registration-status"}, nil); err != nil || !status.status {
+		t.Fatal(err)
+	}
+	if _, err := parse([]string{"--registration-status", "--url=https://test"}, nil); err == nil {
+		t.Fatal("status accepted additional arguments")
 	}
 }
 

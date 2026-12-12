@@ -4,6 +4,7 @@ package probeinstall
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -35,17 +36,25 @@ type service interface {
 	remove(context.Context) error
 }
 
+// Windows creates an Application event source separately from the SCM
+// service. The private journal owns it even between the two system calls.
+type eventService interface {
+	bindEventSource(string)
+	removeOrphanSource() error
+}
+
 type installation struct {
 	dir, exe string
 	manager  service
 }
 type options struct {
-	origin, ca, node, token string
-	batch, uninstall        bool
+	origin, ca, node, token  string
+	batch, uninstall, status bool
 }
 type record struct {
-	Digest string `json:"sha256"`
-	Trial  *trial `json:"trial,omitempty"`
+	Digest      string `json:"sha256"`
+	Trial       *trial `json:"trial,omitempty"`
+	EventSource string `json:"event_source,omitempty"`
 }
 
 // Digest remains the last committed version until the new service has
@@ -58,6 +67,9 @@ type trial struct {
 }
 
 func parse(args []string, in io.Reader) (options, error) {
+	if len(args) == 1 && args[0] == "--registration-status" {
+		return options{status: true}, nil
+	}
 	var opt options
 	flags := flag.NewFlagSet("probe-install", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -164,21 +176,57 @@ func (i installation) configuration(store *state.Store, opt options) (config.Loc
 	return cfg, err
 }
 
+// Only used to decide whether the installer should prompt for a token.
+// State can change while the service is running, so registration rechecks it.
+func (i installation) registrationStatus() (string, error) {
+	cfg := config.Local{TelemetryV3: true, LogLevel: "warn"}
+	err := state.ReadServiceConfig(filepath.Join(i.dir, configName), &cfg)
+	if errors.Is(err, os.ErrNotExist) {
+		if _, e := os.Lstat(filepath.Join(i.dir, "state")); !errors.Is(e, os.ErrNotExist) {
+			return "", errors.New("state exists without configuration, restore agent.json first")
+		}
+		return "needs-registration", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if !cfg.ProbeOnly || cfg.StateDir != filepath.Join(i.dir, "state") {
+		return "", errors.New("expected private probe service configuration")
+	}
+	if err := cfg.Validate(); err != nil {
+		return "", err
+	}
+	id, err := state.ServiceNodeID(cfg.StateDir, cfg.PanelURL)
+	if err != nil {
+		return "", err
+	}
+	if id == "" {
+		return "needs-registration", nil
+	}
+	return "registered", nil
+}
+
+var errAlreadyRegistered = errors.New("already registered, omit token when upgrading")
+
 func register(ctx context.Context, cfg config.Local, opt options) error {
 	store, err := state.Open(cfg.StateDir)
 	if err != nil {
 		return err
 	}
 	defer store.Close()
-	registered, err := store.Registered(cfg.PanelURL)
-	if err != nil {
-		return err
-	}
-	if registered && opt.node == "" {
-		if opt.token != "" {
-			return errors.New("already registered, omit token when upgrading")
+	// Explicit reenrollment checks any pending exchange under the same lock.
+	// Ordinary registration must continue to reject an orphaned state file.
+	if opt.node == "" {
+		registered, err := store.Registered(cfg.PanelURL)
+		if err != nil {
+			return err
 		}
-		return nil
+		if registered {
+			if opt.token != "" {
+				return errAlreadyRegistered
+			}
+			return nil
+		}
 	}
 	if opt.token == "" {
 		return errors.New("registration requires --token-stdin")
@@ -213,6 +261,13 @@ func (i installation) apply(ctx context.Context, source string, opt options) (re
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	events, _ := i.manager.(eventService)
+	if old.EventSource != "" && (events == nil || !validSource.MatchString(old.EventSource) || old.Trial == nil && !validDigest.MatchString(old.Digest)) {
+		return errors.New("invalid event source ownership record")
+	}
+	if events != nil {
+		events.bindEventSource(old.EventSource)
+	}
 	if old.Trial != nil {
 		if err := i.rollback(ctx, store, old); err != nil {
 			return fmt.Errorf("recover interrupted installation: %w", err)
@@ -246,6 +301,18 @@ func (i installation) apply(ctx context.Context, source string, opt options) (re
 	if opt.uninstall && !exists {
 		return errors.New("no managed probe executable")
 	}
+	if events != nil && !installed {
+		// An uninstall may have been interrupted just after SCM deletion.
+		if err := events.removeOrphanSource(); err != nil {
+			return err
+		}
+		if !opt.uninstall {
+			var id [16]byte
+			rand.Read(id[:])
+			old.EventSource = hex.EncodeToString(id[:])
+			events.bindEventSource(old.EventSource)
+		}
+	}
 	var cfg config.Local
 	var staged, digest string
 	if !opt.uninstall {
@@ -257,6 +324,21 @@ func (i installation) apply(ctx context.Context, source string, opt options) (re
 		cfg, err = i.configuration(store, opt)
 		if err != nil {
 			return err
+		}
+		if installed {
+			id, err := state.ServiceNodeID(cfg.StateDir, cfg.PanelURL)
+			if err != nil {
+				return err
+			}
+			if id != "" && opt.node == "" && opt.token != "" {
+				return errAlreadyRegistered
+			}
+			if id != "" && opt.node != "" && id != opt.node {
+				return errors.New("existing identity belongs to another node; preserved")
+			}
+			if id == "" && opt.token == "" {
+				return errors.New("registration requires --token-stdin")
+			}
 		}
 	}
 	if opt.uninstall {
@@ -336,7 +418,7 @@ func (i installation) apply(ctx context.Context, source string, opt options) (re
 	if err = i.manager.start(ctx); err != nil {
 		return fmt.Errorf("start probe: %w", err)
 	}
-	if err := store.Write(ownership, record{Digest: digest}); err != nil {
+	if err := store.Write(ownership, record{Digest: digest, EventSource: old.EventSource}); err != nil {
 		return err
 	}
 	// The successful activation has committed. Do not roll it back if
@@ -351,6 +433,7 @@ func (i installation) apply(ctx context.Context, source string, opt options) (re
 }
 
 var validDigest = regexp.MustCompile("^[0-9a-f]{64}$")
+var validSource = regexp.MustCompile("^[0-9a-f]{32}$")
 var validBackup = regexp.MustCompile(`^\.agent-[0-9]+$`)
 
 // Restore only a known trial or committed image. Never roll back identity,
@@ -387,6 +470,11 @@ func (i installation) rollback(ctx context.Context, store *state.Store, old reco
 	if tr.Installed && !installed {
 		return errors.New("previous service missing")
 	}
+	if events, ok := i.manager.(eventService); ok && !installed && old.EventSource != "" {
+		if err := events.removeOrphanSource(); err != nil {
+			return err
+		}
+	}
 	if installed && (!tr.Installed || current != old.Digest || !tr.Running) {
 		if err := i.manager.stop(ctx); err != nil {
 			return err
@@ -422,5 +510,6 @@ func (i installation) rollback(ctx context.Context, store *state.Store, old reco
 	if old.Digest == "" {
 		return os.Remove(filepath.Join(i.dir, ownership))
 	}
-	return store.Write(ownership, record{Digest: old.Digest})
+	old.Trial = nil
+	return store.Write(ownership, old)
 }

@@ -212,7 +212,7 @@ func TestCalibrationWaitKeepsControlResponsive(t *testing.T) {
 		}()
 	}))
 	defer server.Close()
-	client := &Client{cfg: config.Local{PanelURL: server.URL}, http: server.Client(), runCtx: ctx}
+	client := &Client{cfg: config.Local{PanelURL: server.URL}, http: server.Client(), runCtx: ctx, supportsEngines: func() bool { return true }}
 	defer client.Close()
 	client.sessions.current = sessionCredential{Token: strings.Repeat("a", 64), ExpiresAt: time.Now().Add(15 * time.Minute)}
 	client.trafficCalibrate = func(ctx context.Context, _ string, change v1.TrafficCalibration, _ time.Time) (*v1.TrafficCalibration, error) {
