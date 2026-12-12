@@ -10,6 +10,48 @@ import (
 	"time"
 )
 
+func TestProbeCheckpointAtCycleBoundaryRetriesAfterOneMinute(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	l, err := OpenTrafficLedger(store, "https://panel.test", "node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.EnableProbeCheckpoints()
+	settings := v1.DefaultTrafficSettings()
+	settings.ResetHour = 12
+	if err := l.Configure(settings); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 11, 1, 11, 58, 0, 0, time.UTC)
+	diskErr := errors.New("disk full")
+	calls := 0
+	l.write = func(name string, v any) error {
+		calls++
+		if calls == 2 {
+			return diskErr
+		}
+		return store.Write(name, v)
+	}
+	for minute := range 4 {
+		at := start.Add(time.Duration(minute) * time.Minute)
+		if _, err = l.Observe(at, "11111111-1111-4111-8111-111111111111", strings.Repeat("a", 64), trafficTestInterface(uint64(minute), 0)); err != nil {
+			t.Fatal(err)
+		}
+		err = l.Save(t.Context(), at, false)
+		if minute == 2 && !errors.Is(err, diskErr) || minute != 2 && err != nil {
+			t.Fatalf("minute %d, writes %d, error %v", minute, calls, err)
+		}
+	}
+	s, _, err := store.readTrafficFile()
+	if err != nil || calls != 3 || s.RX != 1 || s.Daily[0].RXBytes != "3" {
+		t.Fatalf("writes %d, snapshot %+v, error %v", calls, s, err)
+	}
+}
+
 func TestTrafficCalibrationDurableIdempotencyAndCycleChange(t *testing.T) {
 	store, err := Open(filepath.Join(t.TempDir(), "state"))
 	if err != nil {

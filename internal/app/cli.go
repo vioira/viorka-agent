@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"github.com/vioira/viorka-agent/internal/connection"
+	"github.com/vioira/viorka-agent/internal/platform"
 	managed "github.com/vioira/viorka-agent/internal/runtime"
 	"github.com/vioira/viorka-agent/internal/state"
 	"github.com/vioira/viorka-agent/internal/updater"
@@ -47,6 +48,16 @@ func Main(args []string, out, errOut io.Writer) int {
 	if runtime.GOOS == "linux" && args[0] == "run" && os.Getenv("VIORKA_CONTAINER_LOG") == "1" {
 		syscall.CloseOnExec(3) // Keep the service lease out of subsequent child execs.
 		errOut = privateLog("/root/.viorka-agent/container.log")
+	}
+	if platform.ProbeOnly() {
+		switch args[0] {
+		case "uninstall-engine", "singbox-start", "realm-admission", "container-service", "container-exec":
+			fmt.Fprintln(errOut, "此平台仅支持纯探针，无法管理引擎或容器服务。")
+			return 1
+		case "update-supervisor":
+			fmt.Fprintln(errOut, "此平台不支持远程更新，请使用安装器更新。")
+			return 2
+		}
 	}
 	switch args[0] {
 	case "container-service", "container-exec":
@@ -118,11 +129,15 @@ func Main(args []string, out, errOut io.Writer) int {
 		}
 		return 0
 	case "version":
+		if len(args) == 2 && args[1] == "--dsm-stop" && runtime.GOOS == "linux" {
+			fmt.Fprintln(out, "dsm.stop.v1")
+			return 0
+		}
 		if len(args) == 2 && args[1] == "--openrc-syslog" {
 			fmt.Fprintln(out, "openrc.syslog.v1")
 			return 0
 		}
-		fmt.Fprintf(out, "viorka-agent %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
+		fmt.Fprintf(out, "viorka-agent %s (%s/%s)\n", Version, runtime.GOOS, platform.Arch())
 		return 0
 	case "update-supervisor":
 		if len(args) == 2 && args[1] == "--delivery" && updater.SignedBuild() {
@@ -228,6 +243,16 @@ func connect(args []string, out, errOut io.Writer) int {
 	client.SetLogOutput(errOut)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	if args[0] == "run" && os.Getenv("VIORKA_DSM_SERVICE") == "1" {
+		if !cfg.ProbeOnly {
+			fmt.Fprintln(errOut, "DSM service requires probe_only")
+			return 2
+		}
+		if err := watchDSMStop(ctx, stop, errOut, 3); err != nil {
+			fmt.Fprintln(errOut, err)
+			return 1
+		}
+	}
 	if args[0] == "register" {
 		if !*tokenStdin {
 			fmt.Fprintln(errOut, "register requires --token-stdin")
@@ -295,5 +320,9 @@ func loadConfig(path string) (config.Local, error) {
 		}
 		path = filepath.Join(home, ".viorka-agent", "agent.json")
 	}
-	return config.LoadFile(path)
+	cfg, err := config.LoadFile(path)
+	if err == nil && platform.ProbeOnly() && !cfg.ProbeOnly {
+		return config.Local{}, errors.New("此平台仅支持纯探针，请设置 probe_only=true 并移除 engine 和 engine_session_limits")
+	}
+	return cfg, err
 }

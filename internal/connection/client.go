@@ -17,6 +17,7 @@ import (
 	"github.com/vioira/viorka-agent/internal/config"
 	"github.com/vioira/viorka-agent/internal/executor"
 	"github.com/vioira/viorka-agent/internal/network"
+	"github.com/vioira/viorka-agent/internal/platform"
 	"github.com/vioira/viorka-agent/internal/realityprobe"
 	managed "github.com/vioira/viorka-agent/internal/runtime"
 	"github.com/vioira/viorka-agent/internal/state"
@@ -448,7 +449,7 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 	if c.telemetryEnabled {
 		capabilities = append(capabilities, v1.TelemetryCapability, v1.TelemetryActivationCapability, v1.TelemetryWebSocketCapability, v1.TelemetryHistoryCapability, v1.SlowUptimeCapability, v1.TCPProbeCapability, v1.TCPProbeSettingsCapability, v1.ExpandedTCPProbeCapability, v1.ICMPProbeCapability)
 	}
-	if err = send(v1.Message("system.hello", id.NodeID, ID(), v1.Hello{AgentVersion: version.Version, ProtocolVersions: []string{v1.Version}, Capabilities: capabilities, OS: runtime.GOOS, Arch: runtime.GOARCH})); err != nil {
+	if err = send(v1.Message("system.hello", id.NodeID, ID(), v1.Hello{AgentVersion: version.Version, ProtocolVersions: []string{v1.Version}, Capabilities: capabilities, OS: runtime.GOOS, Arch: platform.Arch()})); err != nil {
 		return err
 	}
 	hctx, hstop := context.WithTimeout(ctx, 10*time.Second)

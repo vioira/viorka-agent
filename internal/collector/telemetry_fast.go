@@ -138,15 +138,16 @@ func (t *TelemetryFast) SampleWithUptime(ctx context.Context, at time.Time, incl
 }
 func parseTelemetryMemory(data string) (total, used, swap, swapUsed uint64, err error) {
 	values := map[string]uint64{}
-	for _, line := range strings.Split(data, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
-			continue
+	for line := range strings.SplitSeq(data, "\n") {
+		var key string
+		for field := range strings.FieldsSeq(line) {
+			key = strings.TrimSuffix(field, ":")
+			break
 		}
-		key := strings.TrimSuffix(fields[0], ":")
 		if key != "MemTotal" && key != "MemAvailable" && key != "SwapTotal" && key != "SwapFree" {
 			continue
 		}
+		fields := strings.Fields(line)
 		if _, exists := values[key]; exists || len(fields) != 3 || fields[2] != "kB" {
 			err = fmt.Errorf("invalid memory field")
 			return

@@ -51,6 +51,7 @@ type TrafficLedger struct {
 	write         func(string, any) error
 	etag          string
 	nextSave      time.Time
+	probeOnly     bool
 	dirty         bool
 	panel, node   string
 	snapshot      *TrafficSnapshot

@@ -121,6 +121,31 @@ func (l *TrafficLedger) acquireWriter(ctx context.Context) error {
 
 func (l *TrafficLedger) releaseWriter() { <-l.writer }
 
+// EnableProbeCheckpoints coalesces routine writes on flash-backed hosts.
+// The first checkpoint, retry cadence and forced commits remain unchanged.
+func (l *TrafficLedger) EnableProbeCheckpoints() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.probeOnly = true
+}
+
+func nextProbeCheckpoint(at time.Time, s *TrafficSnapshot) time.Time {
+	// Legacy snapshots may lack explicit calendar boundaries. Keep their
+	// ordinary cadence until the next observation supplies both.
+	end, err := time.Parse(time.RFC3339, s.PeriodEnd)
+	if err != nil || len(s.Daily) == 0 {
+		return at.Add(time.Minute)
+	}
+	deadline := at.Add(5 * time.Minute)
+	if midnight := s.Daily[len(s.Daily)-1].DayEnd; midnight.Before(deadline) {
+		deadline = midnight
+	}
+	if end.Before(deadline) {
+		deadline = end
+	}
+	return deadline
+}
+
 // Save serializes writers within the caller's deadline. Filesystem sync itself
 // cannot be interrupted. A forced save bypasses the periodic write interval.
 func (l *TrafficLedger) Save(ctx context.Context, at time.Time, force bool) error {
@@ -142,24 +167,32 @@ func (l *TrafficLedger) saveLocked(ctx context.Context, at time.Time, force bool
 	if l.writeBlocked != nil {
 		return l.writeBlocked
 	}
-	original := l.snapshot
-	work := &TrafficLedger{store: l.store, write: l.write, etag: l.etag, nextSave: l.nextSave, dirty: l.dirty, panel: l.panel, node: l.node, persistFailed: l.persistFailed}
-	if original != nil {
-		snapshot := cloneTraffic(*original)
-		snapshot.DailyReport = nil
-		if l.reportEnabled {
-			snapshot.DailyReport = selectDaily(l.report, at)
-			if len(snapshot.DailyReport) == 0 {
-				snapshot.DailyReport = selectDaily(snapshot.Daily, at)
-			}
-		}
-		work.snapshot = &snapshot
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	wasDirty := work.dirty
+	if !l.dirty || l.snapshot == nil || (!force && at.Before(l.nextSave)) {
+		return nil
+	}
+	original := l.snapshot
+	snapshot := cloneTraffic(*original)
+	snapshot.DailyReport = nil
+	if l.reportEnabled {
+		snapshot.DailyReport = selectDaily(l.report, at)
+		if len(snapshot.DailyReport) == 0 {
+			snapshot.DailyReport = selectDaily(snapshot.Daily, at)
+		}
+	}
+	work := &TrafficLedger{
+		store: l.store, write: l.write, etag: l.etag, nextSave: l.nextSave,
+		dirty: true, panel: l.panel, node: l.node, persistFailed: l.persistFailed, snapshot: &snapshot,
+	}
 	l.mu.Unlock()
-	err := work.saveSnapshot(ctx, at, force)
+	err := work.saveSnapshot(ctx, at)
 	l.mu.Lock()
-	if err == nil && wasDirty && !work.dirty && work.snapshot != nil {
+	if err == nil {
+		if l.probeOnly {
+			work.nextSave = nextProbeCheckpoint(at, work.snapshot)
+		}
 		l.report = work.snapshot.DailyReport
 		if len(l.report) == 0 && !l.reportEnabled {
 			l.report = selectDaily(work.snapshot.Daily, at)
@@ -177,15 +210,9 @@ func (l *TrafficLedger) saveLocked(ctx context.Context, at time.Time, force bool
 	}
 	return err
 }
-func (l *TrafficLedger) saveSnapshot(ctx context.Context, at time.Time, force bool) error {
+func (l *TrafficLedger) saveSnapshot(ctx context.Context, at time.Time) error {
 	if err := ctx.Err(); err != nil {
 		return err
-	}
-	if !l.dirty || l.snapshot == nil {
-		return nil
-	}
-	if !force && !l.nextSave.IsZero() && at.Before(l.nextSave) {
-		return nil
 	}
 	if l.store == nil || l.write == nil {
 		return fmt.Errorf("traffic persistence is not configured")
@@ -214,7 +241,7 @@ func (l *TrafficLedger) saveSnapshot(ctx context.Context, at time.Time, force bo
 			return fail(l.writeBlocked)
 		}
 	}
-	snapshot := cloneTraffic(*l.snapshot)
+	snapshot := *l.snapshot
 	// The scheduled save may have waited while a newer sample arrived.
 	if at.Before(snapshot.SampledAt) {
 		at = snapshot.SampledAt

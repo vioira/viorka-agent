@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/vioira/viorka-agent/internal/config"
+	"github.com/vioira/viorka-agent/internal/platform"
 	"github.com/vioira/viorka-agent/internal/state"
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 	"log/slog"
@@ -97,7 +98,7 @@ func (e *Executor) ExecuteContext(ctx context.Context, d v1.TaskDispatch) (v1.Ta
 			r.State = "failed"
 			r.ErrorCode = "inspection_failed"
 		} else {
-			r.Inspection = &v1.Inspection{OS: runtime.GOOS, Arch: runtime.GOARCH, Hostname: host}
+			r.Inspection = &v1.Inspection{OS: runtime.GOOS, Arch: platform.Arch(), Hostname: host}
 		}
 	}
 	// node.inspect has no side effects. Persist its real result before sending it.

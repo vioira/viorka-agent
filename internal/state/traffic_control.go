@@ -31,26 +31,28 @@ func (l *TrafficLedger) period(at time.Time) trafficPeriod {
 	if cycle.Timezone == "" {
 		cycle = v1.DefaultTrafficSettings()
 	}
-	start, end := cycle.Period(at)
+	var oldEnd time.Time
 	if old := l.snapshot; old != nil {
 		oldCycle := v1.DefaultTrafficSettings()
 		if old.Cycle != nil {
 			oldCycle = *old.Cycle
 		}
-		_, oldEnd := oldCycle.Period(old.SampledAt)
-		if old.PeriodEnd != "" {
-			if v, e := time.Parse(time.RFC3339, old.PeriodEnd); e == nil {
-				oldEnd = v
-			}
+		// The active boundary is pinned to the snapshot. Only load timezone
+		// data for legacy snapshots or when computing a new period.
+		var err error
+		oldEnd, err = time.Parse(time.RFC3339, old.PeriodEnd)
+		if err != nil {
+			_, oldEnd = oldCycle.Period(old.SampledAt)
 		}
 		if at.Before(oldEnd) {
 			return trafficPeriod{old.MonthStart, oldEnd, oldCycle}
 		}
-		// A schedule change never resets the active period. The first new period
-		// starts at the prior boundary, even when the next configured day is later.
-		if start.Before(oldEnd) {
-			start = oldEnd
-		}
+	}
+	// A schedule change never resets the active period. The first new period
+	// starts at the prior boundary, even when the next configured day is later.
+	start, end := cycle.Period(at)
+	if !oldEnd.IsZero() && start.Before(oldEnd) {
+		start = oldEnd
 	}
 	return trafficPeriod{start, end, cycle}
 }

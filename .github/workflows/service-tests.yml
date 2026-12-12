@@ -48,6 +48,13 @@ jobs:
             VIORKA_DISPOSABLE_SERVICE_TEST=yes sh scripts/test_update_recovery_linux.sh /tmp/update-test-agent
             VIORKA_DISPOSABLE_SERVICE_TEST=yes sh scripts/test_services_linux.sh
           '
+      - name: DSM rc.d fixture with a real Agent process (isolated Alpine container)
+        run: |
+          docker run --rm --init --network none -e VIORKA_DISPOSABLE_SERVICE_TEST=yes \
+            -v "$PWD/install.sh:/fixtures/install.sh:ro" \
+            -v "$PWD/scripts/test_dsm_linux.sh:/fixtures/scripts/test_dsm_linux.sh:ro" \
+            -v /tmp/update-test-agent:/fixtures/candidate:ro \
+            -w /fixtures alpine:3.21 sh scripts/test_dsm_linux.sh /fixtures/candidate
 
   engine-openrc:
     runs-on: ubuntu-24.04

@@ -1,7 +1,11 @@
 // Package collector implements safe local node inventory and bounded Linux host metrics.
 package collector
 
-import "runtime"
+import (
+	"runtime"
+
+	"github.com/vioira/viorka-agent/internal/platform"
+)
 
 type SystemInfo struct {
 	GOOS      string `json:"os"`
@@ -10,5 +14,5 @@ type SystemInfo struct {
 }
 
 func Inspect() SystemInfo {
-	return SystemInfo{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH, GoVersion: runtime.Version()}
+	return SystemInfo{GOOS: runtime.GOOS, GOARCH: platform.Arch(), GoVersion: runtime.Version()}
 }

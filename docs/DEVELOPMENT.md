@@ -25,12 +25,12 @@ make release     # 启动交互式发布流程（scripts/release.py）
 1. `gofmt` 格式检查
 2. `sh -n install.sh` 语法检查
 3. `python3 scripts/test_install.py`（安装器离线回归：真实 shell、PTY、权限与 SHA-256）
-4. `python3 scripts/test_services.py`（systemd、OpenRC 和 procd 服务模板保护与错误处理回归，含 BusyBox 参数兼容）
+4. `python3 scripts/test_services.py`（systemd、OpenRC、procd 和 DSM 服务模板保护与错误处理回归，含 BusyBox 参数兼容）
 5. `python3 scripts/test_uninstall.py`（卸载保护、数据保留与锁回归）
 6. `python3 scripts/test_release.py`（交互式发布脚本临时仓库回归）
 7. `go test ./...`
-8. `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go test -c` 编译全包 Linux amd64 测试二进制
-9. `CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go test -c` 编译全包 Linux arm64 测试二进制
+8. `python3 scripts/build_linux.py --tests` 逐个编译八种 Linux 发行架构的全包测试二进制
+9. `python3 scripts/build_linux.py` 静态构建同一组 Linux 目标并用 `go version -m` 验证构建参数
 10. `go vet ./...`
 11. `python3 scripts/generate_protocol.py --schema protocol/v1/envelope.schema.json --check`
 12. `go build -o /tmp/viorka-scaffold-agent ./cmd/viorka-agent`
@@ -45,9 +45,12 @@ go test -race ./...
 跨平台静态发布编译：
 
 ```bash
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o dist/viorka-agent-linux-amd64 ./cmd/viorka-agent
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o dist/viorka-agent-linux-arm64 ./cmd/viorka-agent
+python3 scripts/build_linux.py --output dist
 ```
+
+`scripts/build_linux.py` 的 `TARGETS` 列出所有[发布产物](../packaging/README.md)。`armv6` 与 `armv7` 对应 `GOARCH=arm`、`GOARM=6,softfloat` 与 `GOARM=7,softfloat`。大端和小端的 MIPS32 使用 `GOMIPS=softfloat`，MIPS64 使用 `GOMIPS64=softfloat`。这六种仅探针构建去除调试符号，保留构建信息。增加架构时需同步安装器、`internal/platform` 和只读更新测试，不能仅凭架构名开放托管能力。
+
+低资源回归可运行 `go test ./internal/collector ./internal/state -run '^$' -bench 'Benchmark(ProbeFastSelectedInterface|TrafficObservationWithBacklog)$' -benchmem`，分别检查精确网卡选择和积压日记录对每次采集分配量的影响。常驻内存需另行测量。
 
 ### 可选专项测试
 
@@ -88,9 +91,9 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o dist/viorka-agent-li
 
 | 工作流 | 触发条件 | 覆盖范围 |
 | --- | --- | --- |
-| `.github/workflows/ci.yml` | 推送 `main` / PR | `gofmt`、安装/服务/卸载/发布 Python 回归、`go test -race ./...`、`go vet`、协议生成检查、Linux `amd64`/`arm64` 构建，并调用 `service-tests.yml` |
-| `.github/workflows/service-tests.yml` | 被 `ci.yml` / `release.yml` 调用 | Ubuntu 24.04 真实 systemd 服务与更新回滚测试、Alpine 3.22 真实 OpenRC 服务与更新回滚测试、Alpine 3.21 `amd64`/`arm64`（QEMU）真实 OpenRC 引擎生命周期夹具测试 |
-| `.github/workflows/release.yml` | 推送 `v*` 标签 | 先跑完 `service-tests.yml` 与安装器/单测，核对标签与 `internal/version/version.go` 一致，使用 `release` Environment 的 `AGENT_UPDATE_SIGNING_KEY` / `AGENT_UPDATE_PUBLIC_KEY` 嵌入公钥并构建签名发布 `viorka-agent-linux-{amd64,arm64}`、`.sha256` 与 `.sig` |
+| `.github/workflows/ci.yml` | 推送 `main` / PR | `gofmt`、安装/服务/卸载/发布 Python 回归、`go test -race ./...`、`go vet`、协议生成检查、八个 Linux 目标的测试编译、构建和版本与能力冒烟（含 QEMU），并调用 `service-tests.yml` |
+| `.github/workflows/service-tests.yml` | 被 `ci.yml` / `release.yml` 调用 | Ubuntu 24.04 真实 systemd 服务与更新回滚测试、Alpine 3.22 真实 OpenRC 服务与更新回滚测试、Alpine 3.21 `amd64`/`arm64`（QEMU）真实 OpenRC 引擎生命周期夹具测试，并通过 `scripts/test_dsm_linux.sh` 在隔离容器中用模拟 DSM 标记验证真实 Agent 启停、升级后重启和卸载 |
+| `.github/workflows/release.yml` | 推送 `v*` 标签 | 先跑完 `service-tests.yml` 与安装器/单测，核对标签与 `internal/version/version.go` 一致，使用 `release` Environment 的 `AGENT_UPDATE_SIGNING_KEY` / `AGENT_UPDATE_PUBLIC_KEY` 完成八种架构的构建、运行检查、签名验签和发布，每种含程序、`.sha256` 与 `.sig`，仅 amd64 和 arm64 嵌入公钥 |
 
 ## 4. 交互式发布流程
 
@@ -105,7 +108,7 @@ make release
 
 1. 校验位于 `main`、工作区无未提交改动、远端仅单一 push URL 且与 fetch URL 一致，同步远端分支与标签，拒绝本地落后或分叉。
 2. 交互式选择版本号（补丁/次版本/主版本/自定义/当前版本/预发布递增/转正式版），拒绝版本倒退与重复标签。
-3. 更新 `internal/version/version.go`，自动运行 `./scripts/validate.sh` 及 Linux `amd64`/`arm64` 静态交叉编译。
+3. 更新 `internal/version/version.go`，自动运行 `./scripts/validate.sh`，其中包含 Linux 全部发行架构的静态交叉编译。
 4. 展示变更摘要与待推送提交，输入 `y`/`Y` 确认后再次校验远端状态，随后创建 `chore: release vX.Y.Z` 提交、附注标签并执行 `git push --atomic` 原子推送。
 5. GitHub Actions 完成测试与签名构建后自动公开发布 Release；含预发布后缀的标签自动标记为 prerelease，不覆盖 Latest。
 

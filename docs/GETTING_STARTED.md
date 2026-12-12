@@ -4,15 +4,15 @@
 
 ## 1. 生产安装（Linux）
 
-Linux `amd64` / `arm64` 节点推荐使用 Panel 注册弹层生成的 `install.sh` 一行命令：
+[受支持的 Linux 节点](../packaging/README.md)推荐使用 Panel 注册弹层生成的 `install.sh` 一行命令：
 
 - **单节点首次安装**：由 Panel 预建节点并生成 64 字符一次性令牌，经 `--token-stdin` 传入。
 - **批量自动注册**：附加 `--registration`，同一令牌在有效期与配额内自动创建多台节点。
 - **原节点换钥重注册**：附加 `--reenroll-node=ID`，保留原节点 ID 与历史数据。
-- **仅运行探针**：新装时附加 `--probe-only`。使用 procd 的 OpenWrt 路由器后台安装会自动开启。无后台管理器时可组合 `--foreground --probe-only` 交给外部监管进程。
+- **仅运行探针**：新装时附加 `--probe-only`。ARM32、MIPS、群晖 DSM 以及使用 procd 的 OpenWrt 路由器后台安装会自动开启。无后台管理器时可组合 `--foreground --probe-only` 交给外部监管进程。
 - 在无 init 的 Docker 容器内以 root 运行同一条安装命令，退出 `docker exec` 后 Agent 和已启动的引擎会继续运行。无 root 或需要交给外部 supervisor 时附加 `--foreground`。
 
-完整安装参数、GitHub 下载代理、私有 CA、systemd/OpenRC/procd 管理命令和卸载规则见 [安装与发布说明](../packaging/README.md)。
+完整安装参数、GitHub 下载代理、私有 CA、systemd/OpenRC/procd/DSM 管理命令和卸载规则见 [安装与发布说明](../packaging/README.md)。
 
 ## 2. 源码构建与运行
 
@@ -85,7 +85,7 @@ viorka-agent doctor --public-ip --panel --config ~/.viorka-agent/agent.json
 
 ### `run` 生命周期输出
 
-`run` 的关键生命周期日志输出到服务日志（前台为 `stderr`，新版 OpenRC 模板为本地 syslog），不受本地或远程 `log_level` 抑制：
+`run` 的关键生命周期日志输出到服务日志（前台为 `stderr`，新版 OpenRC 和 DSM 模板为本地 syslog），不受本地或远程 `log_level` 抑制：
 
 - `Agent starting; connecting to Panel`：进程已启动，准备建立会话。
 - `Panel connected; session established`：身份挑战与管理 WSS 握手已完成（不代表监控协商完成或代理引擎已部署）。

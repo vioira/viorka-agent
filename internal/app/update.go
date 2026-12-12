@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"syscall"
 
+	"github.com/vioira/viorka-agent/internal/platform"
 	"github.com/vioira/viorka-agent/internal/updater"
 )
 
@@ -36,7 +37,7 @@ func updateCheck(args []string, out, errOut io.Writer) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	result, err := updater.Check(ctx, Version, runtime.GOOS, runtime.GOARCH, *preview, dns)
+	result, err := updater.Check(ctx, Version, runtime.GOOS, platform.Arch(), *preview, dns)
 	if err != nil {
 		fmt.Fprintf(errOut, "update-check: %v\n", err)
 		return 1

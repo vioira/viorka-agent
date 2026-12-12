@@ -34,15 +34,8 @@ check '发布流程测试' python3 scripts/test_release.py
 check 'Go 全量测试' go test ./...
 # Host tests omit *_linux_test.go on macOS. Compile every test package for
 # supported Linux targets as well; this does not execute Linux tests locally.
-(
-  test_build_dir=$(mktemp -d "${TMPDIR:-/tmp}/viorka-agent-tests.XXXXXX")
-  trap 'rm -rf "$test_build_dir"' 0
-  for target_arch in amd64 arm64; do
-    mkdir "$test_build_dir/$target_arch"
-    check "Linux $target_arch 测试编译" env CGO_ENABLED=0 GOOS=linux GOARCH="$target_arch" go test -c -o "$test_build_dir/$target_arch/" ./...
-  done
-)
-step=9
+check 'Linux 全架构测试编译' python3 scripts/build_linux.py --tests
+check 'Linux 全架构静态构建与平台校验' python3 scripts/build_linux.py
 check 'Go 静态检查' go vet ./...
 check '协议生成一致性' python3 scripts/generate_protocol.py --schema protocol/v1/envelope.schema.json --check
 check '本机 Agent 构建' go build -o /tmp/viorka-scaffold-agent ./cmd/viorka-agent

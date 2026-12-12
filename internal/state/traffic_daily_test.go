@@ -10,6 +10,106 @@ import (
 	"time"
 )
 
+func BenchmarkTrafficObservationWithBacklog(b *testing.B) {
+	l, err := NewTrafficLedger("https://panel.test", "node")
+	if err != nil {
+		b.Fatal(err)
+	}
+	at := time.Date(2026, 11, 2, 0, 0, 0, 0, time.UTC)
+	boot := "11111111-1111-4111-8111-111111111111"
+	filter := strings.Repeat("a", 64)
+	interfaces := trafficTestInterface(100, 200)
+	for i := maxDailyRecords - 1; i >= 0; i-- {
+		if _, err := l.Observe(at.AddDate(0, 0, -i), boot, filter, interfaces); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		at = at.Add(time.Millisecond)
+		interfaces[0].RX++
+		if _, err := l.Observe(at, boot, filter, interfaces); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestProbeCheckpointsAcrossDaysAndCalibration(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	l, err := OpenTrafficLedger(store, "https://panel.test", "node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.EnableProbeCheckpoints()
+	midnight := time.Now().UTC().Truncate(24 * time.Hour)
+	observe := func(minute int, rx uint64) {
+		t.Helper()
+		_, err := l.Observe(midnight.Add(time.Duration(minute)*time.Minute), "11111111-1111-4111-8111-111111111111", strings.Repeat("a", 64), trafficTestInterface(rx, 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	report := func(n int) []*v1.TelemetryDailyTraffic {
+		t.Helper()
+		records, err := l.PendingDailyReport()
+		if err != nil || len(records) != n {
+			t.Fatalf("wanted %d durable records, got %v, %v", n, records, err)
+		}
+		return records
+	}
+	ctx := t.Context()
+	observe(-2, 100)
+	report(0)
+	if err := l.Save(ctx, midnight.Add(-2*time.Minute), false); err != nil {
+		t.Fatal(err)
+	}
+	sent := report(1)
+	ack := &v1.TelemetryDailyTrafficAck{DayStart: sent[0].DayStart, Revision: sent[0].Revision}
+	if err := l.ReconcileDaily(ctx, sent, []*v1.TelemetryDailyTrafficAck{ack}); err != nil {
+		t.Fatal(err)
+	}
+	observe(-1, 150)
+	if err := l.Save(ctx, midnight.Add(-time.Minute), false); err != nil {
+		t.Fatal(err)
+	}
+	report(0) // no new report before the next durable checkpoint
+	observe(0, 200)
+	if err := l.Save(ctx, midnight, false); err != nil {
+		t.Fatal(err)
+	}
+	sent = report(2)
+	if sent[0].RXBytes != "100" || sent[1].RXBytes != "0" {
+		t.Fatal("missed midnight checkpoint", sent)
+	}
+	observe(1, 300)
+	target := v1.TrafficCalibration{PeriodStart: trafficMonth(midnight), RXBytes: "500", TXBytes: "0"}
+	at := midnight.Add(time.Minute)
+	if err := l.Calibrate(ctx, "once", target, at); err != nil {
+		t.Fatal(err)
+	}
+	l, err = OpenTrafficLedger(store, "https://panel.test", "node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.EnableProbeCheckpoints()
+	snapshot, ok := l.Snapshot()
+	if !ok || snapshot.RX != 500 || snapshot.Daily[1].RXBytes != "100" || snapshot.Calibrations["once"] != target {
+		t.Fatal("calibration did not force a checkpoint", snapshot)
+	}
+	observe(2, 350)
+	if err := l.Calibrate(ctx, "once", target, at.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, _, err = store.readTrafficFile()
+	if err != nil || snapshot.RX != 550 || snapshot.Daily[1].RXBytes != "150" {
+		t.Fatal("calibration replay lost incremental bytes", snapshot, err)
+	}
+}
+
 func TestDailyTrafficBoundaryRestartCalibrationAndAck(t *testing.T) {
 	store, err := Open(filepath.Join(t.TempDir(), "state"))
 	if err != nil {

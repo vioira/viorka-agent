@@ -19,6 +19,7 @@ import (
 	"github.com/vioira/viorka-agent/internal/collector"
 	"github.com/vioira/viorka-agent/internal/config"
 	"github.com/vioira/viorka-agent/internal/network"
+	"github.com/vioira/viorka-agent/internal/platform"
 )
 
 type panelDiagnostic struct {
@@ -58,7 +59,7 @@ func doctorWithChecks(args []string, out, errOut io.Writer, checks doctorChecks)
 			return 2
 		}
 	}
-	info := map[string]any{"product": "Viorka Agent", "version": Version, "os": runtime.GOOS, "arch": runtime.GOARCH, "runtime": runtime.Version(), "connection": "not-checked"}
+	info := map[string]any{"product": "Viorka Agent", "version": Version, "os": runtime.GOOS, "arch": platform.Arch(), "runtime": runtime.Version(), "connection": "not-checked"}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)

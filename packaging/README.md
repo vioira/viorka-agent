@@ -1,9 +1,20 @@
 # Agent 发布与安装
 
-`.github/workflows/release.yml` 在推送 `v*` tag 后运行测试并构建 Linux amd64/arm64 静态二进制，所有检查和构建成功后自动公开发布 Release：
+`.github/workflows/release.yml` 在推送 `v*` tag 后运行测试并构建下表中的 Linux 静态二进制，所有检查和构建成功后自动公开发布 Release：
 
-- `viorka-agent-linux-amd64` 和 `viorka-agent-linux-arm64`
-- 每个二进制对应的 `.sha256` 文件，内容为单独一行 SHA-256 十六进制摘要。
+| 运行平台 | `viorka-agent-linux-` 后缀 | 使用范围 |
+| --- | --- | --- |
+| x86_64、aarch64 / arm64 | `amd64`、`arm64` | 纯探针。符合服务与权限条件时还支持托管引擎和签名自更新 |
+| armv6l | `armv6` | 小端，软浮点，仅纯探针 |
+| armv7l、armv8l | `armv7` | 小端，软浮点，仅纯探针 |
+| MIPS32 或 MIPS64 内核运行 o32 用户空间 | `mips` 大端、`mipsle` 小端 | 软浮点，仅纯探针 |
+| MIPS64 内核运行 64 位用户空间 | `mips64` 大端、`mips64le` 小端 | 软浮点，仅纯探针 |
+
+每个程序同时发布单行十六进制摘要 `.sha256` 和 Ed25519 签名 `.sig`。安装器先校验摘要，再限时运行候选程序的 `version`，要求版本和架构都与目标一致。仅 amd64 和 arm64 发行程序内置更新公钥，Panel 远程更新还需符合监管条件。
+
+ARM32 和 MIPS 会自动开启纯探针，包括前台安装。ARMv5、大端 ARM、无法确认代际的 `arm` 和 MIPS n32 不受支持。MIPS 安装需要 `od` 或 `hexdump`，参考 [cfsm-agent 的架构检测](https://github.com/huilang-me/cfsm-agent/blob/main/install.sh#L71-L115)，从当前 shell 的 `/proc/$$/exe` 读取 ELF 位数、机器类型、字节序以及 32 位 ABI 标志。检测失败或与内核架构矛盾时停止，不猜测字节序。可在设备执行 `uname -m` 和 `od -An -v -t u1 -N 40 /proc/$$/exe` 核对。
+
+请核对 [Go 的内核与 CPU 要求](https://go.dev/wiki/MinimumRequirements)。尤其注意旧版 MIPS64 小端内核的兼容问题。软浮点构建免除了硬件浮点依赖，仍须用目标设备验证内核与指令集。
 
 正式版本自动发布后，Panel 安装脚本可通过 GitHub `releases/latest` 发现它。含预发布标识的标签会自动公开发布为 prerelease，不替换 Latest，安装时需指定 `--version=实际标签`。工作流已配置不代表已有版本发布；需推送包含此工作流的 `v*` 标签并完成真实发布验收。标签必须与代码版本一致；已有草稿不会因修改工作流自动发布。
 
@@ -15,7 +26,9 @@
 
 命令将安装脚本下载到临时文件，通过标准输入传入令牌，退出时清理脚本。单节点令牌绑定预建节点，有效期为 15 分钟。原节点重新注册时另带 `--reenroll-node=ID`。批量注册时另带 `--registration`，同一令牌可在有效期和剩余配额内注册多台新服务器。复制的完整命令包含令牌，可能留在剪贴板或 shell 历史中。手动安装时省略令牌及其输入选项，可按终端提示隐藏输入。单节点的 ID、名称和类型由 Panel 令牌绑定，无需传入 `-id` 或名称。`--url`（兼容 `-url`）仅接受 HTTPS Origin，不是 `/wss` 地址。未实现的 `-secret`、`-auto_update` 等参数明确拒绝。
 
-需要 Linux amd64/arm64、POSIX sh、curl、sha256sum，以及 stat、readlink、cmp、mktemp、timeout 等基础工具。默认后台安装要求 root、HOME=/root，优先使用运行中的 systemd 或 OpenRC（需 supervise-daemon 和支持内置 syslog 的 Agent）。OpenWrt 系列的 procd 支持纯探针服务，见下文。带 `/.dockerenv` 或 `/run/.containerenv` 标记的无 init 容器支持直接后台启动，需要内核允许 pidfd 及 POSIX 文件锁。后台模式拒绝可由非 root 写入或含符号链接的安装路径。无 root 或需要外部 supervisor 时，在安装器参数中添加 `--foreground`（放在复制命令末尾的右括号前）以前台运行。仅隐藏输入模式额外需要 stty 和交互终端。可选 `--version=vX.Y.Z` 固定安装版本；省略时查询最新正式 Release。首次安装、重新注册和更新都会检查安装目录内可执行的 Agent。若其报告的版本和平台与目标完全一致，直接复用本地程序，跳过安装包和 SHA-256 文件下载。配置校验、所选注册和服务启动流程照常执行。私有 CA 可追加 `--ca-file=/absolute/path/ca.pem`，仍验证主机名。
+需要上述 Linux 平台、POSIX sh、curl、sha256sum，以及 stat、readlink、cmp、mktemp、timeout、df、awk、wc 等基础工具。默认后台安装要求 root、HOME=/root。识别到 DSM 时使用专用启动脚本，其余环境优先使用运行中的 systemd 或 OpenRC（需 supervise-daemon 和支持内置 syslog 的 Agent）。OpenWrt 系列的 procd 支持纯探针服务，见下文。在 amd64 和 arm64 上，带 `/.dockerenv` 或 `/run/.containerenv` 标记的无 init 容器支持直接后台启动，需要内核允许 pidfd 及 POSIX 文件锁。后台模式拒绝可由非 root 写入或含符号链接的安装路径。无 root 或需要外部 supervisor 时，在安装器参数中添加 `--foreground`（放在复制命令末尾的右括号前）以前台运行。仅隐藏输入模式额外需要 stty 和交互终端。可选 `--version=vX.Y.Z` 固定安装版本；省略时查询最新正式 Release。首次安装、重新注册和更新都会检查安装目录内可执行的 Agent。若其报告的版本和平台与目标完全一致，直接复用本地程序，跳过安装包和 SHA-256 文件下载。配置校验、所选注册和服务启动流程照常执行。私有 CA 可追加 `--ca-file=/absolute/path/ca.pem`，仍验证主机名。
+
+下载前和替换前均通过 `df -Pk` 检查安装目录。至少留出 1 MiB 用于状态、校验文件与元数据，另需容纳下载的程序及适用的监管程序副本。升级优先用同一文件系统内的硬链接备份旧程序，无法创建硬链接时按旧程序实际大小另留一份空间并先复制。空间不足时先检查 `df -Pk "$HOME"`，避免清理身份和账本所在的 `state/`。
 
 入口脚本来自 GitHub main，通过 HTTPS 获取；运行前可先下载并审阅，或将 URL 中 main 替换为审核过且包含安装器的提交/tag。SHA-256 验证的是发行二进制，不是入口脚本的独立签名。必须先将 `install.sh` 发布到对应 Git 引用，并发布正式 Release 资产；本地有文件不代表线上命令已经可用。
 
@@ -45,7 +58,7 @@ curl -fsSL --proto '=https' --proto-redir '=https' 'https://raw.githubuserconten
 
 ## OpenWrt 与 procd
 
-适用于 Linux amd64/arm64 且由 procd 作为 PID 1 的环境，包括采用这一启动方式的 NWRT。新装时使用 Panel 生成的原命令即可，安装器会写入 `"probe_only": true` 并拒绝 `--engine`。在其他支持的系统上，新装时也可以显式附加 `--probe-only`。前台运行可组合 `--foreground --probe-only`。详见 [纯探针模式](../docs/CONFIGURATION.md#纯探针模式)。
+适用于上表中由 procd 作为 PID 1 的 Linux 环境，包括采用这一启动方式的 NWRT。新装时使用 Panel 生成的原命令即可，安装器会写入 `"probe_only": true` 并拒绝 `--engine`。在其他支持的系统上，新装时也可以显式附加 `--probe-only`。前台运行可组合 `--foreground --probe-only`。详见 [纯探针模式](../docs/CONFIGURATION.md#纯探针模式)。
 
 安装前确认设备时间已同步、系统 CA 可用，`/root` 持久可写，空间足够容纳程序、更新临时文件、上一版本和账本。除了通用依赖，后台模式需要系统提供 `/etc/rc.common`、`/lib/functions/procd.sh`、`ubus`、`jsonfilter` 和 `flock`。部分精简固件缺少 `curl`、`stat` 或 `timeout`，需从对应固件的软件源补齐。`stat` 和 `timeout` 可分别由 `coreutils-stat` 和 `coreutils-timeout` 提供。BusyBox 的 `timeout` 需支持 `-k` 或 `-s KILL`。不支持的 CPU 架构无法使用当前 Release。
 
@@ -63,6 +76,23 @@ logread -e viorka-agent
 从已有前台安装转后台时，先停止前台 Agent，保留现有身份，确认二进制支持 `config-check --require-probe-only`。在 `/root/.viorka-agent/agent.json` 显式设定 `"probe_only": true` 并移除 `engine` 和 `engine_session_limits`，再执行 `sh install.sh service`。更新用 `sh install.sh install`，无需令牌，procd 不支持 Panel 远程自更新。普通卸载用 `sh install.sh uninstall`，默认保留配置、身份和状态。
 
 在 Panel 的流量设置中选择实际出口网卡，例如 PPPoE 的 `pppoe-wan`，避免同时统计桥、物理接口和拨号接口。具体名称以设备为准。本地 `network_filter.include` 只补回默认排除的接口。
+
+## 群晖 Synology DSM
+
+在有持久可写 `/root`、支持 `/usr/local/etc/rc.d/` 开机脚本的 DSM 主机上，以 root 执行 Panel 的安装命令。安装器在 `/etc.defaults` 或 `/etc` 中同时找到 `synoinfo.conf` 与 `VERSION` 后优先使用 DSM 模式，即使 systemd 也在运行。前台与后台均要求 `"probe_only": true`，拒绝 `--engine`。已有配置请先按[纯探针模式](../docs/CONFIGURATION.md#纯探针模式)调整。DSM 不支持远程自更新。
+
+后台依赖 `mkfifo`、`nohup`、`flock`、可读的 `/proc` 和支持 `-c %u/%a/%h` 的 stat。安装器创建 root 管理的可执行脚本 `/usr/local/etc/rc.d/viorka-agent.sh`，采用 [DSM 开发指南中的 rc.d 机制](https://global.download.synology.com/download/Document/Software/DeveloperGuide/Firmware/DSM/6.0/enu/DSM_Developer_Guide_6_0.pdf#page=95)。安装后先检查状态和 Panel 是否在线，再在维护窗口重启 NAS 验证自启。不同机型和 DSM 版本是否执行 rc.d 需实测。缺少依赖或系统不执行此目录时，可改用 `install --foreground --probe-only` 并由外部服务管理器启动。
+
+```sh
+/usr/local/etc/rc.d/viorka-agent.sh status
+/usr/local/etc/rc.d/viorka-agent.sh stop
+/usr/local/etc/rc.d/viorka-agent.sh start
+/usr/local/etc/rc.d/viorka-agent.sh restart
+```
+
+服务会核对程序路径、完整启动参数和私有停止管道 `.dsm-stop`，通过管道请求正常退出，最多等待 20 秒。同名第三方服务、模板被改动或进程归属不明时拒绝操作。日志交给本地 syslog，无法写入时回退到 `/root/.viorka-agent/openrc-fallback.log`。服务异常退出后请排查日志再启动，脚本不会自动重复拉起。
+
+已有身份时运行 `sh install.sh install` 原地升级，启动失败会尝试还原旧程序和服务。首次注册后启动失败，先检查日志、配置和身份，修复后可运行 `sh install.sh service`，无需重新注册。默认 `sh install.sh uninstall` 移除服务和程序，保留身份、配置和账本。
 
 ## 无 init 容器和其他后台管理方式
 
@@ -155,10 +185,10 @@ curl -fsSL --proto '=https' --proto-redir '=https' \
 
 也可下载、审阅脚本后执行 `sh install.sh uninstall`。默认卸载无需面板地址、Token 或下载。安装后的命令提示也包含卸载入口。
 
-- 自动识别 systemd、OpenRC、procd 或容器后台模式，只处理与本安装器模板完全匹配的 `viorka-agent` 服务；自定义服务、systemd drop-in、不安全路径或权限均拒绝操作。
+- 自动识别 DSM、systemd、OpenRC、procd 或容器后台模式，只处理与本安装器模板完全匹配的 `viorka-agent` 服务；自定义服务、systemd drop-in、不安全路径或权限均拒绝操作。
 - 先停止 Agent 并确认停止，再取消开机自启（OpenRC 逐个清理实际包含该服务的 runlevel，并确认没有残留链接）、移除 Agent 服务文件及 `viorka-agent` / `viorka-agent.previous`。systemd 同步执行 daemon-reload。
 - 在终端运行时，脚本依次询问是否卸载每个检测到的托管引擎，最后询问是否保留配置。例如只卸载 sing-box 时，对 sing-box 输入 `y`，对 Realm 回车。未选择的引擎继续运行，保留自启和配置。全部回车或无终端时沿用默认行为，只卸载 Agent。
-- `sh install.sh uninstall --full` 跳过提问，卸载全部有 Agent 托管记录的引擎并清理配置。引擎卸载会停止服务、取消自启、移除 systemd unit 或 OpenRC 服务和程序。只有 root 安装可管理主机引擎。脚本优先使用本机支持卸载的 Agent。旧版本或已移除程序时，需要能访问包含卸载助手的官方 Release，脚本会下载并校验临时程序。
+- `sh install.sh uninstall --full` 跳过提问，卸载全部有 Agent 托管记录的引擎并清理配置。引擎卸载会停止服务、取消自启、移除 systemd unit 或 OpenRC 服务和程序。只有受支持的 root 安装可管理主机引擎。DSM、procd、ARM32 和 MIPS 上不会选择或卸载引擎。脚本优先使用本机支持卸载的 Agent。旧版本或已移除程序时，需要能访问包含卸载助手的官方 Release，脚本会下载并校验临时程序。
 - 选择删除配置或使用 `--full` 会删除安装目录中的 `agent.json`、`state/`（含身份、Journal 和流量账本）以及所选引擎的私有目录。保留配置时，sing-box 的本地计量数据也保留。外部 CA、自定义状态路径、退役节点备份和 Panel 上的节点记录由运维单独处理。
 - 与安装/更新共用 `.install-lock`，可重复执行。停止、状态检查或取消自启失败均返回非零并保留服务文件和程序；删除服务后刷新 systemd 失败时保留程序，修复后可重试。失败前已完成的停止或禁用操作不会自动撤销。
 - 前台安装由原用户先停止 Agent / 外部 supervisor，然后执行 `sh install.sh uninstall --foreground`（远程命令同样追加 `--foreground`）。脚本检查 `/proc` 中当前安装路径的进程；仍在运行时拒绝删除，不使用进程名批量杀进程。无法读取 `/proc/self/exe` 时拒绝卸载。
@@ -177,7 +207,7 @@ SHA-256 用于完整性校验，发布来源依赖 GitHub HTTPS 与仓库发布�
 
 检查只读取官方 `vioira/viorka-agent` GitHub Releases，输出 JSON：`current`、`candidate`、`platform`、`channel`、`status`，有更新时附 `installer` 下载地址及 `upgrade` 精确版本命令。默认按 SemVer 选最高正式版；`--prerelease` 同时考虑正式版和预发布，草稿和非法标签跳过，构建元数据不参与大小比较。当前为预发布也需显式选择预发布通道。不会自动降级。
 
-`update-available`、`up-to-date`、`ahead` 返回 0；`no-release`、`unsupported-platform`、`asset-missing`、`checksum-missing` 及网络错误返回 1，参数或配置错误返回 2。候选版本缺少当前 Linux amd64/arm64 二进制或 `.sha256` 时拒绝给出升级入口，不静默退回较老版本。检查只确认校验文件存在，下载时才验证内容和二进制摘要。
+`update-available`、`up-to-date`、`ahead` 返回 0；`no-release`、`unsupported-platform`、`asset-missing`、`checksum-missing` 及网络错误返回 1，参数或配置错误返回 2。候选版本缺少当前 Linux 架构对应的二进制或 `.sha256` 时拒绝给出升级入口，不静默退回较老版本。检查只确认校验文件存在，下载时才验证内容和二进制摘要。
 
 请求共用 30 秒 deadline，支持 SIGINT/SIGTERM 取消；每页响应最多 4 MiB、最多 10 页，每页 100 条，超限报错。TLS 使用系统 CA 并验证主机名，拒绝 API 重定向。仅显式传入 `--config` 时读取其中的 `dns_fallback_servers`，复用系统 DNS 优先、DNS 失败才尝试备用服务器的策略，不读取身份或向 GitHub 发送 Panel 凭证。安装脚本 curl 下载仍使用主机网络配置。
 
@@ -191,15 +221,15 @@ sh install.sh install --version=v1.2.3 --foreground
 
 必须使用输出的精确版本；省略 `--version` 的旧入口仍跟随 GitHub Latest，可能与按 SemVer 排序的候选不同。指定预发布无需额外安装参数。安装器严格接受 v 开头的 SemVer；二进制下载上限 128 MiB，摘要文件上限 128 字节，缺失、格式错误或 SHA-256 不匹配均拒绝切换；校验通过后执行 `version`，其版本及平台必须与指定产物一致，再执行配置检查。后台安装升级会重启 Agent，失败时仅在本次替换过程序的情况下恢复旧二进制，再尝试恢复服务；身份、配置和代理服务保持原状。前台已有进程继续运行旧版本，需通过原终端或 supervisor 重启；未运行时进入前台运行。
 
-实现参考了 [cfsm-agent 的版本筛选流程](https://github.com/huilang-me/cfsm-agent/blob/main/internal/cfprobe/update.go)，保留显式检查和用户执行安装的方式。没有周期更新任务；发布产物使用 SHA-256，未增加签名体系。
+实现参考了 [cfsm-agent 的版本筛选流程](https://github.com/huilang-me/cfsm-agent/blob/main/internal/cfprobe/update.go)，保留显式检查和用户执行安装的方式。`update-check` 只查询版本。安装器校验 SHA-256，受管的远程更新另行校验 Ed25519 签名。
 
 安装时需要 `timeout`；下载后二进制的版本/平台检查限时 10 秒，超时后最多再等待 2 秒强制终止，失败时保留已有二进制、配置和身份。
 
 ### 面板自动更新和手动更新
 
-支持 Linux amd64/arm64，需从带更新公钥的发行版引导安装一次。官方安装器会为 systemd 或 OpenRC 配置私有的 `viorka-agent-supervisor`。服务入口启动时先核对更新记录，平时直接运行 Agent；更新与中断恢复期间才另外启动受监管的 Agent 进程。服务模板及覆盖配置在执行前核对。已有节点通过官方安装器原地安装含此改动的签名版本后启用按需模式，沿用现有身份。仅经 Panel 更新主程序的旧节点仍由原有监管程序托管。前台运行和未配置签名的本地构建可继续使用原安装方式。自动更新开关在 Panel 按节点保存，默认关闭。
+支持 Linux amd64/arm64 上受管的 systemd 或 OpenRC 服务，排除 DSM。需从带更新公钥的发行版引导安装一次。官方安装器会为 systemd 或 OpenRC 配置私有的 `viorka-agent-supervisor`。服务入口启动时先核对更新记录，平时直接运行 Agent；更新与中断恢复期间才另外启动受监管的 Agent 进程。服务模板及覆盖配置在执行前核对。已有节点通过官方安装器原地安装含此改动的签名版本后启用按需模式，沿用现有身份。仅经 Panel 更新主程序的旧节点仍由原有监管程序托管。前台运行和未配置签名的本地构建可继续使用原安装方式。自动更新开关在 Panel 按节点保存，默认关闭。
 
-发行工作流使用 GitHub Actions 的 `release` Environment。请在该环境中配置 Secret `AGENT_UPDATE_SIGNING_KEY`（独立保管的 Ed25519 PKCS#8 PEM 私钥）和变量 `AGENT_UPDATE_PUBLIC_KEY`（对应公钥的 DER SubjectPublicKeyInfo，以标准 Base64 单行编码）。构建时核对公私钥并嵌入公钥。每个二进制旁新增 64 字节原始签名 `.sig`，签名输入依次为版本标签、资产名和小写 SHA-256，每项以 LF 结束。保留已有的 `.sha256` 产物。发布负责人配置正式密钥后才可发布；更换信任根需先安排已安装节点的引导升级。
+发行工作流使用 GitHub Actions 的 `release` Environment。请在该环境中配置 Secret `AGENT_UPDATE_SIGNING_KEY`（独立保管的 Ed25519 PKCS#8 PEM 私钥）和变量 `AGENT_UPDATE_PUBLIC_KEY`（对应公钥的 DER SubjectPublicKeyInfo，以标准 Base64 单行编码）。工作流仅在 amd64 和 arm64 构建中嵌入公钥，签名前核对公私钥是否匹配。每个二进制旁新增 64 字节原始签名 `.sig`，签名输入依次为版本标签、资产名和小写 SHA-256，每项以 LF 结束。保留已有的 `.sha256` 产物。发布负责人配置正式密钥后才可发布；更换信任根需先安排已安装节点的引导升级。
 
 准备阶段验证签名、内容摘要、版本、架构及现有配置。监管进程保存 `viorka-agent.previous` 并持久写入试运行状态后切换二进制。新进程须读取注册身份、完成本地初始化并持续运行三秒。启动失败或试运行中断时恢复旧文件并再次检查旧进程。Panel 暂时失联时，本地健康判定继续进行；恢复管理连接后补报结果。管理连接会短暂中断，更新流程只操作 Agent。状态记录位于安装目录的 `.agent-update.json`。
 

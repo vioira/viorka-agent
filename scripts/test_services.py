@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import socket
 import sys
 from pathlib import Path
@@ -297,8 +298,8 @@ pathlib.Path(args[args.index('--output')+1]).write_bytes(data)
         self.exercise('openrc', failure='unsupported-log')
 
 
-class ProcdServices(unittest.TestCase):
-    """Run the real installer and its generated init script with isolated rc.common and ubus."""
+class ProbeServiceFixture(unittest.TestCase):
+    """Run the real installer against a temporary filesystem and offline payload."""
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -411,6 +412,34 @@ esac
 
     first = ('install', '--version=v0.1.0', '--url=https://panel.example', '--token-stdin')
 
+
+class ProcdServices(ProbeServiceFixture):
+    def test_mipsle_auto_selection_and_reuse(self):
+        # A generic uname and an ELF32 little-endian BusyBox shell. Exercise
+        # the actual hexdump fallback when present, otherwise use native od.
+        command = self.root / 'bin/uname'
+        command.write_text(command.read_text().replace('aarch64', 'mips'))
+        if shutil.which('hexdump'):
+            (self.root / 'bin/od').write_text('#!/bin/sh\nexit 1\n')
+            (self.root / 'bin/od').chmod(0o700)
+        header = bytearray(40)
+        header[:7] = b'\x7fELF\x01\x01\x01'
+        header[18] = 8
+        header[37] = 16
+        (self.root / 'shell').write_bytes(header)
+        self.script.write_text(self.script.read_text().replace(str(self.root) + '/proc/$$/exe', str(self.root / 'shell')))
+        payload = self.root / 'payload'
+        payload.write_bytes(payload.read_bytes().replace(b'linux/arm64', b'linux/mipsle'))
+        self.invoke(*self.first)
+        self.assertTrue(self.link.is_symlink())
+        self.assertFalse((self.install / 'viorka-agent-supervisor').exists())
+        self.assertTrue(json.loads((self.install / 'agent.json').read_text())['probe_only'])
+        payload.unlink()
+        result = self.invoke('install', '--version=v0.1.0')
+        self.assertIn('跳过下载', result.stdout)
+        self.invoke('uninstall')
+        self.assertTrue((self.install / 'state/identity.json').exists())
+
     def test_install_upgrade_rollback_uninstall(self):
         result = self.invoke(*self.first)
         self.assertIn('logread', result.stdout)
@@ -475,6 +504,150 @@ esac
         config.write_text(json.dumps(original, separators=(',', ':')))
         self.invoke('service')
         self.assertTrue(self.runtime.exists())
+
+
+class DSMServices(ProbeServiceFixture):
+    """DSM markers override systemd. The fake Agent holds an actual private FIFO."""
+    def setUp(self):
+        super().setUp()
+        root = self.root
+        for path in ('etc.defaults', 'usr/local/etc', 'run/systemd/system', 'etc/systemd/system'):
+            (root / path).mkdir(parents=True)
+        (root / 'etc.defaults/VERSION').touch()
+        (root / 'etc/synoinfo.conf').touch()
+        (root / 'proc/1/comm').write_text('systemd\n')
+        self.service = root / 'usr/local/etc/rc.d/viorka-agent.sh'
+        self.pipe = self.install / '.dsm-stop'
+        script = re.sub(r'(?<![\w./])/(?:\.dockerenv|root|etc|run|proc|usr|lib/systemd|var/lib|var/packages)\b',
+                        lambda m: str(root) + m[0], (ROOT / 'install.sh').read_text())
+        self.script.write_text(re.sub(r'PATH=\S+ LC_ALL=C', f'PATH={root}/bin:/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C', script))
+        binary = root / 'payload'
+        binary.write_text(binary.read_text().replace('version) echo', '''version)
+        if [ "${2:-}" = --dsm-stop ]; then echo dsm.stop.v1; exit 0; fi
+        echo'''))
+        (root / 'bin/stat').write_text('''#!/bin/sh
+case "$2" in
+    %u) echo 0 ;;
+    %h) echo 1 ;;
+    %a) if [ -p "$3" ]; then echo 600; else echo 700; fi ;;
+esac
+''')
+        (root / 'bin/sleep').write_text('#!/bin/sh\nexec /bin/sleep 0.3\n')
+        # Simulate Linux procfs on macOS. The Linux container test uses a real
+        # Agent and procfs, including a live binary replacement.
+        stub = root / 'bin/nohup'
+        stub.write_text(f'#!{sys.executable}\n' + r'''
+import os, pathlib, select, shutil, sys, time
+root = pathlib.Path(os.environ['ROOT'])
+if os.environ['FAIL'] == 'slow':
+    time.sleep(0.5)
+assert os.environ['VIORKA_DSM_SERVICE'] == os.environ['VIORKA_OPENRC_SYSLOG'] == '1'
+assert sys.argv[2:4] == ['run', '--config']
+if os.environ['FAIL'] == 'dead' or (os.environ['FAIL'] == 'update' and b'0.1.1' in pathlib.Path(sys.argv[1]).read_bytes()):
+    sys.exit(1)
+proc = root / 'proc' / str(os.getpid())
+(proc / 'fd').mkdir(parents=True)
+try:
+    (proc / 'exe').symlink_to(sys.argv[1])
+    (proc / 'cmdline').write_bytes(b'\0'.join(os.fsencode(x) for x in sys.argv[1:]) + b'\0')
+    (proc / 'fd/3').symlink_to(pathlib.Path.cwd() / '.dsm-stop')
+    with (root / 'calls').open('a') as f:
+        print('start', file=f)
+    if select.select([3], [], [], 30)[0]:
+        assert os.read(3, 1) == b'!'
+        with (root / 'calls').open('a') as f:
+            print('stop', file=f)
+finally:
+    shutil.rmtree(proc, ignore_errors=True)
+''')
+        stub.chmod(0o700)
+        self.addCleanup(self.stop_fixture)
+
+    def stop_fixture(self):
+        if self.pipe.is_fifo() and not self.pipe.is_symlink():
+            fd = os.open(self.pipe, os.O_RDWR | os.O_NONBLOCK)
+            try:
+                os.write(fd, b'!')
+            finally:
+                os.close(fd)
+
+    def test_install_upgrade_rollback_uninstall(self):
+        result = self.invoke(*self.first)
+        self.assertIn('DSM rc.d', result.stdout)
+        self.assertEqual(self.service.stat().st_mode & 0o777, 0o755)
+        self.assertTrue(self.pipe.is_fifo())
+        self.assertFalse((self.install / 'viorka-agent-supervisor').exists())
+        self.assertNotIn('kill ', self.service.read_text())
+        self.assertNotIn('update-supervisor', self.service.read_text())
+        config = self.install / 'agent.json'
+        identity = self.install / 'state/identity.json'
+        self.assertIs(json.loads(config.read_text())['probe_only'], True)
+        original = identity.read_bytes()
+        agent = self.install / 'viorka-agent'
+        payload = self.root / 'payload'
+        old = agent.read_bytes()
+        payload.write_bytes(old.replace(b'0.1.0', b'0.1.1'))
+        self.invoke('install', '--version=v0.1.1', failure='update', ok=False)
+        self.assertEqual(agent.read_bytes(), old)
+        self.assertEqual(self.calls.read_text().splitlines(), ['register', 'start', 'stop', 'start'])
+        self.invoke('install', '--version=v0.1.1')
+        self.assertEqual(agent.read_bytes(), payload.read_bytes())
+        self.invoke('uninstall', '--foreground', ok=False)
+        self.invoke('uninstall')
+        self.invoke('uninstall')
+        self.assertFalse(agent.exists() or self.service.exists() or self.pipe.exists())
+        self.assertEqual(identity.read_bytes(), original)
+        self.assertIs(json.loads(config.read_text())['probe_only'], True)
+        self.assertEqual(self.calls.read_text().splitlines().count('register'), 1)
+
+    def test_conflicts_and_failed_start(self):
+        self.invoke(*self.first, '--engine=realm', ok=False)
+        self.invoke(*self.first, '--foreground', '--engine=xray', ok=False)
+        other = self.root / 'etc/systemd/system/viorka-agent.service'
+        other.write_text('foreign service')
+        self.invoke(*self.first, ok=False)
+        self.assertEqual(other.read_text(), 'foreign service')
+        other.unlink()
+        self.service.symlink_to(self.root / 'never-created')
+        self.invoke(*self.first, ok=False)
+        self.assertTrue(self.service.is_symlink())
+        self.service.unlink()
+        self.assertFalse(self.install.exists())
+        self.invoke(*self.first, failure='dead', ok=False)
+        self.assertFalse(self.service.exists() or self.pipe.exists())
+        self.assertTrue((self.install / 'state/identity.json').exists())
+        self.invoke('service')
+        calls = self.calls.read_text()
+        cmdline = next((self.root / 'proc').glob('*/cmdline'))
+        saved = cmdline.read_bytes()
+        cmdline.write_bytes(b'foreign\0')
+        self.invoke('uninstall', ok=False)
+        self.invoke('install', '--version=v0.1.0', ok=False)
+        cmdline.write_bytes(saved)
+        script = self.service.read_bytes()
+        self.service.write_text('# foreign DSM service\n')
+        self.invoke('uninstall', ok=False)
+        self.assertEqual(self.service.read_text(), '# foreign DSM service\n')
+        self.assertEqual(self.calls.read_text(), calls)
+        self.service.write_bytes(script)
+        self.invoke('uninstall')
+
+    def test_foreground_conversion(self):
+        self.invoke(*self.first, '--foreground')
+        cfg = self.install / 'agent.json'
+        original = cfg.read_bytes()
+        self.assertIs(json.loads(original)['probe_only'], True)
+        cfg.write_text('{}')
+        self.invoke('service', ok=False)
+        self.assertEqual(cfg.read_text(), '{}')
+        cfg.write_bytes(original)
+        self.pipe.symlink_to(self.install / 'state/identity.json')
+        self.invoke('service', ok=False)
+        self.assertFalse(self.service.exists())
+        self.assertTrue(self.pipe.is_symlink())
+        self.pipe.unlink()
+        self.invoke('service', failure='slow')
+        self.invoke('uninstall')
 
 
 if __name__ == '__main__':

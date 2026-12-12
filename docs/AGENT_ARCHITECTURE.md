@@ -24,7 +24,7 @@ flowchart TB
 
 ## 2. 模块职责与实现状态
 
-技术栈：Go 1.26.0（见 `go.mod`），标准库为主，唯一第三方依赖为 `github.com/coder/websocket v1.8.14`，面向 `linux/amd64` 与 `linux/arm64` 支持 `CGO_ENABLED=0` 静态构建。
+使用 Go 1.26.0（见 `go.mod`），Linux 发行程序均以 `CGO_ENABLED=0` 静态构建。版本、节点检查、管理握手和只读版本查询使用同一[发行架构名](../packaging/README.md)。ARM32 额外从构建信息中核对 ARM 代际，ARM32 和 MIPS 构建均须使用软浮点才能匹配发行包。
 
 | 路径 | 当前职责 | 实现状态 |
 | --- | --- | --- |
@@ -50,8 +50,8 @@ flowchart TB
 | --- | --- | --- |
 | 始终声明 | `node.inspect`、`node.inventory.v1`、`panel.origin.v1`、`system.session.renewal.v1` | 节点检查、OS 与公网 IP 资产上报、Panel 地址迁移、管理连接原地续期 |
 | `GOOS == "linux"` | `node.cpu_cores.v1` | 逻辑 CPU 核数（`/proc/self/status` `Cpus_allowed_list`） |
-| 签名构建且官方受管服务匹配 | `agent.update.v1` | Panel 触发的签名自更新与试运行回滚 |
-| Linux `amd64`/`arm64` + root + systemd、OpenRC 或无 init 容器 | `engine.manage.v9`、`engine.endpoints.v1`、`engine.recovery.v1`，以及所选引擎支持的能力 | 托管引擎全生命周期、已发布公网入口备份、恢复核对。配置 `engine` 时声明 `engine.profile.<engine>.v1` |
+| Linux `amd64`/`arm64`，非 DSM，签名构建且官方受管服务匹配 | `agent.update.v1` | Panel 触发的签名自更新与试运行回滚 |
+| Linux `amd64`/`arm64` + root + systemd、OpenRC 或无 init 容器，排除 DSM 与纯探针 | `engine.manage.v9`、`engine.endpoints.v1`、`engine.recovery.v1`，以及所选引擎支持的能力 | 托管引擎全生命周期、已发布公网入口备份、恢复核对。配置 `engine` 时声明 `engine.profile.<engine>.v1` |
 | `telemetry_v3` 为 `true`（默认） | `node.telemetry.v3`、`node.telemetry.activation.v1`、`node.telemetry.wss.v1`、`node.traffic.v1`、`node.traffic.daily.v1`、`node.uptime.slow.v1`、`node.tcp_probe.v2`、`node.tcp_probe.settings.v2`、`node.tcp_probe.expanded.v1` | Telemetry v3 采集、激活确认、单 WSS 上报、计费周期流量、日流量、慢速运行时长、线路探测与远程配置 |
 | Linux 且 `telemetry_v3` 为 `true` | `node.resources.v1` | Agent RSS、可见 cgroup v2 内存和 PID 额度 |
 

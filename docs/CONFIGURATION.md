@@ -40,7 +40,9 @@ viorka-agent config-check --config /root/.viorka-agent/agent.json --registration
 
 新装时使用 `--probe-only`，已有配置可显式设置 `"probe_only": true` 并重启 Agent。可先运行 `viorka-agent config-check --config /root/.viorka-agent/agent.json --require-probe-only` 核实配置。省略 `engine` 仍允许在有能力的主机上管理受支持引擎。切换到纯探针后，现有代理进程继续运行，Agent 不再处理引擎任务，包括停止、卸载与恢复。
 
-该模式保留节点检查、Telemetry v3、主机流量账本及 TCP/ICMP 探测。公网 IP 与网络探测共享两个并发名额，仍接受 Panel 的全局及节点专属探测设置。保持 `telemetry_v3` 开启才能采集和上报监控。自更新仍取决于安装环境，procd 不支持 Panel 远程自更新。
+该模式保留节点检查、Telemetry v3、主机流量账本及 TCP/ICMP 探测。公网 IP 与网络探测共享两个并发名额，仍接受 Panel 的全局及节点专属探测设置。保持 `telemetry_v3` 开启才能采集和上报监控。纯探针合并常规写盘，详见[账本保存节奏](MONITORING.md#5-月流量账本校准与日流量)。
+
+ARM32、MIPS 及群晖 DSM 必须显式配置 `probe_only` 为 `true`，安装器会为新节点自动写入。使用 procd 的后台安装也会开启此模式。这些环境只支持用安装器升级，可运行 `viorka-agent update-check` 查询当前架构的可用版本。
 
 ## 低资源 NAT VPS
 

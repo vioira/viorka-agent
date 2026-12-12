@@ -6,11 +6,31 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/vioira/viorka-agent/internal/config"
 )
+
+func TestNetworkCountersWideAndMalformedRows(t *testing.T) {
+	const rx, tx = 1<<48 + 7, 1<<53 + 13
+	raw := netFixture(rx, tx)
+	got, err := parseNetworkCounters(raw, true)
+	if err != nil || got["eth0"] != [2]uint64{rx, tx} {
+		t.Fatalf("wide byte counters lost: %v, %v", got, err)
+	}
+	for _, invalid := range []string{
+		strings.TrimSuffix(raw, " 0\n"),
+		strings.TrimSpace(raw) + " 0",
+		strings.Replace(raw, "lo: 99", "lo: 18446744073709551616", 1),
+		strings.Replace(raw, "eth0:", "lo:", 1),
+	} {
+		if _, err := parseNetworkCounters(invalid, true); err == nil {
+			t.Fatalf("accepted malformed network counters %q", invalid)
+		}
+	}
+}
 
 func TestTelemetryNetworkIdentityAndRecovery(t *testing.T) {
 	m, write := fixtureMetrics(t)

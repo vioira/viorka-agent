@@ -122,7 +122,7 @@ main() {
         fi
         case "$current_version" in *'
 '*) current_version= ;; esac
-        if printf '%s\n' "$current_version" | grep -Eq "^viorka-agent ${semver_pattern} \(linux/(amd64|arm64)\)$"; then
+        if printf '%s\n' "$current_version" | grep -Eq "^viorka-agent ${semver_pattern} \(linux/(amd64|arm64|armv6|armv7|mips|mipsle|mips64|mips64le)\)$"; then
             current_display="v${current_version#viorka-agent }"
         else
             current_version=
@@ -146,6 +146,7 @@ agent identity rejected; contact administrator
 1. OpenRC 执行 rc-service viorka-agent stop 和 rc-service viorka-agent status；
    systemd 执行 systemctl stop viorka-agent 和 systemctl is-active viorka-agent；
    procd 执行 /etc/init.d/viorka-agent stop 和 /etc/init.d/viorka-agent status；
+   DSM 执行 /usr/local/etc/rc.d/viorka-agent.sh stop 和 /usr/local/etc/rc.d/viorka-agent.sh status；
    无 init 容器执行 /root/.viorka-agent/viorka-agent container-service stop。
 2. 确认已停止，且 agent.json 的 state_dir 是安装目录下的 state 后，备份隔离：
    (set -eu; umask 077; cd "$HOME/.viorka-agent"; test -d state; test ! -L state;
@@ -157,6 +158,95 @@ agent identity rejected; contact administrator
 HELP
     }
     render_service() {
+        if [ "$service_manager" = dsm ]; then
+            cat <<'DSM'
+#!/bin/sh
+# Managed exclusively by Viorka Agent
+set -eu
+umask 077
+export HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+dir=/root/.viorka-agent
+agent=$dir/viorka-agent
+config=$dir/agent.json
+pipe=$dir/.dsm-stop
+case "${1:-}" in start|stop|restart|status) ;; *) echo "usage: $0 {start|stop|restart|status}" >&2; exit 2 ;; esac
+[ "$(id -u)" = 0 ] || exit 1
+for path in /root "$dir" "$agent"; do
+    if [ "$path" = "$agent" ] && [ ! -e "$agent" ] && [ ! -L "$agent" ]; then continue; fi
+    [ ! -L "$path" ] && [ "$(stat -c %u "$path")" = 0 ] || exit 1
+    mode=$(stat -c %a "$path")
+    case "$mode" in *[2367][0-7]|*[0-7][2367]) exit 1 ;; esac
+done
+cd "$dir"
+exec 9<.
+flock -n 9 || exit 1
+if [ -d .install-lock ] && [ "${VIORKA_INSTALLER_CONTROL:-}" != 1 ] && [ "$1" != status ]; then
+    echo 'Agent installation is busy' >&2
+    exit 1
+fi
+[ ! -L "$pipe" ] && readlink /proc/self/exe >/dev/null || exit 1
+if [ -e "$pipe" ]; then
+    [ -p "$pipe" ] && [ "$(stat -c %u "$pipe")" = 0 ] && [ "$(stat -c %a "$pipe")" = 600 ] &&
+        [ "$(stat -c %h "$pipe")" = 1 ] || exit 1
+fi
+
+# DSM kernels may lack pidfd. Never signal a PID from a file. Match the
+# inherited private FIFO, executable and argv before writing a stop request.
+agent_image() {
+    case "$(readlink "$1/exe" 2>/dev/null || :)" in "$agent"|"$agent (deleted)") return 0 ;; *) return 1 ;; esac
+}
+read_state() {
+    instance=
+    [ -p "$pipe" ] || return 0
+    for fd in /proc/[0-9]*/fd/3; do
+        [ "$fd" -ef "$pipe" ] || continue
+        proc=${fd%/fd/3}
+        [ -z "$instance" ] && agent_image "$proc" &&
+            printf '%s\000' "$agent" run --config "$config" | cmp -s - "$proc/cmdline" ||
+            { echo 'DSM service ownership mismatch' >&2; exit 1; }
+        instance=$proc
+    done
+}
+read_state
+case "$1" in
+    status) if [ -n "$instance" ]; then echo running; else echo stopped; exit 3; fi; exit 0 ;;
+    start) [ -z "$instance" ] || exit 0 ;;
+    stop|restart)
+        if [ -n "$instance" ]; then
+            printf '!' 8<>"$pipe" >&8
+            # The Agent closes fd 3 before finishing its final ledger write.
+            remaining=20
+            while agent_image "$instance"; do
+                [ "$remaining" -gt 0 ] || exit 1
+                sleep 1
+                remaining=$((remaining - 1))
+            done
+        fi
+        [ ! -p "$pipe" ] || rm "$pipe"
+        [ "$1" != stop ] || exit 0 ;;
+esac
+[ -f "$agent" ] && [ -x "$agent" ] || exit 1
+timeout -s KILL 15 "$agent" config-check --config "$config" --require-probe-only >/dev/null
+[ "$(timeout -s KILL 10 "$agent" version --dsm-stop)" = dsm.stop.v1 ] || exit 1
+[ -p "$pipe" ] || mkfifo -m 600 "$pipe"
+VIORKA_DSM_SERVICE=1 VIORKA_OPENRC_SYSLOG=1 nohup "$agent" run --config "$config" 3<>"$pipe" 9>&- </dev/null >/dev/null 2>&1 &
+started=$!
+# A slow disk may leave nohup holding fd 3 while it loads the executable.
+# Wait for this exact child before checking all owners of the FIFO.
+remaining=5
+while [ "$remaining" -gt 0 ]; do
+    sleep 1
+    if agent_image "/proc/$started" && [ "/proc/$started/fd/3" -ef "$pipe" ]; then
+        read_state
+        [ "$instance" = "/proc/$started" ] || exit 1
+        exit 0
+    fi
+    remaining=$((remaining - 1))
+done
+exit 1
+DSM
+            return
+        fi
         if [ "$service_manager" = container ]; then
             printf '%s\n' '# Managed exclusively by Viorka Agent' 'container agent'
             return
@@ -289,6 +379,9 @@ RC
         if [ "${update_service:-0}" = 1 ]; then render_update_service; else render_service; fi
     }
     check_service_binary() {
+        if [ "$service_manager" = dsm ] && [ "$(bounded 10 "$1" version --dsm-stop 2>/dev/null || :)" != dsm.stop.v1 ]; then
+            fail 'DSM 后台服务要求支持私有停止管道的 Agent 版本。'
+        fi
         if [ "$service_manager" = container ] && [ "$(bounded 10 "$1" container-service --supported 2>/dev/null || :)" != container.service.v1 ]; then
             fail '容器后台模式需要支持 container-service 的 Agent 版本和可用的 Linux pidfd。'
         fi
@@ -439,6 +532,49 @@ run
         sleep 1
         read_procd_state && [ "$procd_state" = true ]
     }
+    is_dsm() {
+        { [ -f /etc.defaults/synoinfo.conf ] || [ -f /etc/synoinfo.conf ]; } &&
+            { [ -f /etc.defaults/VERSION ] || [ -f /etc/VERSION ]; }
+    }
+    dsm_preflight() {
+        probe_only=1
+        for tool in mkfifo nohup flock cmp; do
+            command -v "$tool" >/dev/null || fail "DSM 后台服务需要 $tool，请补齐或使用 install --foreground。"
+        done
+        readlink /proc/self/exe >/dev/null || fail '无法读取 DSM 的 /proc 进程信息。'
+        for part in /usr /usr/local /usr/local/etc /usr/local/etc/rc.d; do
+            if [ "$part" = /usr/local/etc/rc.d ] && [ ! -e "$part" ] && [ ! -L "$part" ]; then
+                [ "$action" != uninstall ] || break
+                mkdir -m 755 "$part" || fail '无法创建 DSM 开机脚本目录。'
+            fi
+            [ -d "$part" ] && [ ! -L "$part" ] && [ "$(stat -c %u "$part")" = 0 ] || fail 'DSM 服务目录必须归 root 所有且不能为符号链接。'
+            mode=$(stat -c %a "$part") || fail '无法检查 DSM 服务目录权限。'
+            case "$mode" in *[2367][0-7]|*[0-7][2367]) fail 'DSM 服务目录权限不安全。' ;; esac
+        done
+        for path in /etc/init.d/viorka-agent /usr/syno/etc/rc.d/viorka-agent.sh /var/packages/viorka-agent \
+            /usr/local/etc/rc.d/[SK][0-9][0-9]viorka-agent.sh /run/systemd/transient/viorka-agent.service \
+            /etc/systemd/system/viorka-agent.service /run/systemd/system/viorka-agent.service \
+            /usr/local/lib/systemd/system/viorka-agent.service /usr/lib/systemd/system/viorka-agent.service /lib/systemd/system/viorka-agent.service; do
+            [ ! -e "$path" ] && [ ! -L "$path" ] || fail '检测到同名 init 服务或群晖套件，拒绝接管。'
+        done
+        if [ -e "$service_file" ]; then
+            [ -x "$service_file" ] || fail '已有 DSM 服务文件不可执行，拒绝接管。'
+        else
+            [ ! -e /root/.viorka-agent/.dsm-stop ] && [ ! -L /root/.viorka-agent/.dsm-stop ] ||
+                fail '发现无所属服务的 DSM 停止管道，请先检查已有安装。'
+        fi
+    }
+    dsm_control() {
+        [ -f "$service_file" ] && [ ! -L "$service_file" ] && [ -x "$service_file" ] &&
+            render_service | cmp -s - "$service_file" || return 1
+        VIORKA_INSTALLER_CONTROL=1 bounded 35 "$service_file" "$1"
+    }
+    stop_dsm() {
+        dsm_control stop && ! agent_running /root/.viorka-agent
+    }
+    start_dsm() {
+        dsm_control start && dsm_control status >/dev/null
+    }
     service_preflight() {
         existing_service=0 existing_update_service=0 migrate_logging_service=0
         [ "$(uname -s)" = Linux ] || fail '后台服务仅支持 Linux。'
@@ -457,7 +593,13 @@ run
         check_timeout
         in_container=0
         if [ -f /.dockerenv ] || [ -f /run/.containerenv ]; then in_container=1; fi
-        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null &&
+        if is_dsm; then
+            service_manager=dsm
+            service_file=/usr/local/etc/rc.d/viorka-agent.sh
+            dsm_preflight
+        elif [ -e /usr/local/etc/rc.d/viorka-agent.sh ] || [ -L /usr/local/etc/rc.d/viorka-agent.sh ]; then
+            fail '检测到已有 DSM 启动脚本，但无法确认 DSM 环境，请检查原安装。'
+        elif [ -d /run/systemd/system ] && command -v systemctl >/dev/null &&
             { [ "$in_container" = 0 ] || [ -S /run/systemd/private ]; }; then
             service_manager=systemd
             service_file=/etc/systemd/system/viorka-agent.service
@@ -484,7 +626,7 @@ run
                 [ ! -e "$path" ] && [ ! -L "$path" ] || fail '检测到已有 init 服务，拒绝创建第二个 Agent 服务。'
             done
         else
-            fail '未检测到运行中的 systemd/OpenRC/procd 或受支持的容器；请使用 install --foreground 或外部 supervisor。'
+            fail '未检测到 DSM、运行中的 systemd/OpenRC/procd 或受支持的容器；请使用 install --foreground 或外部 supervisor。'
         fi
         if [ "$service_manager" != container ] && { [ -e /root/.viorka-agent/.container-service ] || [ -L /root/.viorka-agent/.container-service ]; }; then
             fail '检测到已有容器后台服务，请先用原方式卸载 Agent 服务。'
@@ -496,7 +638,7 @@ run
             case "$mode" in *[2367][0-7]|*[0-7][2367]) fail '服务文件权限不安全。' ;; esac
             if render_service | cmp -s - "$service_file"; then
                 [ "$action" != service ] || fail '服务文件已存在，请使用服务管理器管理。'
-            elif [ "$service_manager" != procd ] && render_update_service | cmp -s - "$service_file"; then
+            elif [ "$service_manager" != procd ] && [ "$service_manager" != dsm ] && render_update_service | cmp -s - "$service_file"; then
                 existing_update_service=1
                 [ "$action" != service ] || fail '服务文件已存在，请使用服务管理器管理。'
             elif [ "$service_manager" = openrc ] && render_service previous | cmp -s - "$service_file"; then
@@ -526,21 +668,88 @@ run
             container_service restart
         elif [ "$service_manager" = procd ]; then
             stop_procd && start_procd
+        elif [ "$service_manager" = dsm ]; then
+            stop_dsm && start_dsm
         else
             timeout 45 rc-service viorka-agent restart && timeout 15 rc-service viorka-agent status
         fi
     }
-    detect_arch() {
-        case "$(uname -m)" in
-            x86_64) arch=amd64 ;;
-            aarch64|arm64) arch=arm64 ;;
-            *) fail '仅支持 Linux amd64/arm64。' ;;
+    detect_mips() {
+        # uname often omits endianness, and a 64-bit kernel can run an o32
+        # userland. Read the executing shell, not a possibly foreign /bin/sh.
+        elf=$(od -An -v -t u1 -N 40 "/proc/$$/exe" 2>/dev/null) ||
+            elf=$(hexdump -v -n 40 -e '1/1 "%u "' "/proc/$$/exe" 2>/dev/null) ||
+            fail '无法读取 MIPS 用户空间 ELF，请挂载 /proc 并安装 od 或 hexdump。'
+        # The format above yields only decimal bytes and whitespace.
+        set -- $elf
+        [ "$#" -eq 40 ] && [ "$1 $2 $3 $4 $7" = '127 69 76 70 1' ] || fail '无法识别 MIPS ELF 头。'
+        case "$6 ${19} ${20}" in
+            '1 8 0') endian=le; flags=$((${37} + ${38} * 256)) ;;
+            '2 0 8') endian=; flags=$((${40} + ${39} * 256)) ;;
+            *) fail '无法确认 MIPS ELF 字节序或机器类型。' ;;
         esac
+        case "$machine:$endian" in
+            *el:|*le:|*eb:le) fail 'MIPS 内核架构和用户空间字节序不一致。' ;;
+        esac
+        case "$5:$machine" in
+            1:*)
+                # ELF32 e_flags: reject ABI2 (n32) and explicit non-o32 ABIs.
+                [ "$((flags & 32))" = 0 ] && [ "$((flags & 61440))" -le 4096 ] ||
+                    fail '32 位 MIPS 仅支持 o32 ABI，不支持 n32 等其他 ABI。'
+                arch=mips$endian ;;
+            2:mips64*) arch=mips64$endian ;;
+            *) fail '无法确认 MIPS 内核和用户空间的位数。' ;;
+        esac
+    }
+    detect_arch() {
+        machine=$(uname -m)
+        case "$machine" in
+            x86_64|amd64) arch=amd64 ;;
+            aarch64|arm64) arch=arm64 ;;
+            armv6l) arch=armv6 ;;
+            armv7l|armv8l) arch=armv7 ;;
+            arm*) fail "无法选择 ARM 安装包（$machine），需要明确的小端 armv6l、armv7l、armv8l 或 arm64。" ;;
+            lmips|lmips64) machine=${machine#l}le; detect_mips ;;
+            mips|mipsel|mipsle|mipseb|mips64|mips64el|mips64le|mips64eb) detect_mips ;;
+            *) fail "不支持的 Linux 架构 $machine。支持 amd64、arm64、ARMv6/v7 小端和 MIPS 32/64 位。" ;;
+        esac
+        case "$arch" in
+            amd64|arm64) ;;
+            *) probe_only=1
+               [ -z "$engine_profile" ] || fail "Linux $arch 仅支持纯探针，请移除 --engine。" ;;
+        esac
+    }
+    check_space() {
+        # Leave 1 MiB for state, checksum and metadata. Check again after
+        # staging because some versions of curl only enforce known lengths.
+        usage=$(df -Pk "$install_dir") || fail '无法读取安装目录的可用空间。'
+        available=$(printf '%s\n' "$usage" | awk 'NR == 2 {print $4}')
+        case "$available" in ''|*[!0-9]*) fail '无法检查安装目录可用空间，请检查 df -Pk 和 awk。' ;; esac
+        [ "$available" -gt "$1" ] || fail "安装目录空间不足，剩余 ${available} KiB，需要超过 $1 KiB。请清理空间后重试。"
+        download_limit=134217728
+        if [ "$available" -lt 132096 ]; then download_limit=$(((available - 1024) * 1024)); fi
+    }
+    check_activation_space() {
+        update_service=0
+        case "$service_manager:$arch" in
+            systemd:amd64|systemd:arm64|openrc:amd64|openrc:arm64)
+                if [ "$(bounded 10 "$1" update-supervisor --supported 2>/dev/null || :)" = agent.update.v1 ]; then
+                    update_service=1
+                    supervisor_size=$(wc -c < "$1")
+                    check_space "$((1024 + (supervisor_size + 1023) / 1024))"
+                    return
+                fi ;;
+        esac
+        check_space 1024
     }
     fetch_agent_asset() {
         asset="viorka-agent-linux-$arch"
         base="$release_repo/download/$release_tag"
-        download "$base/$asset" --max-filesize 134217728 --output "$staging/viorka-agent" || fail "下载 Agent 失败：请确认 Release $release_tag 及 $asset 已发布（版本标签必须精确匹配），可直接重试。"
+        check_space 1024
+        download "$base/$asset" --max-filesize "$download_limit" --output "$staging/viorka-agent" || {
+            case "$?" in 63|23) fail "下载 $asset 超过大小限制或写入失败，请检查安装目录空间与权限。" ;; esac
+            fail "下载 Agent 失败：请确认 Release $release_tag 及 $asset 已发布（版本标签必须精确匹配），可直接重试。"
+        }
         download "$base/$asset.sha256" --max-filesize 128 --output "$staging/viorka-agent.sha256" || fail '下载校验文件失败，可直接重试。'
     }
     verify_agent_asset() {
@@ -554,7 +763,7 @@ run
         checksum=$(printf '%s' "$checksum" | tr 'A-F' 'a-f')
         [ "$actual" = "$checksum" ] || fail '安装包 SHA-256 校验失败。'
         chmod 700 "$staging/viorka-agent"
-        binary_version=$(read_agent_version "$staging/viorka-agent") || fail '无法执行下载的 Agent。'
+        binary_version=$(read_agent_version "$staging/viorka-agent") || fail "无法执行下载的 linux/$arch Agent，请检查内核版本、CPU、ABI 和目录执行权限。"
         [ "$binary_version" = "$target_version" ] || fail '下载的 Agent 版本或平台与指定 Release 不符。'
     }
     uninstall_answer() {
@@ -579,7 +788,11 @@ run
         else
             return 0
         fi
-        if [ "$(id -u)" -eq 0 ]; then
+        case "$(uname -m)" in
+            x86_64|amd64|aarch64|arm64) if is_dsm || running_procd; then probe_only=1; fi ;;
+            *) probe_only=1 ;;
+        esac
+        if [ "$(id -u)" -eq 0 ] && [ "$probe_only" -eq 0 ]; then
             for engine in sing-box realm xray; do
                 dir=/var/lib/viorka-engines/$engine
                 # A similarly named file or service is not evidence of ownership.
@@ -615,6 +828,7 @@ run
             command -v "$tool" >/dev/null || fail "下载卸载程序需要 $tool。"
         done
         detect_arch
+        [ "$probe_only" -eq 0 ] || fail '此环境仅支持纯探针，不能卸载引擎。'
         resolve_release
         staging=$(mktemp -d "$install_dir/.uninstall-XXXXXX")
         uninstall_staging=$staging
@@ -669,6 +883,7 @@ run
             # Privileged service removal is limited to trusted parent directories.
             path=$(dirname "$service_file")
             if [ "$service_manager" = container ] && [ ! -d "$path" ]; then path=/root; fi
+            if [ "$service_manager" = dsm ] && [ ! -d "$path" ]; then path=/usr/local/etc; fi
             while [ "$path" != / ]; do
                 [ "$(cd "$path" && pwd -P)" = "$path" ] || fail '服务目录包含符号链接。'
                 [ "$(stat -c %u "$path")" = 0 ] || fail '服务目录必须归 root 所有。'
@@ -686,6 +901,8 @@ run
                     timeout 30 systemctl disable viorka-agent.service || fail '取消 Agent 开机自启失败，保留服务文件和程序。'
                 elif [ "$service_manager" = container ]; then
                     container_service stop || fail '停止容器 Agent 失败，保留服务文件和程序。'
+                elif [ "$service_manager" = dsm ]; then
+                    stop_dsm || fail '无法确认 DSM Agent 已停止，保留服务文件和程序。'
                 elif [ "$service_manager" = procd ]; then
                     stop_procd || fail '无法确认 procd Agent 已停止，保留服务文件和程序。'
                     procd_links existing && procd_control disable && procd_links absent ||
@@ -717,7 +934,7 @@ run
                 end_step "跳过（无服务文件）"
             fi
         elif [ "$HOME" = /root ]; then
-            for path in /etc/systemd/system/viorka-agent.service /etc/init.d/viorka-agent /etc/conf.d/viorka-agent /root/.viorka-agent/.container-service; do
+            for path in /etc/systemd/system/viorka-agent.service /etc/init.d/viorka-agent /etc/conf.d/viorka-agent /root/.viorka-agent/.container-service /usr/local/etc/rc.d/viorka-agent.sh; do
                 [ ! -e "$path" ] && [ ! -L "$path" ] || fail '检测到后台 Agent 服务，请使用 uninstall（不加 --foreground）。'
             done
         fi
@@ -749,12 +966,15 @@ run
                 begin_step "移除 $service_manager 服务文件"
             fi
             if [ "$existing_service" -eq 1 ]; then
+                if [ "$service_manager" = dsm ]; then
+                    [ ! -L "$service_file" ] && render_service | cmp -s - "$service_file" || fail 'DSM 启动脚本已变化，拒绝移除。'
+                fi
                 rm "$service_file" || fail '删除 Agent 服务文件失败，程序已保留。'
             fi
             if [ "$service_manager" = systemd ]; then
                 timeout 30 systemctl daemon-reload || fail '刷新 systemd 失败；服务文件可能已移除，程序已保留，请重试卸载。'
             fi
-            if [ "$existing_service" -eq 0 ] && { [ "$service_manager" = openrc ] || [ "$service_manager" = procd ]; }; then
+            if [ "$existing_service" -eq 0 ] && { [ "$service_manager" = openrc ] || [ "$service_manager" = procd ] || [ "$service_manager" = dsm ]; }; then
                 end_step "跳过（无服务文件）"
             else
                 end_step
@@ -848,6 +1068,14 @@ run
                 printf "  实时日志：logread -f | grep 'viorka-agent'\n"
                 printf '  procd 仅运行探针，不支持 Panel 自更新。\n'
                 ;;
+            dsm)
+                printf '  状态：%s status\n' "$service_file"
+                if [ "$command_detail" = full ]; then
+                    printf '  启动：%s start\n  停止：%s stop\n  重启：%s restart\n' "$service_file" "$service_file" "$service_file"
+                fi
+                printf "  最近日志：grep 'viorka-agent' /var/log/messages | tail -n 100\n"
+                printf '  DSM 仅运行探针，不支持 Panel 自更新。\n'
+                ;;
             container)
                 printf '  状态：/root/.viorka-agent/viorka-agent container-service status\n'
                 printf '  启动：/root/.viorka-agent/viorka-agent container-service start\n'
@@ -891,6 +1119,24 @@ run
             begin_step "配置并启动 $service_manager 服务"
         fi
         check_service_binary ./viorka-agent
+        if [ "$service_manager" = dsm ]; then
+            if [ "$existing_service" -eq 1 ]; then
+                restart_service || fail 'DSM Agent 重启或状态检查失败，请检查系统日志。'
+                service_result='已重启，状态检查通过 (DSM)'
+            else
+                (set -C; render_service > "$service_file") || fail '创建 DSM 启动脚本失败，身份已保留。'
+                chmod 755 "$service_file"
+                if ! start_dsm; then
+                    if ! stop_dsm || ! rm "$service_file"; then
+                        printf '请手动检查 DSM 服务脚本 %s 和运行状态。\n' "$service_file" >&2
+                    fi
+                    fail 'DSM Agent 启动失败；身份已保留，请检查系统日志，勿重新注册。'
+                fi
+                service_result='已启动并设为开机自启 (DSM rc.d)'
+            fi
+            end_step
+            return
+        fi
         if [ "$service_manager" = procd ]; then
             if [ "$existing_service" -eq 0 ]; then
                 (set -C; render_service > "$service_file") || fail '创建 procd 服务失败，身份已保留。'
@@ -920,9 +1166,7 @@ run
             return
         fi
         if [ "${migrate_logging_service:-0}" = 1 ]; then backup_openrc_template; fi
-        update_service=0
-        if [ "$(./viorka-agent update-supervisor --supported 2>/dev/null || :)" = agent.update.v1 ]; then
-            update_service=1
+        if [ "$update_service" = 1 ]; then
             helper_tmp=$(mktemp ./supervisor-XXXXXX)
             cp ./viorka-agent "$helper_tmp" && chmod 700 "$helper_tmp" && mv -f "$helper_tmp" ./viorka-agent-supervisor || fail '写入更新监管程序失败。'
             digest_tmp=$(mktemp ./.service-digest-XXXXXX)
@@ -1016,7 +1260,9 @@ run
         [ -z "$panel_url$release_tag$ca_file$enrollment_token$reenroll_node" ] && [ "$token_supplied" -eq 0 ] && [ "$foreground" -eq 0 ] && [ "$registration" -eq 0 ] && [ "$token_stdin" -eq 0 ] || fail 'service 不接受安装参数。'
         heading "Viorka Agent 后台服务配置"
         service_preflight
+        detect_arch
         cd /root/.viorka-agent
+        install_dir=$(pwd -P)
         mkdir .install-lock 2>/dev/null || fail '另一个安装或卸载正在进行，请稍后重试。'
         trap release_lock 0
         trap 'exit 1' 1 2 15
@@ -1029,13 +1275,14 @@ run
         if grep -Eq '"node_id"[[:space:]]*:[[:space:]]*""' state/identity.json; then
             fail '注册尚未完成，请先使用原配置和密钥完成 register，再安装服务。'
         fi
-        if [ "$service_manager" = procd ] && agent_running /root/.viorka-agent; then
-            fail '请先停止前台 Agent 或外部 supervisor 后再创建 procd 服务。'
+        if { [ "$service_manager" = procd ] || [ "$service_manager" = dsm ]; } && agent_running /root/.viorka-agent; then
+            fail "请先停止前台 Agent 或外部 supervisor 后再创建 $service_manager 服务。"
         fi
         total=2
         heading 执行步骤
         begin_step "校验 Agent 配置"
         check_install_config ./viorka-agent agent.json
+        check_activation_space ./viorka-agent
         end_step
         install_service
         heading "后台服务配置完成"
@@ -1066,13 +1313,20 @@ run
         validate_version "$release_tag"
     fi
     [ "$(uname -s)" = Linux ] || fail '此安装包仅支持 Linux。macOS 开发请从源码构建 Agent。'
+    if is_dsm; then
+        [ -z "$engine_profile" ] || fail 'DSM 仅支持纯探针，请移除 --engine。'
+        probe_only=1
+        if [ "$foreground" -eq 1 ] && [ "${HOME:-}" = /root ] && { [ -e /usr/local/etc/rc.d/viorka-agent.sh ] || [ -L /usr/local/etc/rc.d/viorka-agent.sh ]; }; then
+            fail '检测到已有 DSM 启动脚本，请使用后台安装方式更新。'
+        fi
+    fi
     detect_arch
     if [ -n "$engine_profile" ]; then
         [ "$(id -u)" -eq 0 ] || fail '托管引擎需要 root，请移除 --engine 或使用 --probe-only。'
         if running_procd; then fail 'procd 仅支持纯探针，请移除 --engine。'; fi
     fi
     missing=
-    for tool in curl sha256sum stat readlink cmp mktemp timeout; do
+    for tool in curl sha256sum stat readlink cmp mktemp timeout df awk wc; do
         command -v "$tool" >/dev/null || missing="${missing:+$missing }$tool"
     done
     if [ -n "$missing" ]; then
@@ -1163,6 +1417,8 @@ run
                 printf '排查：tail -n 100 /root/.viorka-agent/container.log\n' >&2
             elif [ "$service_manager" = procd ]; then
                 printf "排查：/etc/init.d/viorka-agent status 和 logread | grep 'viorka-agent'\n" >&2
+            elif [ "$service_manager" = dsm ]; then
+                printf "排查：%s status 和 grep 'viorka-agent' /var/log/messages\n" "$service_file" >&2
             else
                 printf '排查：rc-service viorka-agent status\n' >&2
                 print_openrc_log_commands >&2
@@ -1234,6 +1490,14 @@ run
     if [ "$running" -eq 1 ] && [ "$foreground" -eq 0 ] && [ "${existing_service:-0}" -eq 0 ]; then
         fail '检测到未由本安装器服务管理的 Agent，请先停止前台进程再转为后台。'
     fi
+    if [ "$service_manager" = dsm ] && [ "$existing_service" -eq 1 ]; then
+        dsm_status=0
+        dsm_control status >/dev/null || dsm_status=$?
+        case "$running:$dsm_status" in
+            1:0|0:3) ;;
+            *) fail '无法核实 DSM 服务归属或运行状态，拒绝更新。' ;;
+        esac
+    fi
     resolve_release
     if [ -z "$staging" ]; then staging=$(mktemp -d "$install_dir/.install-XXXXXX"); fi
     target_version="viorka-agent ${release_tag#v} (linux/$arch)"
@@ -1304,6 +1568,16 @@ run
     fi
     check_install_config "$candidate" "$config_path" >/dev/null
     check_service_binary "$candidate"
+    if [ "$candidate" != ./viorka-agent ] && [ -f viorka-agent ]; then
+        # Link the running executable before switching it out. Flash filesystems
+        # without hard links still get a complete backup before any service stop.
+        if ! ln viorka-agent "$staging/previous" 2>/dev/null; then
+            old_size=$(wc -c < viorka-agent)
+            check_space "$((1024 + (old_size + 1023) / 1024))"
+            cp viorka-agent "$staging/previous" || fail '无法备份现有 Agent，请检查可用空间。'
+        fi
+    fi
+    check_activation_space "$candidate"
     end_step
     if [ "$reinstall" -eq 1 ]; then
         begin_step "隔离并备份旧节点配置和状态"
@@ -1317,6 +1591,9 @@ run
                 container_service stop || fail '停止容器 Agent 失败。'
             elif [ "$service_manager" = procd ]; then
                 stop_procd || fail '无法确认 procd Agent 已停止，未覆盖数据。'
+            elif [ "$service_manager" = dsm ]; then
+                stop_dsm || fail '无法确认 DSM Agent 已停止，未覆盖数据。'
+                recover_service=$running
             else
                 timeout 45 rc-service viorka-agent stop || fail '停止 Agent 管理服务失败。'
                 status_code=0
@@ -1344,8 +1621,7 @@ run
     fi
     if [ "$candidate" != ./viorka-agent ]; then
         begin_step "写入 Agent 程序"
-        if [ -f viorka-agent ]; then
-            cp viorka-agent "$staging/previous"
+        if [ -f "$staging/previous" ] && [ ! "$staging/previous" -ef viorka-agent.previous ]; then
             mv -f "$staging/previous" viorka-agent.previous
         fi
         swapped=1
@@ -1353,6 +1629,7 @@ run
         if [ -n "$current_display" ]; then end_step "完成（旧程序已备份）"; else end_step; fi
     fi
     recover_service=${existing_service:-0}
+    if [ "$service_manager" = dsm ]; then recover_service=$running; fi
     if [ -n "$reenroll_node" ] && [ "${existing_service:-0}" -eq 1 ]; then
         begin_step "换钥前停止 $service_manager 服务"
         if [ "$service_manager" = systemd ]; then
@@ -1361,6 +1638,8 @@ run
             container_service stop || fail '停止容器 Agent 失败。'
         elif [ "$service_manager" = procd ]; then
             stop_procd || fail '无法确认 procd Agent 已停止，未换钥。'
+        elif [ "$service_manager" = dsm ]; then
+            stop_dsm || fail '无法确认 DSM Agent 已停止，未换钥。'
         else
             timeout 45 rc-service viorka-agent stop || fail '停止 Agent 管理服务失败。'
         fi

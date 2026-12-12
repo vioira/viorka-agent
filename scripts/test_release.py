@@ -10,7 +10,55 @@ import unittest
 from unittest.mock import patch
 
 sys.dont_write_bytecode = True
+import build_linux
 import release
+
+
+class LinuxBuildTests(unittest.TestCase):
+    def test_linux_assets_and_test_packages_use_the_same_abi(self):
+        arches = {"amd64", "arm64", "armv6", "armv7", "mips", "mipsle", "mips64", "mips64le"}
+        self.assertEqual(set(build_linux.TARGETS), arches)
+        self.assertEqual(set(build_linux.RUNNERS), arches)
+        for arch in arches:
+            with self.subTest(arch=arch), patch("subprocess.run") as run, \
+                    patch("subprocess.check_output") as info:
+                settings = dict(build_linux.TARGETS[arch], GOOS="linux", CGO_ENABLED="0")
+                info.return_value = "".join(f"\tbuild\t{k}={v}\n" for k, v in settings.items())
+                asset = build_linux.build(arch, Path("dist"), public_key="fixture")
+                self.assertEqual(asset.name, f"viorka-agent-linux-{arch}")
+                build_linux.build(arch, Path("tests"), tests=True)
+                binary, tests = run.call_args_list
+                self.assertIn(str(asset), binary.args[0])
+                self.assertEqual(tests.args[0][:3], ["go", "test", "-c"])
+                env = binary.kwargs["env"]
+                self.assertEqual(env, tests.kwargs["env"])
+                self.assertEqual((env["GOOS"], env["CGO_ENABLED"]), ("linux", "0"))
+                self.assertEqual(env["GOARCH"], "arm" if arch.startswith("armv") else arch)
+                if arch.startswith("armv"):
+                    self.assertEqual(env["GOARM"], f"{arch[-1]},softfloat")
+                if arch.startswith("mips"):
+                    self.assertEqual(env["GOMIPS64" if "64" in arch else "GOMIPS"], "softfloat")
+                flags = binary.args[0][binary.args[0].index("-ldflags") + 1]
+                if arch in ("amd64", "arm64"):
+                    self.assertIn("updater.releasePublicKey=fixture", flags)
+                else:
+                    self.assertEqual(flags, "-s -w")
+
+    def test_reject_wrong_abi_in_actual_build_info(self):
+        with patch("subprocess.run"), patch("subprocess.check_output") as info:
+            info.return_value = "\tbuild\tGOARCH=arm\n\tbuild\tGOARM=7,hardfloat\n"
+            with self.assertRaisesRegex(SystemExit, "GOARM=7,softfloat"):
+                build_linux.build("armv7", Path("dist"))
+
+    def test_probe_smoke_rejects_wrong_platform_and_capabilities(self):
+        version = (0, "viorka-agent 1.0.0 (linux/mipsle)")
+        for results in ([(0, "viorka-agent 1.0.0 (linux/mips)")],
+                        [version, (0, "agent.update.v1")],
+                        [version, (2, ""), (0, "local-uninstall.v1")]):
+            with self.subTest(results=results), patch("subprocess.run") as run:
+                run.side_effect = [subprocess.CompletedProcess([], rc, out) for rc, out in results]
+                with self.assertRaises(SystemExit):
+                    build_linux.smoke("mipsle", Path("agent"), "1.0.0")
 
 
 class ReleaseTests(unittest.TestCase):

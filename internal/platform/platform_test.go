@@ -1,0 +1,51 @@
+package platform
+
+import (
+	"os"
+	"path/filepath"
+	"runtime/debug"
+	"testing"
+)
+
+func TestLinuxReleaseArchitectures(t *testing.T) {
+	for _, tc := range []struct{ arch, key, value, want string }{
+		{"arm", "GOARM", "6,softfloat", "armv6"},
+		{"arm", "GOARM", "7,softfloat", "armv7"},
+		{"mips", "GOMIPS", "softfloat", "mips"},
+		{"mipsle", "GOMIPS", "softfloat", "mipsle"},
+		{"mips64", "GOMIPS64", "softfloat", "mips64"},
+		{"mips64le", "GOMIPS64", "softfloat", "mips64le"},
+		{"arm", "GOARM", "7", ""},
+		{"arm", "GOARM", "5,softfloat", ""},
+		{"mips", "GOMIPS", "hardfloat", ""},
+		{"mips64le", "GOMIPS", "softfloat", ""},
+		{"mipsle", "", "", ""},
+	} {
+		got := buildArch(tc.arch, []debug.BuildSetting{{Key: tc.key, Value: tc.value}})
+		if LinuxAsset(got) != (tc.want != "") || tc.want != "" && got != tc.want {
+			t.Errorf("%+v: got %q", tc, got)
+		}
+	}
+}
+
+func TestDSMRequiresSynologyAndVersionFiles(t *testing.T) {
+	root := t.TempDir()
+	for _, d := range []string{"etc", "etc.defaults"} {
+		if err := os.Mkdir(filepath.Join(root, d), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	touch := func(name string) {
+		if err := os.WriteFile(filepath.Join(root, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	touch("etc/VERSION")
+	if isDSM(root) {
+		t.Fatal("VERSION alone identified DSM")
+	}
+	touch("etc.defaults/synoinfo.conf")
+	if !isDSM(root) {
+		t.Fatal("DSM markers missed")
+	}
+}

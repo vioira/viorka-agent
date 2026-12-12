@@ -78,18 +78,31 @@ func parseNetwork(s string) (map[string][2]uint64, error) {
 
 func parseNetworkCounters(s string, includeLoopback bool) (map[string][2]uint64, error) {
 	result := map[string][2]uint64{}
-	lines := strings.Split(strings.TrimSpace(s), "\n")
-	if len(lines) < 2 || !strings.Contains(lines[0], "Inter-") || !strings.Contains(lines[1], "bytes") {
+	header, rest, _ := strings.Cut(strings.TrimSpace(s), "\n")
+	columns, rows, _ := strings.Cut(rest, "\n")
+	if !strings.Contains(header, "Inter-") || !strings.Contains(columns, "bytes") {
 		return nil, fmt.Errorf("missing network headers")
 	}
-	for _, line := range lines[2:] {
+	for line := range strings.SplitSeq(rows, "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
 		name, rest, ok := strings.Cut(line, ":")
 		name = strings.TrimSpace(name)
-		f := strings.Fields(rest)
-		if !ok || len(f) != 16 || name == "" || len(name) > 64 {
+		// Keep validating all 16 fields, without allocating a slice of strings
+		// for every virtual interface in /proc/net/dev.
+		var received, sent string
+		count := 0
+		for field := range strings.FieldsSeq(rest) {
+			switch count {
+			case 0:
+				received = field
+			case 8:
+				sent = field
+			}
+			count++
+		}
+		if !ok || count != 16 || name == "" || len(name) > 64 {
 			return nil, fmt.Errorf("invalid network counters")
 		}
 		if name == "lo" && !includeLoopback {
@@ -98,8 +111,8 @@ func parseNetworkCounters(s string, includeLoopback bool) (map[string][2]uint64,
 		if _, exists := result[name]; exists {
 			return nil, fmt.Errorf("duplicate interface")
 		}
-		rx, e1 := strconv.ParseUint(f[0], 10, 64)
-		tx, e2 := strconv.ParseUint(f[8], 10, 64)
+		rx, e1 := strconv.ParseUint(received, 10, 64)
+		tx, e2 := strconv.ParseUint(sent, 10, 64)
 		if e1 != nil || e2 != nil {
 			return nil, fmt.Errorf("invalid network bytes")
 		}

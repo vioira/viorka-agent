@@ -25,7 +25,7 @@ TOKEN = "a" * 64
 
 
 class InstallerTests(unittest.TestCase):
-    def run_install(self, failure="", extra=(), arch="x86_64", pinned=False, token_arg=False, retry=False, running=False, retry_failure="", reenroll=False, replacement=False, choice=None, locked_state=False, omit_url=False, retry_omit_url=False, registration=False, token_stdin=False, retry_latest=False, current_probe="", github_proxy="", expected_downloads=None, retry_ca=False):
+    def run_install(self, failure="", extra=(), arch="x86_64", pinned=False, token_arg=False, retry=False, running=False, retry_failure="", reenroll=False, replacement=False, choice=None, locked_state=False, omit_url=False, retry_omit_url=False, registration=False, token_stdin=False, retry_latest=False, current_probe="", github_proxy="", expected_downloads=None, retry_ca=False, asset_arch=None, elf=None, hexdump=False, diagnostic=None):
         with tempfile.TemporaryDirectory(prefix="viorka-install-") as tmp:
             home = pathlib.Path(tmp) / 'home "quote" \\ slash'
             home.mkdir()
@@ -36,6 +36,22 @@ class InstallerTests(unittest.TestCase):
                 path.write_text(contents)
                 path.chmod(0o700)
             executable("uname", f'#!/bin/sh\ncase "$1" in -s) echo Linux;; *) echo {arch};; esac\n')
+            if elf is not None:
+                executable("od", "#!/bin/sh\nexit 1\n")
+                executable("hexdump", "#!/bin/sh\nexit 1\n")
+                executable("hexdump" if hexdump else "od",
+                           "#!/bin/sh\necho " + " ".join(map(str, elf)) + "\n")
+            if failure in ("low_space", "out_of_space", "unreadable_space"):
+                executable("df", """#!/bin/sh
+echo 'Filesystem 1024-blocks Used Available Capacity Mounted'
+space=1000
+if [ "$FAILURE" = out_of_space ] && [ ! -f "$PAYLOAD.started" ]; then
+    space=8192
+    touch "$PAYLOAD.started"
+fi
+if [ "$FAILURE" = unreadable_space ]; then space=unknown; fi
+echo "overlay 65536 60000 $space 95% /"
+""")
             executable("stat", f'''#!{sys.executable}
 import os, sys
 s=os.stat(sys.argv[-1])
@@ -130,7 +146,8 @@ else:
         output.write_text(digest+'\\n')
     else: output.write_bytes(data)
 ''')
-            fixture = fixture.replace(b"$TEST_ARCH", b"arm64" if arch == "aarch64" else b"amd64")
+            asset_arch = asset_arch or ("arm64" if arch == "aarch64" else "amd64")
+            fixture = fixture.replace(b"$TEST_ARCH", asset_arch.encode())
             payload.write_bytes(fixture)
             install = home / ".viorka-agent"
             if failure == "preinstalled":
@@ -224,7 +241,9 @@ else:
                     self.assertNotIn(TOKEN.encode(), path.read_bytes(), f"token persisted in {path.name}")
             code = os.waitstatus_to_exitcode(status)
             calls = (install / "calls").read_text().splitlines() if (install / "calls").exists() else []
-            platform = "linux/arm64" if arch == "aarch64" else "linux/amd64"
+            platform = f"linux/{asset_arch}"
+            if diagnostic:
+                self.assertIn(diagnostic.encode(), output, output.decode())
             current_label = '当前版本（磁盘）  '
             release_progress = '正在查询 GitHub 上的最新正式版'
             download_progress = '下载安装包与 SHA-256 校验文件'
@@ -256,7 +275,7 @@ else:
                 config = json.loads((install / "agent.json").read_text())
                 self.assertEqual(config["state_dir"], str(install.resolve() / "state"))
                 self.assertEqual(config["panel_url"], "https://localhost:8143")
-                self.assertIs(config.get("probe_only", False), "--probe-only" in extra)
+                self.assertIs(config.get("probe_only", False), "--probe-only" in extra or asset_arch not in ("amd64", "arm64"))
                 self.assertEqual(install.stat().st_mode & 0o777, 0o755 if failure == "existing" else 0o700)
                 self.assertEqual((install / "agent.json").stat().st_mode & 0o777, 0o600)
                 self.assertEqual((install / "state").stat().st_mode & 0o777, 0o700)
@@ -264,8 +283,12 @@ else:
                 self.assertNotEqual(code, 0, output.decode())
                 self.assertNotIn('==> 安装完成'.encode(), output)
                 self.assertNotIn("run", calls)
-                if failure not in ("config", "enroll"):
+                if failure not in ("config", "enroll", "out_of_space"):
                     self.assertEqual(calls, [])
+                if failure in ("low_space", "out_of_space", "unreadable_space", "wrong_asset"):
+                    self.assertNotIn("register", calls)
+                    for path in ("viorka-agent", "agent.json", "state"):
+                        self.assertFalse((install / path).exists())
                 if failure in ("no_release", "invalid_release") or (failure == "download" and not pinned):
                     self.assertFalse(install.exists(), "release lookup must not leave an installation directory")
                 if failure == "download":
@@ -443,6 +466,53 @@ else:
                 if config:
                     self.assertEqual((install / "agent.json").read_bytes(), config)
                 self.assertFalse(list(install.glob(".install-*")))
+
+    @staticmethod
+    def mips_elf(bits, endian, flags=0):
+        header = bytearray(40)
+        header[:7] = b"\x7fELF" + bytes((bits // 32, 1 if endian == "little" else 2, 1))
+        header[18:20] = (8).to_bytes(2, endian)
+        if bits == 32:
+            header[36:40] = flags.to_bytes(4, endian)
+        return header
+
+    def test_probe_release_architectures(self):
+        for machine, arch, elf in (
+            ("armv6l", "armv6", None), ("armv7l", "armv7", None), ("armv8l", "armv7", None),
+            ("mips", "mips", self.mips_elf(32, "big", 0x70001007)),
+            ("mips", "mipsle", self.mips_elf(32, "little", 0x70001007)),
+            ("mips64", "mipsle", self.mips_elf(32, "little")),
+            ("mips64", "mips64", self.mips_elf(64, "big")),
+            ("mips64el", "mips64le", self.mips_elf(64, "little")),
+            ("lmips64", "mips64le", self.mips_elf(64, "little")),
+        ):
+            with self.subTest(machine=machine, arch=arch):
+                asset = f"https://github.com/vioira/viorka-agent/releases/download/v0.1.0/viorka-agent-linux-{arch}"
+                self.run_install(arch=machine, asset_arch=arch, elf=elf, hexdump=arch.endswith("le"),
+                                 pinned=True, token_stdin=True, expected_downloads=[asset, asset + ".sha256"])
+        self.run_install(arch="armv6l", asset_arch="armv6", token_stdin=True, pinned=True,
+                         failure="preinstalled", expected_downloads=[])
+
+    def test_ambiguous_architecture_and_wrong_download(self):
+        for machine, elf, reason in (
+            ("arm", None, "ARM"), ("armv5l", None, "ARM"), ("armv7b", None, "ARM"),
+            ("mips", b"bad", "ELF"), ("mips", self.mips_elf(32, "big", 32), "n32"),
+            ("mips", self.mips_elf(32, "little", 32), "n32"),
+            ("mipsel", self.mips_elf(32, "big"), "字节序"),
+            ("mips", self.mips_elf(64, "little"), "位数"),
+        ):
+            with self.subTest(machine=machine, elf=elf):
+                self.run_install(arch=machine, elf=elf, failure="arch", diagnostic=reason,
+                                 token_stdin=True, expected_downloads=[])
+        self.run_install(arch="armv7l", token_stdin=True, extra=("--engine=realm",),
+                         diagnostic="仅支持纯探针", expected_downloads=[])
+        self.run_install(arch="armv6l", asset_arch="armv7", token_stdin=True,
+                         failure="wrong_asset", diagnostic="平台与指定 Release 不符")
+
+    def test_install_space_before_download_and_activation(self):
+        for failure in ("low_space", "unreadable_space", "out_of_space"):
+            self.run_install(failure=failure, pinned=True, token_stdin=True, diagnostic="空间",
+                             expected_downloads=None if failure == "out_of_space" else [])
 
     def test_update_without_url_or_token(self):
         self.run_install(token_arg=True, retry=True, retry_omit_url=True)

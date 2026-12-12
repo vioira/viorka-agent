@@ -8,11 +8,12 @@ agent_dir=/root/.viorka-agent
 [ ! -e "$agent_dir" ]
 mkdir -p "$agent_dir/state"
 chmod 700 /root "$agent_dir" "$agent_dir/state"
-config='{}'
+config='{"probe_only":true}'
 procd=0
 if [ "$(cat /proc/1/comm)" = procd ]; then
     procd=1
-    config='{"probe_only":true}'
+else
+    case "$(uname -m)" in x86_64|amd64|arm64|aarch64) config='{}' ;; esac
 fi
 printf '%s\n' "$config" > "$agent_dir/agent.json"
 printf 'preserved identity\n' > "$agent_dir/state/identity.json"
@@ -22,10 +23,24 @@ set -eu
 case "$1" in
 version)
     if [ "${2:-}" = --openrc-syslog ]; then echo openrc.syslog.v1; exit 0; fi
-    case "$(uname -m)" in x86_64) arch=amd64;; *) arch=arm64;; esac
+    case "$(uname -m)" in
+        x86_64|amd64) arch=amd64 ;;
+        aarch64|arm64) arch=arm64 ;;
+        armv6l) arch=armv6 ;;
+        armv7l|armv8l) arch=armv7 ;;
+        *mips*)
+            header=$(od -An -t u1 -N 6 /proc/$$/exe 2>/dev/null || hexdump -n 6 -e '1/1 "%u "' /proc/$$/exe)
+            set -- $header
+            case "$5:$6" in
+                1:1) arch=mipsle ;; 1:2) arch=mips ;;
+                2:1) arch=mips64le ;; 2:2) arch=mips64 ;;
+                *) exit 1 ;;
+            esac ;;
+        *) exit 1 ;;
+    esac
     echo "viorka-agent 0.1.0-test (linux/$arch)" ;;
 config-check)
-    if [ "$(cat /proc/1/comm)" = procd ]; then
+    if [ "$(cat /proc/1/comm)" = procd ] || grep -q '"probe_only":true' "$3"; then
         [ "$4" = --require-probe-only ] && grep -q '"probe_only":true' "$3" || exit 1
     fi ;;
 run)

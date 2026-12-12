@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"net"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -96,10 +95,24 @@ func (t *TelemetryNetwork) Sample(ctx context.Context, at time.Time) (result Net
 	if len(interfaces) > 4096 {
 		return result, fmt.Errorf("interface enumeration limit exceeded")
 	}
+	// Split the exact Panel selection once, not for each device and counter.
+	var selected map[string]bool
+	if t.selected != "" {
+		selected = make(map[string]bool)
+		for name := range strings.SplitSeq(t.selected, ",") {
+			selected[name] = true
+		}
+	}
+	includes := func(name string) bool {
+		if selected != nil {
+			return selected[name]
+		}
+		return t.filter.Includes(name)
+	}
 	indices := map[string]int{}
 	seen := map[int]bool{}
 	for _, i := range interfaces {
-		if !t.includes(i.Name) {
+		if !includes(i.Name) {
 			continue
 		}
 		if i.Index <= 0 || uint64(i.Index) > math.MaxUint32 || indices[i.Name] != 0 || seen[i.Index] {
@@ -111,23 +124,23 @@ func (t *TelemetryNetwork) Sample(ctx context.Context, at time.Time) (result Net
 			return result, fmt.Errorf("selected interface counters missing")
 		}
 	}
-	if t.selected != "" {
-		for _, name := range strings.Split(t.selected, ",") {
-			if indices[name] == 0 {
-				return result, fmt.Errorf("configured interface %s missing", name)
-			}
+	for name := range selected {
+		if indices[name] == 0 {
+			return result, fmt.Errorf("configured interface %s missing", name)
 		}
 	}
 	names := []string{}
 	for name := range counters {
-		if t.includes(name) {
-			names = append(names, name)
+		if includes(name) {
+			if len(names) == 64 {
+				return result, fmt.Errorf("selected interface limit exceeded")
+			}
+			// A retained name must not pin the whole /proc/net/dev read in the
+			// baseline, traffic ledger or a queued telemetry sample.
+			names = append(names, strings.Clone(name))
 		}
 	}
 	sort.Strings(names)
-	if len(names) > 64 {
-		return result, fmt.Errorf("selected interface limit exceeded")
-	}
 	elapsed := at.Sub(t.previous).Seconds()
 	valid := !t.previous.IsZero() && elapsed > 0 && elapsed <= 600
 	next := map[string]interfaceBaseline{}
@@ -167,11 +180,4 @@ func (t *TelemetryNetwork) Sample(ctx context.Context, at time.Time) (result Net
 	t.previous = at
 	t.boot = boot
 	return result, nil
-}
-
-func (t *TelemetryNetwork) includes(name string) bool {
-	if t.selected != "" {
-		return slices.Contains(strings.Split(t.selected, ","), name)
-	}
-	return t.filter.Includes(name)
 }

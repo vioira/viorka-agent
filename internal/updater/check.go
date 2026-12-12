@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/vioira/viorka-agent/internal/network"
+	"github.com/vioira/viorka-agent/internal/platform"
 )
 
 const releasesURL = "https://api.github.com/repos/vioira/viorka-agent/releases"
@@ -53,7 +54,7 @@ func check(ctx context.Context, client *http.Client, current, goos, arch string,
 	if err != nil {
 		return r, err
 	}
-	if goos != "linux" || (arch != "amd64" && arch != "arm64") {
+	if goos != "linux" || !platform.LinuxAsset(arch) {
 		r.Status = "unsupported-platform"
 		return r, nil
 	}

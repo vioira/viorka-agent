@@ -23,6 +23,7 @@ import (
 
 	"github.com/vioira/viorka-agent/internal/config"
 	"github.com/vioira/viorka-agent/internal/network"
+	"github.com/vioira/viorka-agent/internal/platform"
 	"github.com/vioira/viorka-agent/internal/state"
 	agentversion "github.com/vioira/viorka-agent/internal/version"
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
@@ -111,7 +112,7 @@ func adoptServiceLock() bool {
 func DirectService() bool { return directService }
 
 func Managed() bool {
-	if runtime.GOOS != "linux" || (runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64") || os.Geteuid() != 0 || !SignedBuild() {
+	if runtime.GOOS != "linux" || os.Geteuid() != 0 || !SignedBuild() || platform.ProbeOnly() {
 		return false
 	}
 	if os.Getenv("VIORKA_SUPERVISED") != "1" {

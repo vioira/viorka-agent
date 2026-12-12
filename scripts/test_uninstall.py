@@ -53,7 +53,7 @@ exit 0
                 path.write_text('#!/bin/sh\n' + text)
                 path.chmod(0o700)
 
-            executable('uname', 'echo Linux\n')
+            executable('uname', 'case "$1" in -s) echo Linux;; -m) echo x86_64;; esac')
             executable('id', 'if [ "$FAILURE" = nonroot ]; then echo 1000; else echo 0; fi\n')
             executable('stat', f'''exec '{sys.executable}' -c 'import os,sys; s=os.stat(sys.argv[-1]); print(0 if sys.argv[2]=="%u" else format(s.st_mode & 0o777,"o"))' "$@"\n''')
             executable('timeout', '[ "$1" != -k ] || shift 2\nshift\nexec "$@"\n')

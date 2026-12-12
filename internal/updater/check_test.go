@@ -48,6 +48,28 @@ func TestVersions(t *testing.T) {
 		t.Fatal("build metadata changes precedence")
 	}
 }
+func TestProbeUpdateCheckRequiresMatchingAsset(t *testing.T) {
+	data, err := json.Marshal([]release{fixture("v1.0.0")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, arch := range []string{"armv6", "armv7", "mips", "mipsle", "mips64", "mips64le"} {
+		t.Run(arch, func(t *testing.T) {
+			body := strings.ReplaceAll(string(data), "linux-amd64", "linux-"+arch)
+			for _, tc := range []struct{ body, status string }{
+				{body, "update-available"},
+				{string(data), "asset-missing"},
+				{strings.ReplaceAll(body, ".sha256", ".sig"), "checksum-missing"},
+			} {
+				got, err := check(t.Context(), jsonClient(tc.body), "0.1.0", "linux", arch, false)
+				if err != nil || got.Status != tc.status || got.Platform != "linux/"+arch || (got.Upgrade != "") != (tc.status == "update-available") {
+					t.Fatalf("%+v %v", got, err)
+				}
+			}
+		})
+	}
+}
+
 func TestSelection(t *testing.T) {
 	for _, tc := range []struct {
 		name, current, os, arch, status, candidate string

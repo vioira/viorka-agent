@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-func fixtureMetrics(t *testing.T) (*Metrics, func(string, string)) {
+func fixtureMetrics(t testing.TB) (*Metrics, func(string, string)) {
 	t.Helper()
 	root := t.TempDir()
 	if err := os.Mkdir(filepath.Join(root, "net"), 0700); err != nil {

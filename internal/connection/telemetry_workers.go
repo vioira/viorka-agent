@@ -95,6 +95,9 @@ func newTelemetrySources(cfg config.Local, store *state.Store, id state.Identity
 	if ledger == nil {
 		return telemetrySources{}, fmt.Errorf("open traffic ledger: %w", ledgerErr)
 	}
+	if cfg.ProbeOnly {
+		ledger.EnableProbeCheckpoints()
+	}
 	fast.SetTrafficLedger(ledger)
 	var engines *managed.Managed
 	if !cfg.ProbeOnly {

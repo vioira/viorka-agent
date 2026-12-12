@@ -69,7 +69,7 @@ func (l *TrafficLedger) observeDaily(next *TrafficSnapshot, previous *TrafficSna
 	rx, tx, quality := trafficDelta(previous, next.BootID, next.FilterRevision, next.Interfaces)
 	var records []*v1.TelemetryDailyTraffic
 	if previous != nil {
-		records = cloneDaily(previous.Daily)
+		records = previous.Daily
 	}
 	// Reports can precede a checkpoint. After restart a later observation must
 	// not reuse a previously reported revision for different totals.
@@ -91,6 +91,11 @@ func (l *TrafficLedger) observeDaily(next *TrafficSnapshot, previous *TrafficSna
 		next.Daily = records
 		return nil
 	}
+	// Observations only advance the open day. Share immutable closed records;
+	// receipts, persistence and exported snapshots still get private copies.
+	records = slices.Clone(records)
+	open := *records[len(records)-1]
+	records[len(records)-1] = &open
 	crossed := !at.Before(records[len(records)-1].DayEnd)
 	if crossed {
 		quality |= v1.DailyTrafficBoundaryEstimated

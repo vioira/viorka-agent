@@ -224,12 +224,7 @@ def main():
     path.write_text(updated)
     heading("发布前检查")
     print(style("  详细日志仅在失败时展示。", "muted"), flush=True)
-    run_stage("[1/3] 完整验证", "sh", "scripts/validate.sh", progress=True)
-    with tempfile.TemporaryDirectory(prefix="viorka-release-") as directory:
-        for step, arch in enumerate(("amd64", "arm64"), start=2):
-            env = dict(os.environ, CGO_ENABLED="0", GOOS="linux", GOARCH=arch)
-            run_stage(f"[{step}/3] Linux {arch} 构建", "go", "build", "-trimpath",
-                      "-o", str(Path(directory) / arch), "./cmd/viorka-agent", env=env)
+    run_stage("完整验证与 Linux 全架构构建", "sh", "scripts/validate.sh", progress=True)
     print(style("\n  ✓ 全部检查通过", "success") +
           style("，尚未提交、打标签或推送。", "muted"), flush=True)
     if updated != original:
@@ -243,7 +238,7 @@ def main():
                               "warning" if prerelease else "success"))
     print(f"  目标  {style(remote + '/' + branch)}")
     print(f"  标签  {version_label(version)}")
-    print(style("  推送后由 GitHub Actions 构建 Linux amd64/arm64 二进制并自动公开发布 Release。", "muted"))
+    print(style("  推送后由 GitHub Actions 构建并签名 Linux 全架构产物，自动公开发布 Release。", "muted"))
     print("\n  待推送提交：")
     commits = git('--no-pager', 'log', '--format=%h %s',
                   f'{remote_ref}..HEAD' if remote_ref else 'HEAD')

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/vioira/viorka-agent/internal/config"
+	"github.com/vioira/viorka-agent/internal/platform"
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
@@ -87,7 +88,7 @@ func (m *Managed) WithSessionLimits(limits *config.EngineSessionLimits) *Managed
 	return m
 }
 func Supported() bool {
-	if goruntime.GOOS != "linux" || os.Geteuid() != 0 || (goruntime.GOARCH != "amd64" && goruntime.GOARCH != "arm64") {
+	if goruntime.GOOS != "linux" || os.Geteuid() != 0 || platform.ProbeOnly() {
 		return false
 	}
 	return serviceManager("/") != ""

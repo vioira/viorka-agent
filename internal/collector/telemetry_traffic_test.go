@@ -3,10 +3,12 @@ package collector
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +16,50 @@ import (
 	"github.com/vioira/viorka-agent/internal/state"
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
+
+func BenchmarkProbeFastSelectedInterface(b *testing.B) {
+	m, write := fixtureMetrics(b)
+	if err := os.MkdirAll(filepath.Join(m.root, "sys/kernel/random"), 0700); err != nil {
+		b.Fatal(err)
+	}
+	write("sys/kernel/random/boot_id", "11111111-1111-4111-8111-111111111111")
+	write("net/sockstat", "TCP: inuse 2 orphan 0 tw 99\nUDP: inuse 3 mem 0\n")
+	write("net/sockstat6", "TCP6: inuse 4\nUDP6: inuse 5\n")
+	write("meminfo", "MemTotal: 65536 kB\nMemAvailable: 32768 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n"+strings.Repeat("Other: 5 kB\n", 48))
+	raw := netFixture(100, 200)
+	interfaces := []net.Interface{{Name: "lo", Index: 1}, {Name: "eth0", Index: 2}}
+	for i := range 30 {
+		name := fmt.Sprintf("veth%d", i)
+		raw += fmt.Sprintf(" %s: 1 0 0 0 0 0 0 0 2 0 0 0 0 0 0 0\n", name)
+		interfaces = append(interfaces, net.Interface{Name: name, Index: i + 3})
+	}
+	write("net/dev", raw)
+	sampler, err := NewTelemetryFast(config.NetworkFilter{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	sampler.source, sampler.network.source = m, m
+	sampler.network.interfaces = func() ([]net.Interface, error) { return interfaces, nil }
+	ledger, err := state.NewTrafficLedger("https://panel.test", "node")
+	if err != nil {
+		b.Fatal(err)
+	}
+	sampler.SetTrafficLedger(ledger)
+	settings := v1.DefaultTrafficSettings()
+	settings.Interfaces, settings.Timezone = "eth0", "Asia/Shanghai"
+	if err := sampler.ApplyTraffic(settings); err != nil {
+		b.Fatal(err)
+	}
+	at := time.Date(2026, 11, 2, 0, 0, 0, 0, time.UTC)
+	b.ReportAllocs()
+	for b.Loop() {
+		at = at.Add(time.Second)
+		f, _, err := sampler.Sample(b.Context(), at)
+		if err != nil || f.Traffic == nil || f.Traffic.RXBytes == nil || len(f.Interfaces) != 1 {
+			b.Fatal(f, err)
+		}
+	}
+}
 
 func TestFastTrafficPersistentRecoveryAndCorruption(t *testing.T) {
 	m, write := fixtureMetrics(t)

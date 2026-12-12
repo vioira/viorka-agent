@@ -10,10 +10,67 @@ import (
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestTelemetrySourcesCheckpointCadenceAndShutdown(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		probe    bool
+		interval uint64
+	}{
+		{"ordinary", false, 1},
+		{"probe", true, 5},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			store, err := state.Open(filepath.Join(t.TempDir(), "state"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			id := state.Identity{PanelURL: "https://panel.test", NodeID: "node"}
+			off := func() bool { return false }
+			s, err := newTelemetrySources(config.Local{ProbeOnly: tt.probe}, store, id, nil, off, off, off, off, off, collector.NewPublicIPs(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkDisk := func(want uint64) {
+				t.Helper()
+				l, err := state.OpenTrafficLedger(store, id.PanelURL, id.NodeID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				disk, ok := l.Snapshot()
+				if !ok || disk.RX != want {
+					t.Fatalf("want durable RX %d, got %d (present %t)", want, disk.RX, ok)
+				}
+			}
+			start := time.Now().UTC().Truncate(24 * time.Hour).Add(-time.Hour)
+			ctx := t.Context()
+			for minute := uint64(0); minute <= 6; minute++ {
+				at := start.Add(time.Duration(minute) * time.Minute)
+				counters := []state.TrafficInterface{{Name: "eth0", Ifindex: 2, RX: minute}}
+				if _, err = s.dailyLedger.Observe(at, "11111111-1111-4111-8111-111111111111", strings.Repeat("a", 64), counters); err != nil {
+					t.Fatal(err)
+				}
+				if err = s.save(ctx, at, false); err != nil {
+					t.Fatal(err)
+				}
+				checkDisk(minute - minute%tt.interval)
+			}
+			workers := startTelemetryWorkers(ctx, s)
+			stop, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			if err = workers.stop(stop); err != nil {
+				t.Fatal(err)
+			}
+			checkDisk(6)
+		})
+	}
+}
 
 func receiveWork(t *testing.T, w *telemetryWorkers) telemetryWorkResult {
 	t.Helper()
