@@ -15,12 +15,7 @@ jobs:
       - name: Format check
         run: test -z "$(gofmt -l $(find . -name '*.go' -type f))"
       - name: Installer checks
-        run: |
-          sh -n install.sh
-          python3 scripts/test_install.py
-          python3 scripts/test_services.py
-          python3 scripts/test_uninstall.py
-          python3 scripts/test_release.py
+        run: scripts/check_installer.sh
       - name: Test
         run: go test -race ./...
       - name: Vet
