@@ -48,6 +48,57 @@
       "type": "object"
     }
   },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "node.metrics.v3"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "message_id": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
+          },
+          "correlation_id": false
+        },
+        "not": {
+          "required": [
+            "revision"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "node.metrics.receipt"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "message_id": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
+          },
+          "correlation_id": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
+          }
+        },
+        "not": {
+          "required": [
+            "revision"
+          ]
+        },
+        "required": [
+          "correlation_id"
+        ]
+      }
+    }
+  ],
   "$defs": {
     "Hello": {
       "type": "object",

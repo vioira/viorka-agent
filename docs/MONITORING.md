@@ -35,7 +35,7 @@ Agent 仅实现 **Telemetry v3**（`node.telemetry.v3`），已移除旧版 v1/v
 
 - **普通模式**。无实时订阅时 `fast` 按 `C` 采集，`full` 与上报按 `R` 执行，允许 `C > R`。修改 `R` 保留 `fast` 相位，逾期后按当前时钟继续。
 - **实时 WSS 模式（有实时订阅）**：Panel 通过 `node.metrics.demand` 下发绑定 `session_generation` 与单调 `demand_revision` 的启用指令，Agent 启动固定 90 秒单调时钟租约（不持久化，断线即失效）。等待在途发送结束后切换为 `W` 周期采集并经管理 WSS 分帧上报，回传 `node.metrics.demand_result`；此时 `C` 仅保存、待退出实时后生效，`full` 仍保持 `R`。
-- **WSS 单连接**。`node.telemetry.ready` 必须确认 `websocket_only`。普通与实时上报均沿用管理连接的单 writer，每帧最多 64 KiB，并逐帧匹配 `node.metrics.receipt`。断线时继续有界采样，重连后补传。用户计量独立分页，按接收顺序发送并等待确认。升级时先部署支持该握手的 Panel。
+- **WSS 单连接**。`node.telemetry.ready` 必须确认 `websocket_only`。普通与实时上报均沿用管理连接的单 writer，每帧最多 64 KiB，并逐帧匹配 `node.metrics.receipt`。断线时继续有界采样，重连后补传。用户计量独立分页，按接收顺序发送并等待确认。每次提交生成新的 message_id 并用作 batch_id。回执须使用独立 ID，correlation_id 和 batch_id 均须匹配待确认请求。收到 overloaded 或 rate_limited 时保留未确认样本和日账并退避，管理连接继续处理心跳和任务。
 
 ## 4. 内存补传缓冲与失败退避
 

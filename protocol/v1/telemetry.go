@@ -59,6 +59,8 @@ func (d TelemetryDemand) Validate(generation string) error {
 	}
 	return nil
 }
+func ValidTelemetryID(id string) bool { return telemetryID.MatchString(id) }
+
 func (r TelemetryReceipt) Validate(total uint64) error {
 	if !telemetryID.MatchString(r.BatchID) || total > 310 || r.AcceptedCount > total || r.DuplicateCount > total-r.AcceptedCount {
 		return errors.New("invalid telemetry receipt counts")
@@ -66,7 +68,7 @@ func (r TelemetryReceipt) Validate(total uint64) error {
 	if r.State == "accepted" && r.ErrorCode == "" && r.AcceptedCount+r.DuplicateCount == total {
 		return nil
 	}
-	if r.State == "rejected" && r.AcceptedCount == 0 && r.DuplicateCount == 0 {
+	if r.State == "rejected" && len(r.DailyTrafficAcks) == 0 && r.AcceptedCount == 0 && r.DuplicateCount == 0 {
 		switch r.ErrorCode {
 		case "invalid_batch", "overloaded", "rate_limited", "session_expired", "session_invalid", "identity_revoked", "node_disabled", "unsupported_protocol", "stale_session", "stale_demand", "lease_expired":
 			return nil

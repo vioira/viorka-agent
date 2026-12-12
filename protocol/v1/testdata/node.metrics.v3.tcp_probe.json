@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "message_id": "example-1",
+  "message_id": "batch-1",
   "node_id": "node-demo",
   "type": "node.metrics.v3",
   "sent_at": "2026-11-02T00:00:00Z",

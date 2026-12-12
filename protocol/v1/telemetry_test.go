@@ -154,3 +154,27 @@ func TestTelemetryEnvelopeBoundsRemainStrict(t *testing.T) {
 		t.Fatal("unknown field")
 	}
 }
+
+func TestMetricsSubmissionAndReceiptIdentity(t *testing.T) {
+	for _, name := range []string{"v3", "daily", "v3.slow_uptime", "v3.tcp_probe", "receipt"} {
+		data, err := os.ReadFile("testdata/node.metrics." + name + ".json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var e Envelope
+		if err = Decode(data, &e); err != nil || !ValidTelemetryID(e.MessageID) {
+			t.Fatalf("%s: invalid envelope %v", name, err)
+		}
+		if name == "receipt" {
+			var receipt TelemetryReceipt
+			if Decode(e.Payload, &receipt) != nil || receipt.Validate(2) != nil || e.CorrelationID != receipt.BatchID || e.MessageID == receipt.BatchID {
+				t.Fatal("unmatched example")
+			}
+		} else {
+			var batch TelemetryBatch
+			if Decode(e.Payload, &batch) != nil || batch.BatchID != e.MessageID || e.CorrelationID != "" {
+				t.Fatalf("%s: unmatched submission", name)
+			}
+		}
+	}
+}

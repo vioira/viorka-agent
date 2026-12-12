@@ -131,6 +131,9 @@ func TestTelemetryWSSRealSocketReceiptAndControl(t *testing.T) {
 	if !port.receipt(receipt) {
 		t.Fatal("receipt not matched")
 	}
+	if port.receipt(receipt) {
+		t.Fatal("duplicate matched")
+	}
 	if err = waitDelivery(t, result); err != nil {
 		t.Fatal(err)
 	}
@@ -178,6 +181,8 @@ func TestTelemetryWSSPortGenerationAndLateReceipt(t *testing.T) {
 }
 func TestTelemetryWSSMalformedAndRejectedReceipt(t *testing.T) {
 	for _, tc := range []struct{ body, code string }{
+		{`{"batch_id":"other","state":"accepted","accepted_count":1,"duplicate_count":0}`, "invalid_response"},
+		{`{"batch_id":"batch","state":"rejected","accepted_count":0,"duplicate_count":0,"error_code":"overloaded"}`, "overloaded"},
 		{`{"batch_id":"batch","state":"accepted","accepted_count":2,"duplicate_count":0}`, "invalid_response"},
 		{`{"batch_id":"batch","state":"rejected","accepted_count":0,"duplicate_count":0,"error_code":"rate_limited"}`, "rate_limited"},
 	} {
@@ -190,7 +195,7 @@ func TestTelemetryWSSMalformedAndRejectedReceipt(t *testing.T) {
 		if err := port.write(request, func(context.Context, []byte) error { return nil }); err != nil {
 			t.Fatal(err)
 		}
-		e := v1.Envelope{Type: "node.metrics.receipt", CorrelationID: "batch", Payload: json.RawMessage(tc.body)}
+		e := v1.Envelope{Type: "node.metrics.receipt", MessageID: "reply", CorrelationID: "batch", Payload: json.RawMessage(tc.body)}
 		if !port.receipt(e) {
 			t.Fatal("matched invalid receipt ignored")
 		}

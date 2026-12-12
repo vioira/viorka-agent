@@ -55,7 +55,7 @@ func (b *telemetryWSS) delivery() telemetryFrameDelivery {
 	return p.deliver
 }
 func (p *telemetryWSSPort) deliver(ctx context.Context, raw []byte, id string, count uint64, daily []*v1.TelemetryDailyTraffic) error {
-	if len(raw) == 0 || len(raw) > v1.TelemetryMaxFrameBytes || id == "" || count == 0 || count > 310 {
+	if len(raw) == 0 || len(raw) > v1.TelemetryMaxFrameBytes || !v1.ValidTelemetryID(id) || count == 0 || count > 310 {
 		return &telemetryUploadError{Code: "invalid_batch"}
 	}
 	request := &telemetryFrameRequest{ctx: ctx, raw: raw, id: id, count: count, daily: daily, result: make(chan error, 1)}
@@ -131,7 +131,7 @@ func (p *telemetryWSSPort) receipt(e v1.Envelope) bool {
 	}
 	var receipt v1.TelemetryReceipt
 	var err error
-	if e.Type != "node.metrics.receipt" || e.Revision != nil || v1.ValidateTelemetryJSON(e.Payload, "TelemetryReceipt", false) != nil || v1.DecodeTelemetry(e.Payload, &receipt, false) != nil || receipt.Validate(pending.count) != nil || receipt.BatchID != pending.id {
+	if !v1.ValidTelemetryID(e.MessageID) || e.MessageID == pending.id || e.Type != "node.metrics.receipt" || e.Revision != nil || v1.ValidateTelemetryJSON(e.Payload, "TelemetryReceipt", false) != nil || v1.DecodeTelemetry(e.Payload, &receipt, false) != nil || receipt.Validate(pending.count) != nil || receipt.BatchID != pending.id {
 		err = &telemetryUploadError{Code: "invalid_response"}
 	} else if receipt.State == "rejected" {
 		err = &telemetryUploadError{Code: receipt.ErrorCode}

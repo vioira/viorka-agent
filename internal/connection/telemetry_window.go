@@ -344,7 +344,7 @@ type telemetryWireBatch struct {
 }
 
 func encodeTelemetryWindow(samples []telemetrySample, node, run, id string, daily ...*v1.TelemetryDailyTraffic) ([]byte, error) {
-	if len(node) > 128 || len(run) > 128 || len(id) > 128 {
+	if len(node) > 128 || len(run) > 128 || !v1.ValidTelemetryID(id) {
 		return nil, fmt.Errorf("telemetry identity exceeds bound")
 	}
 	b := telemetryWireBatch{NodeID: node, RunID: run, BatchID: id, Fast: []json.RawMessage{}, Full: []json.RawMessage{}, PublicIP: []json.RawMessage{}, Daily: daily}
