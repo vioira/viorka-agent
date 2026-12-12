@@ -1,7 +1,7 @@
 name: viorka-agent-ci
 on:
   push:
-    branches: [main]
+    branches: [main, codex/viorka-handoff-20261212]
   pull_request:
 jobs:
   agent:
