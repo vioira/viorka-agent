@@ -19,7 +19,11 @@
 
 ## 快速安装、更新与卸载
 
-在 Panel 添加节点后，选择目标操作系统并复制安装命令。FreeBSD、macOS 和 Windows 的安装、升级、日志和卸载见[原生纯探针](packaging/README.md#原生纯探针)。以下示例适用于 Linux，令牌通过标准输入传入。
+在 Panel 添加节点、批量注册或换钥重注册时，直接复制安装命令，无需选择操作系统。批量注册可在有效期和剩余配额内，把同一行命令粘贴到多台不同系统的新节点。命令含注册令牌，可能留在剪贴板和终端历史中，请勿分享。
+
+Linux、FreeBSD、macOS 使用 root 的 `sh`、`bash` 或 `zsh`，Windows 使用管理员权限的 64 位 Windows PowerShell 5.1 或 PowerShell 7。脚本自动识别系统和架构，可在「高级选项」选择「仅运行探针」或设置 GitHub 下载代理。详见 [Panel 通用命令](packaging/README.md#panel-通用命令)和[原生纯探针](packaging/README.md#原生纯探针)。
+
+以下是 Linux 手动安装示例，令牌通过标准输入传入。
 
 ```sh
 (installer=$(mktemp) && trap 'rm -f "$installer"' 0 && curl -fsSL --proto '=https' --proto-redir '=https' 'https://raw.githubusercontent.com/vioira/viorka-agent/main/install.sh' > "$installer" && printf '%s\n' '面板生成的一次性令牌' | sh "$installer" install --url='https://panel.example.com' --token-stdin)
@@ -31,7 +35,7 @@
 
 ### 一键更新 Agent
 
-已注册的后台节点以 root 身份执行（`HOME=/root`）。安装器会更新到最新正式版，复用现有配置和身份，并重启 Agent 服务。
+已注册的 Linux 后台节点以 root 身份执行（`HOME=/root`）。安装器会更新到最新正式版，复用现有配置和身份，并重启 Agent 服务。
 
 ```sh
 (installer=$(mktemp) && trap 'rm -f "$installer"' 0 && curl -fsSL --proto '=https' --proto-redir '=https' 'https://raw.githubusercontent.com/vioira/viorka-agent/main/install.sh' > "$installer" && sh "$installer" install)
@@ -41,10 +45,12 @@
 
 ### 一键卸载
 
-停止并移除自管 Agent 服务与二进制，保留配置、身份和代理引擎。
+管理员在 Panel「节点详情 → 设置 → Agent 与运行」复制通用卸载命令，在目标节点执行。命令无需令牌，只移除受管 Agent 服务和程序，保留配置、身份、账本和正在运行的代理服务。
+
+Linux 后台安装也可手动执行以下命令，需确保 GitHub `main` 上的脚本已支持 `--agent-only`。
 
 ```sh
-curl -fsSL --proto '=https' --proto-redir '=https' 'https://raw.githubusercontent.com/vioira/viorka-agent/main/install.sh' | sh -s -- uninstall
+curl -fsSL --proto '=https' --proto-redir '=https' 'https://raw.githubusercontent.com/vioira/viorka-agent/main/install.sh' | sh -s -- uninstall --agent-only
 ```
 
 完整安装参数、后台进程管理、日志查看、私有 CA、自更新和故障恢复见 [安装与发布说明](packaging/README.md)。
@@ -90,6 +96,7 @@ viorka-agent/
 ├── scripts/             # 本地校验、协议生成、回归测试、测试节点与交互式发布脚本
 ├── examples/            # 本地配置示例
 ├── install.sh           # POSIX sh 安装/服务/卸载入口脚本
+├── install.ps1          # Windows PowerShell 安装/卸载入口脚本
 └── docs/                # 架构、配置、注册、监控、引擎、安全与开发文档
 ```
 

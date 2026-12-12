@@ -269,6 +269,7 @@ else:
                 self.assertIn(b'Ctrl+C', output)
                 proxy_arg = f" --github-proxy='{github_proxy.rstrip('/')}'" if github_proxy else ""
                 self.assertIn(f"| sh -s -- install{proxy_arg} --foreground".encode(), output)
+                self.assertIn(b"| sh -s -- uninstall --agent-only --foreground", output)
                 self.assertIn(b'"$HOME/.viorka-agent/viorka-agent" run --config "$HOME/.viorka-agent/agent.json"', output)
                 self.assertNotIn(b'--token=', output)
                 self.assertNotIn(b'systemctl', output)

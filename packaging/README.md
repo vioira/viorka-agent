@@ -18,9 +18,28 @@ ARM32 和 MIPS 会自动开启纯探针，包括前台安装。ARMv5、大端 AR
 
 正式版本自动发布后，Panel 安装脚本可通过 GitHub `releases/latest` 发现它。含预发布标识的标签会自动公开发布为 prerelease，不替换 Latest，安装时需指定 `--version=实际标签`。工作流已配置不代表已有版本发布；需推送包含此工作流的 `v*` 标签并完成真实发布验收。标签必须与代码版本一致；已有草稿不会因修改工作流自动发布。
 
+## Panel 通用命令
+
+在 Panel 添加节点、批量注册或换钥重注册时，复制完整的一行安装命令到目标节点。无需选择操作系统，命令在本机选择入口脚本，由脚本检测系统和 CPU 架构。
+
+| 目标节点 | 执行终端 | 入口脚本 |
+| --- | --- | --- |
+| Linux、FreeBSD、macOS | root 的 `sh`、`bash` 或 `zsh`，Linux 后台安装要求 `HOME=/root` | `install.sh` |
+| Windows | 管理员权限的 64 位 Windows PowerShell 5.1 或 PowerShell 7 | `install.ps1` |
+
+若当前终端是 `cmd.exe`、`fish` 或 `csh`，请先进入表中的终端。安装默认使用「自动适配」，FreeBSD、macOS、Windows 以及 Linux 的 ARM32、MIPS、DSM 和 procd 环境只运行探针。支持托管引擎的 Linux 节点新装时也可在「高级选项 → 运行模式」选择「仅运行探针」。已有配置不会自动改写。
+
+通用命令须整行执行。需要指定私有 CA、固定版本或在 Linux 上以前台模式运行时，请按下文手动调用对应脚本，不要把参数拼接在通用命令末尾。
+
+单节点命令只绑定预建节点。批量命令可在令牌有效且有剩余配额时跨系统复用，每台新节点独立注册。换钥命令只用于指定的原节点。令牌通过标准输入传给安装器，但整行命令可能留在剪贴板和终端历史中，请勿分享。
+
+管理员在「节点详情 → 设置 → Agent 与运行」复制卸载命令，在目标节点执行。命令无需令牌，在 Unix 上调用 `sh install.sh uninstall --agent-only`，在 Windows 上调用 `.\install.ps1 uninstall`。只移除受管 Agent 服务和程序，保留配置、身份、账本和已有代理服务，不删除 Panel 节点。Linux 前台安装请按下文的手动卸载步骤操作。
+
+通用命令通过 HTTPS 从 `raw.githubusercontent.com/vioira/viorka-agent/main/` 下载对应脚本。安装和卸载均可在「高级选项」选择可信的 GitHub 下载代理。入口脚本及安装时所需的发行程序和校验文件都会经该代理下载，Agent 仍直连 Panel。二进制的 SHA-256 校验不覆盖入口脚本。使用前请确认 `main` 已包含配套脚本（包括 `--agent-only` 支持），安装所需的正式 Release 资产已发布。也可从审核过的提交或标签下载脚本，按下文手动执行。
+
 ## 原生纯探针
 
-在 Panel 的安装弹层选择节点操作系统。运行命令前确认所选 Release 已包含下列文件。三个平台均只提供 amd64 和 arm64，均可注册、维持管理 WSS、上报 Telemetry v3、进行 TCP 和 ICMP 探测并保存流量账本。只读 `update-check` 可检查版本。升级使用本地安装脚本，不接受引擎操作、远程更新或通用命令。
+运行命令前确认所选 Release 已包含下列文件。三个平台均只提供 amd64 和 arm64，均可注册、维持管理 WSS、上报 Telemetry v3、进行 TCP 和 ICMP 探测并保存流量账本。只读 `update-check` 可检查版本。升级使用本地安装脚本，不接受引擎操作、远程更新或通用命令。
 
 | 系统 | 发行文件，ARCH 取 amd64 或 arm64 | 开机启动 | 安装目录 |
 | --- | --- | --- | --- |
@@ -95,7 +114,7 @@ Windows 安装器先在私有安装记录中保存事件日志源的归属标识
 
 ## Linux 安装
 
-仓库根目录 `install.sh` 提供 POSIX sh 安装入口，Panel 注册弹框生成一行命令：
+仓库根目录的 `install.sh` 提供 POSIX sh 安装入口。以下是手动安装示例。
 
 ```sh
 (installer=$(mktemp) && trap 'rm -f "$installer"' 0 && curl -fsSL --proto '=https' --proto-redir '=https' 'https://raw.githubusercontent.com/vioira/viorka-agent/main/install.sh' > "$installer" && printf '%s\n' '面板生成的一次性令牌' | sh "$installer" install --url='https://panel.example.com' --token-stdin)
@@ -103,11 +122,9 @@ Windows 安装器先在私有安装记录中保存事件日志源的归属标识
 
 命令将安装脚本下载到临时文件，通过标准输入传入令牌，退出时清理脚本。单节点令牌绑定预建节点，有效期为 15 分钟。原节点重新注册时另带 `--reenroll-node=ID`。批量注册时另带 `--registration`，同一令牌可在有效期和剩余配额内注册多台新服务器。复制的完整命令包含令牌，可能留在剪贴板或 shell 历史中。手动安装时省略令牌及其输入选项，可按终端提示隐藏输入。单节点的 ID、名称和类型由 Panel 令牌绑定，无需传入 `-id` 或名称。`--url`（兼容 `-url`）仅接受 HTTPS Origin，不是 `/wss` 地址。未实现的 `-secret`、`-auto_update` 等参数明确拒绝。
 
-需要上述 Linux 平台、POSIX sh、curl、sha256sum，以及 stat、readlink、cmp、mktemp、timeout、df、awk、wc 等基础工具。默认后台安装要求 root、HOME=/root。安装器先识别 DSM 和 procd，其余环境优先使用运行中的 systemd 或 OpenRC（需 supervise-daemon 和支持内置 syslog 的 Agent）。在 amd64 和 arm64 上，带 `/.dockerenv` 或 `/run/.containerenv` 标记的无 init 容器支持直接后台启动，需要内核允许 pidfd 及 POSIX 文件锁。后台模式拒绝可由非 root 写入或含符号链接的安装路径。无 root 或需要外部 supervisor 时，在安装器参数中添加 `--foreground`（放在复制命令末尾的右括号前）以前台运行。仅隐藏输入模式额外需要 stty 和交互终端。可选 `--version=vX.Y.Z` 固定安装版本；省略时查询最新正式 Release。首次安装、重新注册和更新都会检查安装目录内可执行的 Agent。若其报告的版本和平台与目标完全一致，直接复用本地程序，跳过安装包和 SHA-256 文件下载。配置校验、所选注册和服务启动流程照常执行。私有 CA 可追加 `--ca-file=/absolute/path/ca.pem`，仍验证主机名。
+需要上述 Linux 平台、POSIX sh、curl、sha256sum，以及 stat、readlink、cmp、mktemp、timeout、df、awk、wc 等基础工具。默认后台安装要求 root、HOME=/root。安装器先识别 DSM 和 procd，其余环境优先使用运行中的 systemd 或 OpenRC（需 supervise-daemon 和支持内置 syslog 的 Agent）。在 amd64 和 arm64 上，带 `/.dockerenv` 或 `/run/.containerenv` 标记的无 init 容器支持直接后台启动，需要内核允许 pidfd 及 POSIX 文件锁。后台模式拒绝可由非 root 写入或含符号链接的安装路径。无 root 或需要外部 supervisor 时，请手动运行安装脚本，添加 `--foreground` 以前台运行。仅隐藏输入模式额外需要 stty 和交互终端。可选 `--version=vX.Y.Z` 固定安装版本；省略时查询最新正式 Release。首次安装、重新注册和更新都会检查安装目录内可执行的 Agent。若其报告的版本和平台与目标完全一致，直接复用本地程序，跳过安装包和 SHA-256 文件下载。配置校验、所选注册和服务启动流程照常执行。私有 CA 可追加 `--ca-file=/absolute/path/ca.pem`，仍验证主机名。
 
 下载前和替换前均通过 `df -Pk` 检查安装目录。至少留出 1 MiB 用于状态、校验文件与元数据，另需容纳下载的程序及适用的监管程序副本。升级优先用同一文件系统内的硬链接备份旧程序，无法创建硬链接时按旧程序实际大小另留一份空间并先复制。空间不足时先检查 `df -Pk "$HOME"`，避免清理身份和账本所在的 `state/`。
-
-入口脚本来自 GitHub main，通过 HTTPS 获取；运行前可先下载并审阅，或将 URL 中 main 替换为审核过且包含安装器的提交/tag。SHA-256 验证的是发行二进制，不是入口脚本的独立签名。必须先将 `install.sh` 发布到对应 Git 引用，并发布正式 Release 资产；本地有文件不代表线上命令已经可用。
 
 GitHub 下载默认直连。已下载脚本可用 `sh install.sh install --url=https://panel.example.com --github-proxy=https://ghfast.top`，通过代理查询最新正式版本并下载二进制和 SHA-256 文件。面板的安装弹层也可以生成代理命令，并将入口脚本的下载一并切换到代理。自定义地址须为 HTTPS 前缀，格式为 `https://代理地址/完整GitHub链接`，前缀可带端口和路径。代理若不支持最新版本查询，可用 `--version=vX.Y.Z` 指定版本。请使用信任的代理，因为代理同时提供安装文件和校验文件。注册令牌仍经标准输入传给安装器，Agent 仍直接连接面板。
 
@@ -254,23 +271,23 @@ OpenRC 的停止命令校验监督进程身份，以容器中已退出的僵尸�
 "$HOME/.viorka-agent/viorka-agent" run --config "$HOME/.viorka-agent/agent.json"
 ```
 
-一键卸载（后台模式以 root、HOME=/root 执行；需先发布包含 `uninstall` 的脚本）：
+Linux 后台安装可用以下命令仅卸载 Agent（以 root、`HOME=/root` 执行）。
 
 ```sh
 curl -fsSL --proto '=https' --proto-redir '=https' \
   'https://raw.githubusercontent.com/vioira/viorka-agent/main/install.sh' \
-  | sh -s -- uninstall
+  | sh -s -- uninstall --agent-only
 ```
 
-也可下载、审阅脚本后执行 `sh install.sh uninstall`。默认卸载无需面板地址、Token 或下载。安装后的命令提示也包含卸载入口。
+也可下载、审阅脚本后执行 `sh install.sh uninstall --agent-only`，跳过所有清理选项，保留配置、状态和引擎。`--agent-only` 与 `--full` 互斥。手动执行 `sh install.sh uninstall` 可进入原有交互流程。默认卸载无需面板地址、Token 或额外下载。
 
 - 自动识别 DSM、systemd、OpenRC、procd 或容器后台模式，只处理与本安装器模板完全匹配的 `viorka-agent` 服务；自定义服务、systemd drop-in、不安全路径或权限均拒绝操作。
 - 先停止 Agent 并确认停止，再取消开机自启（OpenRC 逐个清理实际包含该服务的 runlevel，并确认没有残留链接）、移除 Agent 服务文件及 `viorka-agent` / `viorka-agent.previous`。systemd 同步执行 daemon-reload。
-- 在终端运行时，脚本核实配置允许管理引擎后，依次询问是否卸载每个检测到的托管引擎，最后询问是否保留配置。例如只卸载 sing-box 时，对 sing-box 输入 `y`，对 Realm 回车。未选择的引擎继续运行，保留自启和配置。全部回车或无终端时沿用默认行为，只卸载 Agent。
+- 在终端运行 `sh install.sh uninstall` 时，脚本核实配置允许管理引擎后，依次询问是否卸载每个检测到的托管引擎，最后询问是否保留配置。例如只卸载 sing-box 时，对 sing-box 输入 `y`，对 Realm 回车。未选择的引擎继续运行，保留自启和配置。全部回车或无终端时沿用默认行为，只卸载 Agent。
 - `sh install.sh uninstall --full` 跳过提问并清理 Agent 配置与状态。只有在支持引擎管理的主机上核实本地配置允许管理引擎后，才会同时卸载所有有 Agent 托管记录的引擎。纯探针、配置已删除或系统不支持托管引擎时，已有引擎和配置均保留。引擎卸载会停止服务、取消自启、移除 systemd unit 或 OpenRC 服务和程序。只有受支持的 root 安装可管理主机引擎。DSM、procd、ARM32 和 MIPS 上不会选择或卸载引擎。脚本优先使用本机支持 `uninstall-engine --mode` 的 Agent，清理前会再次核实权限。旧版本或已移除程序时，需要能访问包含卸载助手的官方 Release，脚本会下载并校验临时程序。
 - 选择删除配置或使用 `--full` 会删除安装目录中的 `agent.json`、`state/`（含身份、Journal 和流量账本）以及所选引擎的私有目录。保留配置时，sing-box 的本地计量数据也保留。外部 CA、自定义状态路径、退役节点备份和 Panel 上的节点记录由运维单独处理。
 - 与安装/更新共用 `.install-lock`，可重复执行。停止、状态检查或取消自启失败均返回非零并保留服务文件和程序；删除服务后刷新 systemd 失败时保留程序，修复后可重试。失败前已完成的停止或禁用操作不会自动撤销。
-- 前台安装由原用户先停止 Agent / 外部 supervisor，然后执行 `sh install.sh uninstall --foreground`（远程命令同样追加 `--foreground`）。脚本检查 `/proc` 中当前安装路径的进程；仍在运行时拒绝删除，不使用进程名批量杀进程。无法读取 `/proc/self/exe` 时拒绝卸载。
+- 前台安装由原用户先停止 Agent / 外部 supervisor，然后执行 `sh install.sh uninstall --foreground --agent-only`。如需交互选择，可省略 `--agent-only`。脚本检查 `/proc` 中当前安装路径的进程；仍在运行时拒绝删除，不使用进程名批量杀进程。无法读取 `/proc/self/exe` 时拒绝卸载。
 - 后台卸载要求 Linux、root、HOME=/root、受支持的后台模式及 stat/readlink/cmp/timeout 等基础工具。删除现有 Agent 状态目录需要 `flock`。若服务被手动改动、迁到其他目录或使用其他 supervisor，需按实际配置手动卸载。
 
 安装器回归测试：`python3 scripts/test_install.py`；卸载回归测试：`python3 scripts/test_uninstall.py`。使用真实 shell、PTY、文件权限与 SHA-256，下载/平台/Agent 可执行文件使用本地 fixtures；卸载测试使用临时目录和服务管理器、`/proc` fixtures，覆盖保留数据、拒绝第三方服务、停止失败、残留进程、锁及重复卸载。不访问生产数据，不替代真实 Linux Release 安装验收。

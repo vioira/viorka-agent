@@ -1,6 +1,8 @@
 # Offline Windows bootstrap fixture. Replace the release transport, destination
 # and service query in a private test copy. Never run the actual Agent or SCM.
 $ErrorActionPreference = 'Stop'
+$originalInputEncoding = [Console]::InputEncoding
+$originalOutputEncoding = $OutputEncoding
 $dir = Join-Path ([IO.Path]::GetTempPath()) ('viorka-test-' + [guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $dir
 try {
@@ -33,11 +35,20 @@ func main() {
     if status == "" { expected += " --registration" }
     if status != "registered" {
         expected += " --token-stdin"
-        b,err:=io.ReadAll(io.LimitReader(os.Stdin,130))
-        if err!=nil || strings.TrimSpace(string(b))!=strings.Repeat("a",64) { os.Exit(3) }
+        b, err := io.ReadAll(io.LimitReader(os.Stdin, 130))
+        if err != nil || strings.TrimSpace(string(b)) != strings.Repeat("a", 64) {
+            fmt.Fprintln(os.Stderr, "Fixture received invalid registration token on stdin")
+            os.Exit(3)
+        }
     }
-    if args != expected { os.Exit(3) }
-    if os.WriteFile(os.Getenv("VIORKA_FIXTURE_MARKER"),[]byte("called"),0600)!=nil {os.Exit(4)}
+    if args != expected {
+        fmt.Fprintln(os.Stderr, "Fixture received unexpected probe-install arguments")
+        os.Exit(3)
+    }
+    if os.WriteFile(os.Getenv("VIORKA_FIXTURE_MARKER"), []byte("called"), 0600) != nil {
+        fmt.Fprintln(os.Stderr, "Fixture could not write invocation marker")
+        os.Exit(4)
+    }
 }
 '@ | Set-Content -LiteralPath $source -Encoding Ascii
     $env:VIORKA_FIXTURE_MARKER = $marker
@@ -74,12 +85,18 @@ func main() {
     }
 '@
     $run = [scriptblock]::Create($script.Substring(0,$start) + $fakeDownload + "`n" + $script.Substring($end))
-    foreach ($scenario in @('hash','version','good')) {
+    foreach ($scenario in @('hash','version','good','bom')) {
         $badHash = $scenario -eq 'hash'
         $tag = if ($scenario -eq 'version') { 'v1.2.4' } else { 'v1.2.3' }
+        if ($scenario -eq 'bom') {
+            Remove-Item -LiteralPath $marker
+            # Exercise both .NET Framework's stdin writer and PowerShell's pipeline encoding.
+            $OutputEncoding = [Text.UTF8Encoding]::new($true)
+            [Console]::InputEncoding = $OutputEncoding
+        }
         try {
             ('a' * 64) | & $run -Url 'https://panel.test' -Version $tag -Registration -TokenStdin
-            if ($scenario -ne 'good') { throw 'Bad candidate accepted' }
+            if ($scenario -in @('hash','version')) { throw 'Bad candidate accepted' }
         } catch {
             if (($scenario -eq 'hash' -and $_.Exception.Message -eq 'SHA-256 mismatch.') -or
                 ($scenario -eq 'version' -and $_.Exception.Message -eq 'Version or platform mismatch.')) {
@@ -89,6 +106,9 @@ func main() {
             throw
         }
         if (!(Test-Path -LiteralPath $marker)) { throw 'Missing install invocation' }
+    }
+    if (![Console]::InputEncoding.GetPreamble().Length -or !$OutputEncoding.GetPreamble().Length) {
+        throw 'Installer did not restore the caller encoding'
     }
     foreach ($status in @('registered','needs-registration','invalid')) {
         Remove-Item -LiteralPath $marker
@@ -104,6 +124,8 @@ func main() {
         if (!(Test-Path -LiteralPath $marker)) { throw 'Missing install invocation' }
     }
 } finally {
+    [Console]::InputEncoding = $originalInputEncoding
+    $OutputEncoding = $originalOutputEncoding
     Remove-Item Env:VIORKA_FIXTURE_STATUS -ErrorAction SilentlyContinue
     Remove-Item Env:VIORKA_FIXTURE_MARKER -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $dir -Recurse -Force

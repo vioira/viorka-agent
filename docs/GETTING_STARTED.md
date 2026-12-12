@@ -2,15 +2,18 @@
 
 本文说明 `viorka-agent` 的安装方式、CLI 子命令参考、源码运行步骤以及从 `main` 分支运行服务器测试节点的流程。
 
-## 1. 生产安装（Linux）
+## 1. 生产安装
 
-FreeBSD、macOS 和 Windows 请先在 Panel 选择节点操作系统，并按[原生纯探针](../packaging/README.md#原生纯探针)安装。Windows 使用 `install.ps1`，FreeBSD 和 macOS 使用 `install.sh`。三个平台均由本机服务管理器开机启动。下文的 Linux 参数与路径只适用于 Linux。
+从 Panel 注册弹层复制整行[通用安装命令](../packaging/README.md#panel-通用命令)，无需选择操作系统。Linux、FreeBSD 和 macOS 使用 root 的 `sh`、`bash` 或 `zsh`，Windows 使用管理员权限的 64 位 Windows PowerShell 5.1 或 PowerShell 7。FreeBSD、macOS 和 Windows 自动安装[原生纯探针](../packaging/README.md#原生纯探针)。
 
-[受支持的 Linux 节点](../packaging/README.md)推荐使用 Panel 注册弹层生成的 `install.sh` 一行命令：
+Panel 根据注册入口自动传入参数。命令中的令牌可能留在剪贴板和终端历史中，请勿分享。
 
-- **单节点首次安装**：由 Panel 预建节点并生成 64 字符一次性令牌，经 `--token-stdin` 传入。
-- **批量自动注册**：附加 `--registration`，同一令牌在有效期与配额内自动创建多台节点。
-- **原节点换钥重注册**：附加 `--reenroll-node=ID`，保留原节点 ID 与历史数据。
+- **单节点首次安装**使用 Panel 预建节点的 64 字符一次性令牌。
+- **批量自动注册**可在有效期与配额内将同一条命令用于多台不同系统的新节点。
+- **原节点换钥重注册**使用重置令牌和原节点 ID，保留原节点历史。
+
+手动运行 Linux 安装脚本时，可通过 `--token-stdin` 从标准输入读取令牌。批量注册追加 `--registration`，换钥重注册追加 `--reenroll-node=ID`。
+
 - 新装时可用 `--probe-only` **仅运行探针**。ARM32、MIPS、群晖 DSM 以及使用 procd 的 OpenWrt 路由器在前台与后台安装时都会自动开启。无 root 权限或没有受支持的服务管理器及容器环境时，使用 `--foreground` 交给外部监管进程，安装器会自动选择纯探针。
 - 在无 init 的 Docker 容器内以 root 运行同一条安装命令，退出 `docker exec` 后 Agent 和已启动的引擎会继续运行。无 root 或需要交给外部 supervisor 时附加 `--foreground`。
 

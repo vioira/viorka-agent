@@ -146,7 +146,8 @@ fi
             agent.write_text('#!/bin/sh\necho unexpected-agent-execution >> "$CALLS"\nexit 99\n')
             before = agent.read_bytes()
             args = ['uninstall', *(['--foreground'] if foreground or scenario == 'bypass' else [])]
-            if scenario in ('select', 'full', 'old_agent', 'orphan_engines', 'probe_full', 'probe_select', 'invalid_mode'):
+            with_tty = scenario in ('select', 'probe_select', 'agent_only')
+            if with_tty or scenario in ('full', 'old_agent', 'orphan_engines', 'probe_full', 'invalid_mode'):
                 probe = scenario.startswith('probe_')
                 preserved[install / 'agent.json'] = (
                     b'{"panel_url":"https://panel.test","node_name":"test","state_dir":"state","probe_only":'
@@ -196,7 +197,11 @@ esac
                     agent.unlink()
                     previous.unlink()
                     install.rmdir()
-                if scenario not in ('select', 'probe_select'):
+                if scenario == 'agent_only':
+                    # Even checking --mode would execute this sentinel.
+                    agent.write_bytes(before)
+                    args.append('--agent-only')
+                elif not with_tty:
                     args.append('--full')
                 calls.write_text('')
                 if scenario == 'invalid_mode':
@@ -205,7 +210,7 @@ esac
                     self.assertEqual(calls.read_text(), '')
                     self.assertTrue(service.exists() and agent.exists())
                     return
-                if scenario in ('select', 'probe_select'):
+                if with_tty:
                     pid, fd = pty.fork()
                     if pid == 0:
                         # A piped installer reads answers from its controlling terminal.
@@ -240,7 +245,12 @@ esac
                             os.waitpid(pid, 0)
                         os.close(fd)
                     self.assertEqual(status, 0, output.decode())
-                    if probe:
+                    if scenario == 'agent_only':
+                        self.assertFalse(sent, output.decode())
+                        self.assertNotIn('unexpected-', calls.read_text())
+                        for engine in ('sing-box', 'realm'):
+                            self.assertTrue((root / 'var/lib/viorka-engines' / engine / 'state.json').exists())
+                    elif probe:
                         self.assertNotIn(b'[y/N]', output)
                         self.assertNotIn('uninstall-engine', calls.read_text())
                     else:
@@ -301,6 +311,13 @@ esac
             if scenario == 'no_proc':
                 (proc / 'self/exe').unlink()
             if scenario == 'bad_args':
+                calls.write_text('')
+                for invalid_args in (('install', '--agent-only'), ('service', '--agent-only'),
+                                     ('uninstall', '--agent-only', '--full'), ('uninstall', '--full', '--agent-only')):
+                    invalid = run(*invalid_args)
+                    self.assertNotEqual(invalid.returncode, 0, invalid_args)
+                    self.assertIn(b'--agent-only', invalid.stderr)
+                    self.assertEqual(calls.read_text(), '')
                 for arg in ('--url=', '--version=', '--token=', '--ca-file=', '--reenroll-node=', '--purge'):
                     invalid = run('uninstall', arg)
                     self.assertNotEqual(invalid.returncode, 0, arg)
@@ -359,7 +376,7 @@ esac
 
     def test_uninstall(self):
         for manager in ('systemd', 'openrc'):
-            scenarios = ('select', 'full', 'probe_full', 'probe_select', 'invalid_mode', 'old_agent', 'orphan_engines', 'purge_locked', '', 'stopped', 'foreground', 'foreground_running', 'custom', 'symlink',
+            scenarios = ('select', 'agent_only', 'full', 'probe_full', 'probe_select', 'invalid_mode', 'old_agent', 'orphan_engines', 'purge_locked', '', 'stopped', 'foreground', 'foreground_running', 'custom', 'symlink',
                          'binary_symlink', 'permissions', 'locked', 'running', 'no_proc',
                          'service_directory_permissions', 'service_ancestor_permissions',
                          'bad_args', 'nonroot', 'bypass', 'stop', 'status', 'active', 'disable')

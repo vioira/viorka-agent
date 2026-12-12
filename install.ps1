@@ -103,11 +103,24 @@ try {
     }
     if ($token) {
         if ($token -cnotmatch '\A[a-f0-9]{64}\z') { throw 'Invalid token.' }
-        $token | & $exe @arguments --token-stdin
+        # Windows PowerShell 5.1 can write a BOM from Console.InputEncoding
+        # before the pipeline writes the token using $OutputEncoding.
+        $oldInputEncoding = [Console]::InputEncoding
+        $oldOutputEncoding = $OutputEncoding
+        $noBom = [Text.UTF8Encoding]::new($false)
+        $hasPreamble = $oldInputEncoding.GetPreamble().Length -gt 0
+        if ($hasPreamble) { [Console]::InputEncoding = $noBom }
+        try {
+            $OutputEncoding = $noBom
+            $token | & $exe @arguments --token-stdin
+        } finally {
+            $OutputEncoding = $oldOutputEncoding
+            if ($hasPreamble) { [Console]::InputEncoding = $oldInputEncoding }
+        }
     } else {
         & $exe @arguments
     }
-    if ($LASTEXITCODE -ne 0) { throw 'Probe setup failed. Check the Application event log.' }
+    if ($LASTEXITCODE -ne 0) { throw "Probe setup failed (exit code $LASTEXITCODE). Check the Application event log." }
     Get-Service -Name ViorkaAgent
 } finally {
     $token = ''

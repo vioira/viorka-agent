@@ -36,7 +36,35 @@ class Bootstrap(unittest.TestCase):
             with self.subTest(status=status):
                 self.run_fixture('Darwin', 'arm64', 'arm64', '', status)
 
-    def run_fixture(self, osname, machine, arch, fault, status=None):
+    def test_registration_modes(self):
+        for osname in ('Darwin', 'FreeBSD'):
+            for mode in ('--registration', '--reenroll-node=edge_4'):
+                with self.subTest(os=osname, mode=mode):
+                    self.run_fixture(osname, 'amd64', 'amd64', '', mode=mode)
+
+    def test_agent_only_uninstall(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = (ROOT / "install.sh").read_text().replace("/var/db/viorka-agent", str(root))
+            (root / "install.sh").write_text(script)
+            for name, body in {
+                "uname": 'echo "$TEST_OS"',
+                "id": "echo 0",
+                "stat": 'case "$2" in %u:%Lp) echo 0:700;; %u:%Lp:%l) echo 0:700:1;; *) exit 1;; esac',
+                "viorka-agent": 'printf "%s\\n" "$@" > args',
+            }.items():
+                (root / name).write_text("#!/bin/sh\n" + body + "\n")
+                (root / name).chmod(0o700)
+            for osname in ("Darwin", "FreeBSD"):
+                with self.subTest(os=osname):
+                    env = dict(os.environ, PATH=tmp + ":" + os.environ["PATH"], TEST_OS=osname)
+                    result = subprocess.run(["sh", "install.sh", "uninstall", "--agent-only"], cwd=root, env=env,
+                                            stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual((root / "args").read_text().splitlines(), ["probe-install", "--uninstall"])
+                    (root / "args").unlink()
+
+    def run_fixture(self, osname, machine, arch, fault, status=None, mode=None):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
 
@@ -69,6 +97,8 @@ cat > stdin
 """)
             args = ["sh", str(ROOT / "install.sh"), "install", "--version=v1.0.0",
                     "--url=https://panel.test", "--token-stdin"]
+            if mode:
+                args.append(mode)
             if fault == "engine":
                 args.append("--engine=realm")
             if status:
@@ -92,7 +122,10 @@ cat > stdin
                 self.assertEqual((root / "args").read_text().splitlines(), ["probe-install", "--url=https://panel.test"])
                 self.assertEqual((root / "stdin").read_text(), "")
             else:
-                self.assertEqual((root / "args").read_text().splitlines(), ["probe-install", "--url=https://panel.test", "--token-stdin"])
+                expected = ["probe-install", "--url=https://panel.test"]
+                if mode:
+                    expected.append(mode)
+                self.assertEqual((root / "args").read_text().splitlines(), [*expected, "--token-stdin"])
                 self.assertEqual((root / "stdin").read_text().strip(), token)
 
 

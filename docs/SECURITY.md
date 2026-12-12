@@ -41,7 +41,9 @@ Panel 触发的托管自更新仅在同时满足以下前提时宣告并执行�
 
 ## 4. 安全卸载边界
 
-`sh install.sh uninstall`（前台安装追加 `--foreground`）严格遵循以下边界：
+Panel 通用卸载命令在本机运行 `sh install.sh uninstall --agent-only` 或 `.\install.ps1 uninstall`，不需要令牌，不询问是否删除数据或卸载引擎。它保留本地配置、身份、账本和已有代理服务。
+
+手动运行 Linux 的 `sh install.sh uninstall`（前台安装追加 `--foreground`）遵循以下边界。
 
 - 仅处理与安装器模板字节匹配且权限安全的 `viorka-agent` 系统服务；拒绝接管自定义服务或存在覆盖配置的服务。
 - 停止并禁用 Agent 服务（OpenRC 逐 runlevel 清理，procd 核对 ubus 实例命令和开机链接）后，通过 `/proc/[0-9]*/exe` 核对无本路径残留进程，再删除服务文件、Agent 二进制与自更新元数据。

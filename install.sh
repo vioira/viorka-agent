@@ -797,6 +797,7 @@ run
     }
     choose_uninstall() {
         selected_engines= config_action=keep interactive=0
+        if [ "$agent_only" -eq 1 ]; then return 0; fi
         if [ "$full" -eq 1 ]; then
             config_action=purge
         elif { [ -t 0 ] || [ -t 1 ] || [ -t 2 ]; } && (exec 3<>/dev/tty) 2>/dev/null; then
@@ -1136,8 +1137,8 @@ run
         else
             printf '  已运行的前台进程需自行重启才能使用新版。\n'
         fi
-        printf '\n卸载 Agent（默认保留配置、身份和代理服务；追加 --full 完整卸载）：\n'
-        printf "  curl -fsSL --proto '=https' --proto-redir '=https' '%s' | sh -s -- uninstall" "$installer_url"
+        printf '\n仅卸载 Agent（保留配置、身份、状态和代理服务）：\n'
+        printf "  curl -fsSL --proto '=https' --proto-redir '=https' '%s' | sh -s -- uninstall --agent-only" "$installer_url"
         [ "$foreground" -eq 0 ] || printf ' --foreground'
         printf '\n'
     }
@@ -1312,15 +1313,16 @@ run
     command_detail=full
     url_given=0 ca_given=0
     action=${1:-}
-    case "$action" in install|service|uninstall) ;; *) fail '用法：sh install.sh install --url=https://panel.example.com [--probe-only | --engine=realm|sing-box|xray] [--version=vX.Y.Z] [--github-proxy=https://proxy.example.com] [--ca-file=/path/ca.pem] [--foreground] [--reenroll-node=ID] [--registration] [--token-stdin]；已有安装转后台：sh install.sh service；卸载：sh install.sh uninstall [--foreground] [--full]' ;; esac
+    case "$action" in install|service|uninstall) ;; *) fail '用法：sh install.sh install --url=https://panel.example.com [--probe-only | --engine=realm|sing-box|xray] [--version=vX.Y.Z] [--github-proxy=https://proxy.example.com] [--ca-file=/path/ca.pem] [--foreground] [--reenroll-node=ID] [--registration] [--token-stdin]；已有安装转后台：sh install.sh service；卸载：sh install.sh uninstall [--foreground] [--agent-only | --full]' ;; esac
     shift
-    panel_url= release_tag= github_proxy= ca_file= engine_profile= probe_only=0 enrollment_token= token_supplied=0 foreground=0 reenroll_node= registration=0 token_stdin=0 full=0
+    panel_url= release_tag= github_proxy= ca_file= engine_profile= probe_only=0 enrollment_token= token_supplied=0 foreground=0 reenroll_node= registration=0 token_stdin=0 full=0 agent_only=0
     for arg do
         plain_text "$arg"
         if [ "$action" = uninstall ]; then
-            case "$arg" in --foreground|--full) ;; *) fail 'uninstall 仅接受 --foreground 和 --full。' ;; esac
+            case "$arg" in --foreground|--agent-only|--full) ;; *) fail 'uninstall 仅接受 --foreground、--agent-only 和 --full。' ;; esac
         fi
         case "$arg" in
+            --agent-only) [ "$action" = uninstall ] || fail '--agent-only 仅用于 uninstall。'; agent_only=1 ;;
             --full) [ "$action" = uninstall ] || fail '--full 仅用于 uninstall。'; full=1 ;;
             --registration) registration=1 ;;
             --token-stdin) token_stdin=1 ;;
@@ -1354,6 +1356,7 @@ run
     done
     unset arg
     set --
+    [ "$agent_only" -eq 0 ] || [ "$full" -eq 0 ] || fail '--agent-only 与 --full 不能同时使用。'
     [ "$probe_only" -eq 0 ] || [ -z "$engine_profile" ] || fail '--probe-only 与 --engine 不能同时使用。'
     native_os=
     case "$(uname -s)" in
