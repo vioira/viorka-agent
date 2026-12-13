@@ -1,0 +1,195 @@
+package runtime
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func bootstrapFixture(t *testing.T) (*Managed, string) {
+	t.Helper()
+	m, dir, _ := stoppedSingboxFixture(t)
+	m.openrc, m.container = false, false
+	m.supported = func() bool { return true }
+	m.run = func(context.Context, string, ...string) error {
+		t.Fatal("startup sync must not change service state")
+		return nil
+	}
+	m.readSupervisor = func(_ context.Context, out io.Writer, _ string, args ...string) error {
+		if args[0] != "show" {
+			t.Fatalf("unexpected supervisor call: %v", args)
+		}
+		_, err := fmt.Fprintf(out, "ActiveState=active\nFragmentPath=%s\nDropInPaths=\nNeedDaemonReload=no\n", m.unitPath("sing-box"))
+		return err
+	}
+	if err := os.Chmod(m.root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	c, _ := sharedSingboxFixture(t, "", "")
+	c.OutboundIpMode = "ipv4_only"
+	if err := m.save(t.Context(), "sing-box", managedState{EngineID: "id", Command: c, Installed: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(m.unitPath("sing-box"), m.managedUnit("sing-box", dir, true), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return m, dir
+}
+
+func assertCurrentBootstrap(t *testing.T, dir string) os.FileInfo {
+	t.Helper()
+	path := filepath.Join(dir, singboxBootstrap)
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0700 || !recoveryOwned(info) {
+		t.Fatalf("unsafe helper: %v %v", info, err)
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.ReadFile(executable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("restore-users differs from the running Agent: %v", err)
+	}
+	return info
+}
+
+func TestSingboxBootstrapStartupSync(t *testing.T) {
+	m, dir := bootstrapFixture(t)
+	ctx := t.Context()
+	before, err := os.ReadFile(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A metered installation can have no journal yet.
+	if err := m.SyncSingboxBootstrap(ctx); err != nil {
+		t.Fatal(err)
+	}
+	first := assertCurrentBootstrap(t, dir)
+	if err := m.SyncSingboxBootstrap(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(first, assertCurrentBootstrap(t, dir)) {
+		t.Fatal("unchanged helper was replaced")
+	}
+	// A same-size stale build must be replaced atomically, including when
+	// another process still has the old inode open.
+	path := filepath.Join(dir, singboxBootstrap)
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteAt([]byte("old!"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SyncSingboxBootstrap(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(first, assertCurrentBootstrap(t, dir)) {
+		t.Fatal("stale helper was overwritten in place")
+	}
+	var head [4]byte
+	if _, err := f.ReadAt(head[:], 0); err != nil || string(head[:]) != "old!" {
+		t.Fatal("old open image changed", err)
+	}
+	if after, err := os.ReadFile(filepath.Join(dir, "state.json")); err != nil || !bytes.Equal(before, after) {
+		t.Fatal("startup changed the engine state", err)
+	}
+}
+
+func TestSingboxBootstrapAfterMeteringDisabled(t *testing.T) {
+	m, dir := bootstrapFixture(t)
+	ctx := t.Context()
+	state, err := m.state("sing-box")
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Command.SingboxMetering = false
+	state.Command.Services = nil
+	if err := m.save(ctx, "sing-box", state); err != nil {
+		t.Fatal(err)
+	}
+	journal := singboxUserJournal{EngineID: state.EngineID, Current: singboxUserConfig{
+		Generation: ".conf-current", Command: state.Command,
+	}}
+	if err := journal.save(ctx, dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, singboxBootstrap), []byte("old"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SyncSingboxBootstrap(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertCurrentBootstrap(t, dir)
+}
+
+func TestSingboxBootstrapSyncBoundaries(t *testing.T) {
+	for _, tc := range []string{"other profile", "uninstalled", "unwrapped", "foreign unit", "drop-in", "unsafe mode", "symlink", "cancelled", "bad journal"} {
+		t.Run(tc, func(t *testing.T) {
+			m, dir := bootstrapFixture(t)
+			path := filepath.Join(dir, singboxBootstrap)
+			ctx := t.Context()
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			wantError := true
+			if tc == "symlink" {
+				must(os.WriteFile(filepath.Join(dir, "other"), []byte("old"), 0700))
+				must(os.Symlink("other", path))
+			} else {
+				must(os.WriteFile(path, []byte("old"), 0700))
+			}
+			switch tc {
+			case "other profile":
+				m.WithEngineProfile("xray")
+				wantError = false
+			case "uninstalled", "unwrapped":
+				state, err := m.state("sing-box")
+				must(err)
+				state.Installed = tc != "uninstalled"
+				state.Command.SingboxMetering = false
+				state.Command.Services = nil
+				must(m.save(ctx, "sing-box", state))
+				must(os.WriteFile(m.unitPath("sing-box"), m.unit("sing-box", dir), 0644))
+				wantError = false
+			case "foreign unit":
+				must(os.WriteFile(m.unitPath("sing-box"), []byte(unitMarker+"other"), 0644))
+			case "drop-in":
+				m.readSupervisor = func(_ context.Context, w io.Writer, _ string, _ ...string) error {
+					_, err := fmt.Fprintf(w, "FragmentPath=%s\nDropInPaths=/override\nNeedDaemonReload=no\n", m.unitPath("sing-box"))
+					return err
+				}
+			case "unsafe mode":
+				must(os.Chmod(path, 0755))
+			case "cancelled":
+				cancelled, cancel := context.WithCancel(ctx)
+				cancel()
+				if err := m.installSingboxBootstrap(cancelled, dir); !errors.Is(err, context.Canceled) {
+					t.Fatal(err)
+				}
+				ctx = cancelled
+			case "bad journal":
+				must(os.WriteFile(filepath.Join(dir, singboxUserFile), []byte("{"), 0600))
+			}
+			if err := m.SyncSingboxBootstrap(ctx); (err != nil) != wantError {
+				t.Fatalf("sync error = %v", err)
+			}
+			if got, err := os.ReadFile(path); err != nil || string(got) != "old" {
+				t.Fatalf("unexpected replacement: %v", err)
+			}
+		})
+	}
+}

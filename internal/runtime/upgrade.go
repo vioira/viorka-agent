@@ -17,7 +17,7 @@ func (m *Managed) upgrade(ctx context.Context, dir string, old managedState, c v
 	}
 	var selected *singboxUserConfig
 	if old.Command.SingboxMetering || journal != nil {
-		unit, err := os.ReadFile(m.unitPath("sing-box"))
+		unit, err := readManagedUnit(m.unitPath("sing-box"))
 		if err != nil || !m.singboxUnitOwned(dir, unit) {
 			return fail("engine_external")
 		}
@@ -100,6 +100,11 @@ func (m *Managed) upgrade(ctx context.Context, dir string, old managedState, c v
 
 	path := filepath.Join(dir, c.Name)
 	previous := filepath.Join(dir, "previous-binary")
+	if old.Command.SingboxMetering || journal != nil {
+		if err := m.installSingboxBootstrap(ctx, dir); err != nil {
+			return fail("engine_io_failed")
+		}
+	}
 	if err := checkpoint(ctx, "backup"); err != nil {
 		return fail("engine_io_failed")
 	}

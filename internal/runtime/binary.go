@@ -37,15 +37,19 @@ func copyEngineBinary(ctx context.Context, target, source string) error {
 		return err
 	}
 	defer f.Close()
+	return copyOpenEngineBinary(ctx, target, f, i.Size())
+}
+
+func copyOpenEngineBinary(ctx context.Context, target string, f *os.File, size int64) error {
 	return atomicEngineWrite(target, 0700, func(out *os.File) error {
 		n, err := copyEngineStream(ctx, out, io.LimitReader(f, maxBinary+1))
 		if err != nil {
 			return err
 		}
-		if n != i.Size() {
+		if n != size {
 			return errors.New("managed binary size changed")
 		}
-		return nil
+		return ctx.Err()
 	})
 }
 

@@ -105,6 +105,32 @@ func Ready() error {
 	}
 	return state.WriteFile(installDir, ".agent-ready", os.Getpid())
 }
+
+// WaitForActivation follows Ready: a trial worker must report readiness to
+// its supervisor before it can wait to publish persistent engine helpers.
+func WaitForActivation(ctx context.Context) error {
+	if !Managed() || DirectService() {
+		return nil
+	}
+	bounded, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	return waitForActivation(bounded, installDir)
+}
+
+func waitForActivation(ctx context.Context, dir string) error {
+	for {
+		r, err := readReceipt(dir)
+		if err != nil || r.Phase != "trial" && r.Phase != "restoring" {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+}
+
 func UpdateReply(node string, d v1.TaskDispatch) (v1.TaskReply, error) {
 	if !Managed() {
 		return v1.TaskReply{}, errors.New("unsupported installation")

@@ -36,22 +36,6 @@ func (m *Managed) singboxUnitOwned(dir string, unit []byte) bool {
 	return bytes.Equal(unit, m.managedUnit("sing-box", dir, true))
 }
 
-func (m *Managed) installSingboxBootstrap(ctx context.Context, dir string) error {
-	path := filepath.Join(dir, singboxBootstrap)
-	if info, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
-		executable, err := os.Executable()
-		if err != nil {
-			return err
-		}
-		if err := copyEngineBinary(ctx, path, executable); err != nil {
-			return err
-		}
-	} else if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0700 || !recoveryOwned(info) {
-		return errSingboxUserState
-	}
-	return nil
-}
-
 func (m *Managed) optInSingboxUnit(ctx context.Context, dir string, previous []byte) error {
 	unit := m.managedUnit("sing-box", dir, true)
 	if bytes.Equal(previous, unit) {
@@ -655,7 +639,7 @@ func (m *Managed) applySingboxSharedBase(ctx context.Context, dir string, state 
 	if err := preflight(ctx, effectiveSingboxCommand(c, grants), effectiveSingboxCommand(state.Command, grants), wasRunning); err != nil {
 		return fail(err.Error())
 	}
-	unit, err := os.ReadFile(m.unitPath("sing-box"))
+	unit, err := readManagedUnit(m.unitPath("sing-box"))
 	if err != nil || !m.singboxUnitOwned(dir, unit) && (len(journal.Current.grants()) != 0 || !bytes.Equal(unit, m.unit("sing-box", dir))) {
 		return fail("engine_external")
 	}

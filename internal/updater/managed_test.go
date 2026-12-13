@@ -243,3 +243,23 @@ func TestUpdateProxyBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestWaitForActivation(t *testing.T) {
+	dir := t.TempDir()
+	r := testReceipt()
+	for _, phase := range []string{"trial", "restoring", "healthy", "update_rolled_back"} {
+		if err := r.save(dir, phase); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		err := waitForActivation(ctx, dir)
+		cancel()
+		if phase == "trial" || phase == "restoring" {
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("published during %s: %v", phase, err)
+			}
+		} else if err != nil {
+			t.Fatalf("%s: %v", phase, err)
+		}
+	}
+}

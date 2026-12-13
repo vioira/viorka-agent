@@ -139,6 +139,10 @@ func (m *Managed) checkLocalUninstallUnit(ctx context.Context, name, dir string,
 	if err != nil || !m.localUninstallUnitMatches(name, dir, data) {
 		return errors.New("engine service template mismatch")
 	}
+	return m.checkLocalServiceOverrides(ctx, name)
+}
+
+func (m *Managed) checkLocalServiceOverrides(ctx context.Context, name string) error {
 	if m.container {
 		return nil
 	}

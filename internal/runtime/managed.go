@@ -767,6 +767,13 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 		}
 		health := func() error { return m.healthyWithSessionLimits(ctx, current, old.SessionLimits) }
 		if managedSingbox != nil {
+			unit, err := readManagedUnit(m.unitPath("sing-box"))
+			if err != nil || !m.singboxUnitOwned(dir, unit) {
+				return fail("engine_external")
+			}
+			if err := m.installSingboxBootstrap(ctx, dir); err != nil {
+				return fail("engine_io_failed")
+			}
 			health = func() error {
 				if err := checkpoint(ctx, "health"); err != nil {
 					return err

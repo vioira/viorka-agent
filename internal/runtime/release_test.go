@@ -366,4 +366,5 @@ func TestUpgradeStoppedSingboxPreservesSharedUsers(t *testing.T) {
 		t.Fatalf("stopped shared sing-box upgrade failed: %+v %v", result, err)
 	}
 	assertState(upgrade.Revision, upgrade.Version, newBinary)
+	assertCurrentBootstrap(t, dir)
 }

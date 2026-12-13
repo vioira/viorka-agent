@@ -102,6 +102,7 @@ func TestSingboxMeterCleanupPrecedesDisable(t *testing.T) {
 			if err != nil || result.ErrorCode != "" || result.Status != "stopped" || dropCount != 2 {
 				t.Fatalf("could not retry after processing counters: %+v %v", result, err)
 			}
+			assertCurrentBootstrap(t, dir)
 			state, err = m.state("sing-box")
 			if err != nil || state.Command.Revision != disabled.Revision || state.Command.SingboxMetering {
 				t.Fatalf("retry did not finalize metering disable: %+v %v", state, err)

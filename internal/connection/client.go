@@ -261,6 +261,18 @@ func (c *Client) RunWithReady(ctx context.Context, ready func() error) (runErr e
 	if err = updater.Ready(); err != nil {
 		return err
 	}
+	if !c.cfg.ProbeOnly && (c.cfg.Engine == "" || c.cfg.Engine == "sing-box") {
+		if err := updater.WaitForActivation(ctx); err != nil {
+			return err
+		}
+		bounded, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err := managed.NewManaged(c.log()).SyncSingboxBootstrap(bounded)
+		cancel()
+		if err != nil {
+			// Leave management available for diagnosis and retry on the next apply.
+			c.log().Error("Could not sync sing-box restore-users", "error", err)
+		}
+	}
 	if ready != nil {
 		if err := ready(); err != nil {
 			return err

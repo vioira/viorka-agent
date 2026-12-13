@@ -33,6 +33,7 @@ Agent 检测到 musl 时通过 `system.hello` 上报 `engine.release.musl.v1`。
 
 - `engine.install`：下载、校验并安装二进制与服务模板（安装后默认不启动）。
 - `engine.upgrade` 备份现有二进制为 `previous-binary` 并按需校验现有配置。启用 sing-box 共享开户时，先用待升级的二进制校验当前配置目录。原服务运行时还会重启并检查健康状态。校验、重启或健康检查失败时按需恢复原二进制。
+- 使用 `restore-users` 启动的托管 sing-box 实例在 Agent 启动时自动同步该程序，无需连接 Panel。签名自更新会等监管进程确认试运行成功后再同步。Agent 核对本地安装记录、服务模板和文件归属，副本缺失或内容不一致时用当前 Agent 的可执行文件原子替换，权限为 `0700`。同步本身不会重启 sing-box，也不会修改配置、授权或计量账本。启动时同步失败会记录错误，后续应用共享配置、启动或升级引擎时会再次检查。若此前发布失败，升级 Agent 后在 Panel 点击「重试同步」。
 - `engine.apply` 先预检，再渲染、校验并原子切换结构化配置，按目标运行意愿启停。目标为运行时执行健康检查。
 - `engine.start` / `engine.stop`：验证二进制与归属后执行服务启停；systemd 和 OpenRC 还同步设置或取消开机自启。
 - `engine.uninstall` 停止并禁用托管服务，移除服务文件与引擎二进制，并在 `state.json` 中写入 `installed: false`。引擎目录、现有配置文件与状态文件会保留。

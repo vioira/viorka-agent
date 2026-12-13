@@ -29,7 +29,7 @@ func ContainerAgentService(ctx context.Context, op string) error {
 	if err := checkContainerDirectory(containerAgentDir); err != nil {
 		return err
 	}
-	data, err := readContainerUnit(filepath.Join(containerAgentDir, containerMarker))
+	data, err := readManagedUnit(filepath.Join(containerAgentDir, containerMarker))
 	if err != nil || string(data) != containerAgentUnit {
 		return errors.New("container Agent service template mismatch")
 	}
@@ -50,13 +50,13 @@ func checkContainerDirectory(dir string) error {
 	return nil
 }
 
-func readContainerUnit(path string) ([]byte, error) {
+func readManagedUnit(path string) ([]byte, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
 	}
 	if !info.Mode().IsRegular() || !recoveryOwned(info) || info.Mode().Perm()&0022 != 0 || info.Size() > 8192 {
-		return nil, errors.New("unsafe container service template")
+		return nil, errors.New("unsafe managed service template")
 	}
 	return os.ReadFile(path)
 }
@@ -70,7 +70,7 @@ func (m *Managed) containerCtl(ctx context.Context, name, op string) error {
 		// No init daemon caches these manifests.
 		return nil
 	}
-	unit, err := readContainerUnit(m.unitPath(name))
+	unit, err := readManagedUnit(m.unitPath(name))
 	if err != nil || !bytes.Equal(unit, m.unit(name, dir)) && !(name == "sing-box" && m.singboxUnitOwned(dir, unit)) {
 		return errors.New("container engine service template mismatch")
 	}
@@ -89,7 +89,7 @@ func (m *Managed) containerCtl(ctx context.Context, name, op string) error {
 // manifest. The same launch arguments generate the native init templates.
 func containerCommand(ctx context.Context, name string) (string, []string, error) {
 	if name == "agent" {
-		unit, err := readContainerUnit(filepath.Join(containerAgentDir, containerMarker))
+		unit, err := readManagedUnit(filepath.Join(containerAgentDir, containerMarker))
 		if err != nil || string(unit) != containerAgentUnit {
 			return "", nil, errors.New("container Agent service template mismatch")
 		}
@@ -97,7 +97,7 @@ func containerCommand(ctx context.Context, name string) (string, []string, error
 	}
 	m := NewManaged()
 	dir := filepath.Join(m.root, name)
-	unit, err := readContainerUnit(m.unitPath(name))
+	unit, err := readManagedUnit(m.unitPath(name))
 	if err != nil {
 		return "", nil, err
 	}
