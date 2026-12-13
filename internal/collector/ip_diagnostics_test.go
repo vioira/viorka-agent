@@ -10,6 +10,7 @@ import (
 	"net/http/httptrace"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -41,6 +42,25 @@ func TestIPDiagnosticFailureStages(t *testing.T) {
 	}
 }
 
+func TestIPDiagnosticHTTPTimeout(t *testing.T) {
+	// Start the timeout in the HTTP phase without racing a real TLS handshake
+	// or a test server writing an empty response on cancellation.
+	synctest.Test(t, func(t *testing.T) {
+		client := &http.Client{
+			Timeout: time.Second,
+			Transport: diagnosticTransport(func(r *http.Request) (*http.Response, error) {
+				httptrace.ContextClientTrace(r.Context()).GotConn(httptrace.GotConnInfo{})
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}),
+		}
+		d := diagnoseIPFamily(t.Context(), client, []string{"https://example.com/timeout"}, true)[0]
+		if d.Status != "failed" || d.Failure != "http" || d.Address != "" || d.ElapsedMS != client.Timeout.Milliseconds() {
+			t.Fatalf("unexpected HTTP timeout diagnostic: %+v", d)
+		}
+	})
+}
+
 func TestIPDiagnosticsAllSourcesAndBudgets(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -50,22 +70,19 @@ func TestIPDiagnosticsAllSourcesAndBudgets(t *testing.T) {
 			fmt.Fprint(w, strings.Repeat("secret", 20))
 		case "/redirect":
 			http.Redirect(w, r, "/ok", 302)
-		case "/timeout":
-			<-r.Context().Done()
 		default:
 			w.WriteHeader(503)
 		}
 	}))
 	defer server.Close()
 	client := server.Client()
-	client.Timeout = 50 * time.Millisecond
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	var endpoints []string
-	for _, path := range []string{"/ok", "/format", "/redirect", "/status", "/timeout"} {
+	for _, path := range []string{"/ok", "/format", "/redirect", "/status"} {
 		endpoints = append(endpoints, server.URL+path)
 	}
 	results := diagnoseIPFamily(context.Background(), client, endpoints, true)
-	for i, want := range []string{"", "format", "http", "http", "http"} {
+	for i, want := range []string{"", "format", "http", "http"} {
 		if results[i].Failure != want || results[i].Family != "ipv4" {
 			t.Fatal(results)
 		}
