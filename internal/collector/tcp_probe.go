@@ -33,6 +33,7 @@ type TCPProbes struct {
 	logger    *slog.Logger
 	mu        sync.Mutex
 	round     sync.Mutex
+	stopRound context.CancelFunc
 	revision  uint64
 	offset    int
 	settings  config.TCPProbe
@@ -79,6 +80,9 @@ func (p *TCPProbes) Configure(settings *config.TCPProbe) {
 	if slices.Equal(p.settings.Targets, next.Targets) && p.settings.TimeoutMS == next.TimeoutMS {
 		return
 	}
+	if p.stopRound != nil {
+		p.stopRound()
+	}
 	histories := map[string]*rollingProbeHistory{}
 	for _, target := range next.Targets {
 		if h := p.histories[target]; h != nil {
@@ -115,11 +119,17 @@ func (p *TCPProbes) Sample(ctx context.Context, at time.Time) (*v1.TelemetryTCPP
 		return nil, err
 	}
 	p.mu.Lock()
-	settings, revision, next, offset := p.settings, p.revision, p.next, p.offset
-	p.mu.Unlock()
-	if at.Before(next) || len(settings.Targets) == 0 {
+	if at.Before(p.next) || len(p.settings.Targets) == 0 {
+		p.mu.Unlock()
 		return p.Snapshot(at), nil
 	}
+	// Register cancellation while reading the revision so Configure cannot
+	// miss an old round that is just about to start.
+	settings, revision, offset := p.settings, p.revision, p.offset
+	roundCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	p.stopRound = cancel
+	p.mu.Unlock()
 	targets := settings.Targets
 	observations := make([]tcpObservation, len(targets))
 	localErrors := make([]error, len(targets))
@@ -131,10 +141,10 @@ func (p *TCPProbes) Sample(ctx context.Context, at time.Time) (*v1.TelemetryTCPP
 	var wg sync.WaitGroup
 	for worker := range workers {
 		wg.Go(func() {
-			for index := worker; index < len(targets) && ctx.Err() == nil; index += workers {
+			for index := worker; index < len(targets) && roundCtx.Err() == nil; index += workers {
 				i := (index + offset) % len(targets)
-				ms, ok, err := p.measure(ctx, targets[i], settings.TimeoutMS)
-				if ctx.Err() != nil {
+				ms, ok, err := p.measure(roundCtx, targets[i], settings.TimeoutMS)
+				if roundCtx.Err() != nil {
 					return
 				}
 				localErrors[i] = err
@@ -143,36 +153,37 @@ func (p *TCPProbes) Sample(ctx context.Context, at time.Time) (*v1.TelemetryTCPP
 		})
 	}
 	wg.Wait()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stopRound = nil
 	roundErr := ctx.Err()
 	if roundErr != nil && (p.budget == nil || !errors.Is(roundErr, context.DeadlineExceeded)) {
 		return nil, roundErr
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	if revision != p.revision {
 		return nil, nil
 	}
 	histories := make(map[string]*rollingProbeHistory, len(targets))
 	completed := p.now()
+	cutoff := completed.Add(-TCPProbeWindow)
 	batch := &v1.TelemetryTCPProbeBatch{SampledAt: completed.UTC(), Targets: make([]*v1.TelemetryTCPProbe, 0, len(p.settings.Targets))}
 	for i, target := range targets {
-		if observations[i].at.IsZero() {
-			if history := p.histories[target]; history != nil {
-				histories[target] = history
+		h := p.histories[target]
+		if h != nil {
+			h.observations = slices.DeleteFunc(h.observations, func(o tcpObservation) bool { return !o.at.After(cutoff) })
+		}
+		if observations[i].at.IsZero() || localErrors[i] != nil {
+			// Keep valid history for recovery without reporting it as a fresh sample.
+			if h != nil && len(h.observations) != 0 {
+				histories[target] = h
 			}
 			continue
 		}
-		if localErrors[i] != nil {
-			continue
-		}
-		h := p.histories[target]
 		if h == nil {
 			h = &rollingProbeHistory{}
 		}
 		h.observations = append(h.observations, observations[i])
 		histories[target] = h
-		cutoff := completed.Add(-TCPProbeWindow)
-		h.observations = slices.DeleteFunc(h.observations, func(o tcpObservation) bool { return !o.at.After(cutoff) })
 		if len(h.observations) > tcpProbeSamples {
 			h.observations = slices.Clone(h.observations[len(h.observations)-tcpProbeSamples:])
 		}
@@ -227,6 +238,8 @@ func (p *TCPProbes) measure(parent context.Context, target string, timeoutMS uin
 		outcome := "failed"
 		if ok {
 			outcome = "succeeded"
+		} else if localErr != nil {
+			outcome = "local_error"
 		}
 		if parent.Err() != nil {
 			outcome = "canceled"
@@ -263,7 +276,7 @@ func (p *TCPProbes) measure(parent context.Context, target string, timeoutMS uin
 		if probeErr == nil {
 			probeErr = fmt.Errorf("DNS returned no addresses")
 		}
-		return 0, false, nil
+		return 0, false, localProbeError(probeErr)
 	}
 	stage = "address_validation"
 	var selected net.IPAddr
@@ -292,18 +305,29 @@ func (p *TCPProbes) measure(parent context.Context, target string, timeoutMS uin
 	if isICMP {
 		stage = "icmp_echo"
 		connectMS, probeErr = echoRTT(ctx, selected)
-		if errors.Is(probeErr, errICMPSocket) {
-			return 0, false, probeErr
-		}
-		return connectMS, probeErr == nil, nil
+		return connectMS, probeErr == nil, localProbeError(probeErr)
 	}
 	start := p.now()
 	conn, err := p.dial(ctx, "tcp", net.JoinHostPort(selected.String(), port))
 	connectMS = p.now().Sub(start).Seconds() * 1000
 	probeErr = err
 	if err != nil {
-		return 0, false, nil
+		return 0, false, localProbeError(err)
 	}
 	conn.Close()
 	return connectMS, true, nil
+}
+
+// A local resource failure tells us nothing about the target. Only exclude
+// definite local errors, leaving refusals, timeouts and DNS failures as loss.
+func localProbeError(err error) error {
+	if err == nil || errors.Is(err, errICMPSocket) {
+		return err
+	}
+	for _, code := range probeResourceErrors {
+		if errors.Is(err, code) {
+			return err
+		}
+	}
+	return nil
 }

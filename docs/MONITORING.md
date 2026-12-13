@@ -32,6 +32,10 @@ Windows 网卡在协议中使用 `if` 加接口索引，例如 `if12`，回环�
 | `public_ip` | 固定来源公网 IPv4/IPv6；协商 `node.uptime.slow.v1` 后附带主机运行时长 | 每 600s 刷新一次，缓存复用保持原 `sampled_at` 与序号；单次总超时 22s（worker 24s） | 直连出站、不走代理、不跟重定向、校验公网地址；IPv4 顺序为 `visa.cn/cdn-cgi/trace` → `qualcomm.cn/cdn-cgi/trace` → `api.ipify.org`，IPv6 顺序为 `api6.ipify.org` → `ipv6.icanhazip.com` → `cloudflare.com/cdn-cgi/trace` |
 | `tcp_probe` | 最多 30 个目标，Panel 默认下发 TCP 建连（`主机:端口`，未指定端口时使用 443），可选 ICMP Echo（`icmp:主机`） | 独立 worker 固定每 20s 一轮，统计窗口固定 120s（每目标最多 6 个样本）。单目标超时由本地配置设为 100–1000ms，默认 1000ms | `node.telemetry.ready` 确认 `tcp_probe: true` 后才探测。ICMP 另需协商 `node.icmp_probe.v1`，优先使用非特权 ping socket，系统禁止时尝试原始套接字。DNS 解析后仅过滤 `0.0.0.0`、`::` 等未指定地址与多播地址，按顺序直连首个可用单播地址（含回环、内网、CGNAT 等受限地址）；RTT 不含 DNS；上报中位数 `ping`（全败为 `-1`）与整数商 `loss`；不发 TLS/HTTP 业务载荷 |
 
+探测目标或超时设置变化时，Agent 取消当前轮次，丢弃旧结果。停用探测后不再开始新的目标。Windows 正在执行的同步 ICMP 调用可能要等到单次超时才返回。
+
+本机文件描述符、内存、网络缓冲区耗尽或无法打开 ICMP 套接字时，Agent 跳过受影响目标的本次采样，保留 120 秒窗口内的有效历史。目标拒绝连接、超时和普通 DNS 解析失败仍计入失败率。
+
 资产清单和遥测共享 IPv4、IPv6 两个独立的观测缓存，同一地址族的并发查询共用一次探测。成功观测缓存 5 分钟，连续失败时分别等待 5 分钟、10 分钟，恢复后重置。一次上报只有一个地址采样时间，取已知地址中最早的观测时间；两族均失败时取最近一次失败的时间。运行时长仍保留单独的观测时间。
 
 另有两个独立于 Telemetry v3 的轻量资产机制：
