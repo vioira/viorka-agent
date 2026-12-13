@@ -3,34 +3,58 @@ on:
   push:
     branches: [main, codex/viorka-handoff-20261212]
   pull_request:
+  workflow_call:
+    outputs:
+      tested-sha:
+        description: Commit that passed every required job
+        value: ${{ jobs.gate.outputs.tested-sha }}
+permissions:
+  contents: read
 jobs:
   agent:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
-      - name: Format check
-        run: test -z "$(gofmt -l $(find . -name '*.go' -type f))"
+      - name: Format, version and example checks
+        run: |
+          set -euo pipefail
+          unformatted=$(git ls-files -z '*.go' | xargs -0 gofmt -l)
+          test -z "$unformatted"
+          python3 scripts/release.py --check-version
+          python3 -m json.tool examples/agent.example.json >/dev/null
+      - name: Check release workflows
+        run: |
+          python3 -m pip install PyYAML==6.0.2
+          python3 scripts/test_release_workflow.py
       - name: Installer checks
         run: scripts/check_installer.sh
-      - name: Test
+      - name: Release tests without race instrumentation
+        if: github.ref_type == 'tag'
+        run: go test ./...
+      - name: Race tests
         run: go test -race ./...
       - name: Vet
         run: go vet ./...
       - name: Generated protocol check
         run: python3 scripts/generate_protocol.py --schema protocol/v1/envelope.schema.json --check
-      - name: Cross-compile probe assets and tests
+      - name: Compile tests for every release platform
         run: |
           python3 scripts/build_linux.py --probes --tests
-          python3 scripts/build_linux.py --probes
-      - name: Compile Linux tests for all release targets
-        run: python3 scripts/build_linux.py --tests
-      - name: Build and smoke-test Linux assets with a temporary update trust root
+          python3 scripts/build_linux.py --tests
+      # Tags build these same targets once in release.yml and smoke-test
+      # the exact binaries to be signed, with the release public key.
+      - name: Build probes and smoke-test Linux assets with a temporary trust root
+        if: github.ref_type != 'tag'
         run: |
           set -euo pipefail
+          python3 scripts/build_linux.py --probes
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-user
           public=$(openssl genpkey -algorithm ED25519 | openssl pkey -pubout -outform DER | base64 -w0)
@@ -41,3 +65,26 @@ jobs:
     uses: ./.github/workflows/service-tests.yml
   native-probes:
     uses: ./.github/workflows/native-probes.yml
+  gate:
+    if: always()
+    needs: [agent, services, native-probes]
+    runs-on: ubuntu-latest
+    outputs:
+      tested-sha: ${{ steps.require.outputs.tested-sha }}
+    steps:
+      - name: Require all jobs including nested workflows
+        id: require
+        env:
+          AGENT: ${{ needs.agent.result }}
+          SERVICES: ${{ needs.services.result }}
+          NATIVE: ${{ needs.native-probes.result }}
+          SERVICES_SHA: ${{ needs.services.outputs.tested-sha }}
+          NATIVE_SHA: ${{ needs.native-probes.outputs.tested-sha }}
+        run: |
+          set -euo pipefail
+          test "$AGENT" = success
+          test "$SERVICES" = success
+          test "$NATIVE" = success
+          test "$SERVICES_SHA" = "$GITHUB_SHA"
+          test "$NATIVE_SHA" = "$GITHUB_SHA"
+          echo "tested-sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"

@@ -1,6 +1,10 @@
 name: Native probe checks
 on:
   workflow_call:
+    outputs:
+      tested-sha:
+        description: Commit checked on all native runners
+        value: ${{ jobs.gate.outputs.tested-sha }}
 permissions:
   contents: read
 jobs:
@@ -15,6 +19,9 @@ jobs:
       CGO_ENABLED: "0"
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
@@ -32,6 +39,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
@@ -55,3 +63,19 @@ jobs:
             for test in native-tests/*.test; do
               "$test" -test.v -test.timeout=2m -test.run '^Test(Native|ProbeInstall|InstallerOnlyReadsTokenFromStdin|OwnedServiceTemplates|IdentityPermissionsLockAndOrigin|ProbeOnly|ICMPEchoLoopback)'
             done
+  gate:
+    if: always()
+    needs: [counters, freebsd]
+    runs-on: ubuntu-latest
+    outputs:
+      tested-sha: ${{ steps.require.outputs.tested-sha }}
+    steps:
+      - id: require
+        env:
+          COUNTERS: ${{ needs.counters.result }}
+          FREEBSD: ${{ needs.freebsd.result }}
+        run: |
+          set -euo pipefail
+          test "$COUNTERS" = success
+          test "$FREEBSD" = success
+          echo "tested-sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"

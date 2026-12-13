@@ -1,6 +1,8 @@
 #!/usr/bin/env sh
 set -eu
 cd "$(dirname "$0")/.."
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
 step=0
 check() {
   step=$((step + 1))
@@ -17,7 +19,8 @@ check() {
   fi
 }
 check_format() {
-  if [ -n "$(gofmt -l $(find . -name '*.go' -type f))" ]; then
+  unformatted=$(gofmt -l .) || return 1
+  if [ -n "$unformatted" ]; then
     echo 'Go files need formatting (gofmt).' >&2
     return 1
   fi
@@ -41,6 +44,6 @@ check 'FreeBSD、macOS、Windows 测试编译' python3 scripts/build_linux.py --
 check 'FreeBSD、macOS、Windows 构建与平台校验' python3 scripts/build_linux.py --probes
 check 'Go 静态检查' go vet ./...
 check '协议生成一致性' python3 scripts/generate_protocol.py --schema protocol/v1/envelope.schema.json --check
-check '本机 Agent 构建' go build -o /tmp/viorka-scaffold-agent ./cmd/viorka-agent
+check '本机 Agent 构建' go build -o "$work/viorka-agent" ./cmd/viorka-agent
 check '示例配置 JSON' check_json
 echo 'Viorka Agent M0 check OK'

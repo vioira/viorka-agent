@@ -3,42 +3,39 @@ on:
   push:
     tags: ["v*"]
 permissions:
-  contents: write
+  contents: read
 jobs:
-  services:
-    uses: ./.github/workflows/service-tests.yml
-  native-probes:
-    uses: ./.github/workflows/native-probes.yml
+  ci:
+    if: github.event.deleted == false
+    uses: ./.github/workflows/ci.yml
   release:
-    needs: [services, native-probes]
+    needs: ci
+    if: needs.ci.result == 'success' && needs.ci.outputs.tested-sha == github.sha
+    permissions:
+      contents: write
     environment: release
     runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
-      - name: Installer checks
-        run: |
-          sh -n install.sh
-          python3 scripts/test_install.py
-          python3 scripts/test_native_install.py
-          python3 scripts/test_services.py
-          python3 scripts/test_uninstall.py
-          python3 scripts/test_release.py
       - name: Verify release version
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 scripts/release.py --check-version --tag "$RELEASE_TAG"
           version=$(go run ./cmd/viorka-agent version | awk '{print $2}')
           test "$RELEASE_TAG" = "v$version"
-      - name: Test
-        run: go test ./...
       - name: Build and smoke-test Linux release assets
         env:
           PUBLIC_KEY: ${{ vars.AGENT_UPDATE_PUBLIC_KEY }}
-          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           test -n "$PUBLIC_KEY"
@@ -48,11 +45,17 @@ jobs:
           python3 scripts/build_linux.py --output dist --public-key "$PUBLIC_KEY" --smoke "${RELEASE_TAG#v}"
       - name: Build native probe assets
         run: python3 scripts/build_linux.py --probes --output dist
+      - name: Require current tag to match tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git -c credential.helper='!gh auth git-credential' fetch --no-tags --depth=1 origin "refs/tags/$RELEASE_TAG"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$GITHUB_SHA"
       - name: Sign release assets
         env:
           SIGNING_KEY: ${{ secrets.AGENT_UPDATE_SIGNING_KEY }}
           PUBLIC_KEY: ${{ vars.AGENT_UPDATE_PUBLIC_KEY }}
-          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           umask 077
@@ -72,10 +75,16 @@ jobs:
             test "$(wc -c < "dist/$asset.sig")" -eq 64
             openssl pkeyutl -verify -inkey "$key" -rawin -in "$manifest" -sigfile "dist/$asset.sig"
           done
+      - name: Recheck tag before creating or updating the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git -c credential.helper='!gh auth git-credential' fetch --no-tags --depth=1 origin "refs/tags/$RELEASE_TAG"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$GITHUB_SHA"
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           flags=()
           if [[ "${RELEASE_TAG%%+*}" == *-* ]]; then

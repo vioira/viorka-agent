@@ -159,12 +159,14 @@ def choose_version(current):
     return selected
 
 
-def sync_remote(remote, branch):
-    # Fetch the configured push destination too: a separate push URL must not
-    # bypass branch/tag checks performed against a different fetch destination.
+def release_url(remote):
     urls = git('remote', 'get-url', '--push', '--all', remote).splitlines()
     if len(urls) != 1 or urls[0] != git('remote', 'get-url', remote):
         raise ValueError("发布要求远端只有一个且与 fetch URL 相同的 push URL")
+    return urls[0]
+
+
+def sync_remote(remote, branch):
     run('git', 'fetch', '--prune', '--tags', remote,
         f'+refs/heads/*:refs/remotes/{remote}/*')
     ref = f'refs/remotes/{remote}/{branch}'
@@ -188,7 +190,65 @@ def ensure_newer_than_tags(version):
             raise ValueError(f"发布版本必须高于已有版本 {tag}")
 
 
-def main():
+def check_versions(tag=None):
+    declarations = DECLARATION.findall((ROOT / VERSION_FILE).read_text())
+    if len(declarations) != 1:
+        raise ValueError("未找到唯一版本声明")
+    version = normalize_version(declarations[0])
+    if declarations[0] != version or (tag is not None and tag != "v" + version):
+        raise ValueError("发布标签与 Agent 版本不一致")
+    return version
+
+
+def fast_checks():
+    files = git("ls-files", "-z", "--", "*.go").rstrip("\0").split("\0")
+    unformatted = run("gofmt", "-l", *files, capture=True)
+    if unformatted:
+        raise ValueError(f"请先运行 gofmt 修正以下文件\n{unformatted}")
+    run_stage("校验安装脚本语法", "sh", "-n", "install.sh")
+    run_stage("编译版本包", "go", "build", "./internal/version")
+
+
+def full_checks():
+    run_stage("完整验证与全平台构建", "sh", "scripts/validate.sh", progress=True)
+
+
+def confirm(current, version, changed, remote, branch, remote_ref):
+    tag = f"v{version}"
+    if changed:
+        heading("版本文件变更")
+        run("git", "--no-pager", "diff", "--", VERSION_FILE)
+    heading("发布确认")
+    display_version = version_label(version) if current == version else f"{version_label(current)} → {version_label(version)}"
+    print(f"  版本  {display_version}")
+    prerelease = SEMVER.fullmatch(version)[4] is not None
+    print("  类型  " + style("预发布（不替换 Latest）" if prerelease else "正式版",
+                              "warning" if prerelease else "success"))
+    print(f"  目标  {style(remote + '/' + branch)}")
+    print(f"  标签  {version_label(version)}")
+    print(style("  推送后由 GitHub Actions 对标签提交执行全量检查，通过后构建并签名各平台产物，自动公开发布 Release。", "muted"))
+    print("\n  待推送提交：")
+    commits = git('--no-pager', 'log', '--format=%h %s',
+                  f'{remote_ref}..HEAD' if remote_ref else 'HEAD')
+    for line in commits.splitlines():
+        print(f"    {line}")
+    if not commits:
+        print(style("    无", "muted"))
+    if changed:
+        print(style(f"    + 版本提交 chore: release {tag}（确认后创建）", "muted"))
+    return input("\n" + style("确认提交、打标签并推送？") + " " + style("[y/N]", "warning") + ": ").strip().lower() == "y"
+
+
+def write_file(path, content):
+    # An interrupt must never leave a truncated version file.
+    with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+        temp = Path(directory) / path.name
+        temp.write_text(content)
+        temp.chmod(path.stat().st_mode)
+        temp.replace(path)
+
+
+def main(*, full=False):
     if git("status", "--porcelain"):
         raise ValueError("工作区不干净，请先提交或自行保存改动（包括未跟踪文件）")
     branch = git("symbolic-ref", "--quiet", "--short", "HEAD")
@@ -197,10 +257,7 @@ def main():
     head = git("rev-parse", "HEAD")
     path = ROOT / VERSION_FILE
     original = path.read_text()
-    declarations = DECLARATION.findall(original)
-    if len(declarations) != 1:
-        raise ValueError("未找到唯一版本声明")
-    current = declarations[0]
+    current = check_versions()
     remotes = git("remote").splitlines()
     if not remotes:
         raise ValueError("未配置 Git 远端，请先添加发布远端")
@@ -212,6 +269,7 @@ def main():
         remote = input(f"推送远端 [{default}]: ").strip() or default
     if remote not in remotes or remote.startswith("-"):
         raise ValueError("请选择已配置的 Git 远端")
+    destination = release_url(remote)
     remote_ref = sync_remote(remote, branch)
     version = choose_version(current)
     if version is None:
@@ -221,47 +279,40 @@ def main():
     ensure_tag_available(remote, tag)
     ensure_newer_than_tags(version)
     updated = DECLARATION.sub(f'const Version = "{version}"', original)
-    path.write_text(updated)
-    heading("发布前检查")
-    print(style("  详细日志仅在失败时展示。", "muted"), flush=True)
-    run_stage("完整验证与全平台构建", "sh", "scripts/validate.sh", progress=True)
-    print(style("\n  ✓ 全部检查通过", "success") +
-          style("，尚未提交、打标签或推送。", "muted"), flush=True)
-    if updated != original:
-        heading("版本文件变更")
-        run("git", "--no-pager", "diff", "--", VERSION_FILE)
-    heading("发布确认")
-    display_version = version_label(version) if current == version else f"{version_label(current)} → {version_label(version)}"
-    print(f"  版本  {display_version}")
-    prerelease = SEMVER.fullmatch(version)[4] is not None
-    print("  类型  " + style("预发布（不替换 Latest）" if prerelease else "正式版",
-                              "warning" if prerelease else "success"))
-    print(f"  目标  {style(remote + '/' + branch)}")
-    print(f"  标签  {version_label(version)}")
-    print(style("  推送后由 GitHub Actions 构建并签名各平台产物，自动公开发布 Release。", "muted"))
-    print("\n  待推送提交：")
-    commits = git('--no-pager', 'log', '--format=%h %s',
-                  f'{remote_ref}..HEAD' if remote_ref else 'HEAD')
-    for line in commits.splitlines():
-        print(f"    {line}")
-    if not commits:
-        print(style("    无", "muted"))
-    if updated != original:
-        print(style(f"    + 版本提交 chore: release {tag}（确认后创建）", "muted"))
-    if input("\n" + style("确认提交、打标签并推送？") + " " + style("[y/N]", "warning") + ": ").strip().lower() != "y":
-        print(style("已取消；版本文件改动保留，未提交、未创建标签、未推送。", "muted"))
-        return
-    if git("rev-parse", "HEAD") != head or git("symbolic-ref", "--short", "HEAD") != branch:
-        raise ValueError("验证期间 HEAD 或分支发生变化，请重新执行")
-    expected_status = f"M {VERSION_FILE}" if updated != original else ""
-    if git("status", "--porcelain") != expected_status or path.read_text() != updated:
-        raise ValueError("验证期间工作区发生额外变化，请重新检查")
-    ensure_tag_available(remote, tag)
-    sync_remote(remote, branch)
-    ensure_newer_than_tags(version)
-    if updated != original:
-        run("git", "add", "--", VERSION_FILE)
-        run("git", "commit", "-m", f"chore: release {tag}")
+    if path.is_symlink() or path.read_text() != original:
+        raise ValueError("版本文件发生额外变化，请重新检查")
+    changed = updated != original
+    try:
+        if changed:
+            write_file(path, updated)
+        check_versions(tag)
+        heading("本地全量检查" if full else "本地快速预检")
+        if full:
+            full_checks()
+        else:
+            fast_checks()
+        print(style("  ✓ 本地检查通过，尚未提交、打标签或推送。", "success"), flush=True)
+        if not confirm(current, version, changed, remote, branch, remote_ref):
+            print(style("已取消，未提交、未创建标签、未推送。", "muted"))
+            return
+        if release_url(remote) != destination:
+            raise ValueError("验证期间远端地址发生变化，请重新检查")
+        ensure_tag_available(remote, tag)
+        sync_remote(remote, branch)
+        ensure_newer_than_tags(version)
+        if git("rev-parse", "HEAD") != head or git("symbolic-ref", "--short", "HEAD") != branch:
+            raise ValueError("验证期间 HEAD 或分支发生变化，请重新执行")
+        expected_status = f"M {VERSION_FILE}" if changed else ""
+        if (git("status", "--porcelain") != expected_status or git("diff", "--cached", "--name-only")
+                or path.read_text() != updated):
+            raise ValueError("验证期间工作区发生额外变化，请重新检查")
+        if changed:
+            run("git", "commit", "--only", "-m", f"chore: release {tag}", "--", VERSION_FILE)
+    finally:
+        # Restore only our own preview, never a completed commit or a concurrent edit.
+        if (changed and git("rev-parse", "HEAD") == head and git("branch", "--show-current") == branch
+                and path.is_file() and not path.is_symlink() and path.read_bytes() == updated.encode()):
+            write_file(path, original)
     if git("status", "--porcelain") or path.read_text() != updated:
         raise ValueError("提交后工作区或版本变化，请检查后重新发布")
     run("git", "tag", "-a", tag, "-m", f"Release {tag}")
@@ -277,11 +328,19 @@ def main():
 
 
 if __name__ == "__main__":
-    argparse.ArgumentParser(description="交互选择版本、验证、提交并推送 main 和标签，触发多架构构建并自动公开发布 Release。",
-                            epilog="请先提交开发改动。支持补丁/次版本/主版本、自定义、预发布递增及转正式版。").parse_args()
+    parser = argparse.ArgumentParser(description="交互选择版本，本地快速预检后确认并原子推送 main 和标签。")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--full", action="store_true", help="在确认前执行完整本地验证与发布构建")
+    mode.add_argument("--check-version", action="store_true", help="只校验版本，不进入发布流程")
+    parser.add_argument("--tag", help="与 --check-version 一起校验发布标签")
+    args = parser.parse_args()
+    if args.tag is not None and not args.check_version:
+        parser.error("--tag 需要与 --check-version 一起使用")
     try:
-        main()
+        if args.check_version:
+            check_versions(args.tag)
+        else:
+            main(full=args.full)
     except (ValueError, OSError, subprocess.CalledProcessError, EOFError, KeyboardInterrupt) as exc:
-        print(style(f"发布未完成：{exc}。", "error", stream=sys.stderr), file=sys.stderr)
-        print("已有本地改动、提交和标签会保留，不自动回滚。", file=sys.stderr)
+        print(style(f"发布未完成：{str(exc) or '操作中断'}。", "error", stream=sys.stderr), file=sys.stderr)
         sys.exit(1)

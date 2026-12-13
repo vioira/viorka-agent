@@ -11,7 +11,8 @@ make doctor      # 默认目标：运行本机基础信息检查
 make test        # go test ./...
 make fmt-check   # 检查所有 .go 文件是否符合 gofmt
 make build       # CGO_ENABLED=0 静态构建 bin/viorka-agent
-make release     # 启动交互式发布流程（scripts/release.py）
+make release       # 快速预检后交互确认发布
+make release-full  # 本地全量验证后交互确认发布
 ```
 
 ### 完整本地验证脚本
@@ -27,7 +28,7 @@ make release     # 启动交互式发布流程（scripts/release.py）
 3. `python3 scripts/test_install.py`（安装器离线回归：真实 shell、PTY、权限与 SHA-256）
 4. `python3 scripts/test_services.py`（systemd、OpenRC、procd 和 DSM 服务模板保护与错误处理回归，含 BusyBox 参数兼容）
 5. `python3 scripts/test_uninstall.py`（卸载保护、数据保留与锁回归）
-6. `python3 scripts/test_release.py`（交互式发布脚本临时仓库回归）
+6. `python3 scripts/test_release.py`（含 Make 入口、取消、失败与 SIGINT 的临时仓库回归）
 7. `go test ./...`
 8. `python3 scripts/build_linux.py --tests` 逐个编译八种 Linux 发行架构的全包测试二进制
 9. `python3 scripts/build_linux.py` 静态构建同一组 Linux 目标并用 `go version -m` 验证构建参数
@@ -36,7 +37,7 @@ make release     # 启动交互式发布流程（scripts/release.py）
 12. `python3 scripts/build_linux.py --probes` 构建并核对这六个目标的系统、架构和 ABI
 13. `go vet ./...`
 14. `python3 scripts/generate_protocol.py --schema protocol/v1/envelope.schema.json --check`
-15. `go build -o /tmp/viorka-scaffold-agent ./cmd/viorka-agent`
+15. 在独立临时目录中构建 `./cmd/viorka-agent`
 16. `python3 -m json.tool examples/agent.example.json`
 
 并发、连接或状态机改动另需运行：
@@ -95,27 +96,22 @@ python3 scripts/build_linux.py --probes --output dist
 
 | 工作流 | 触发条件 | 覆盖范围 |
 | --- | --- | --- |
-| `.github/workflows/ci.yml` | 推送 `main` / PR | `gofmt`、安装/服务/卸载/发布 Python 回归、`go test -race ./...`、`go vet`、协议生成检查、八个 Linux 目标的测试编译、构建和版本与能力冒烟（含 QEMU），六个原生探针目标的构建与测试编译，并调用服务与原生工作流 |
-| `.github/workflows/native-probes.yml` | 被 `ci.yml` / `release.yml` 调用 | macOS、Windows 和 FreeBSD 14 虚拟机的计数器、回环、临时状态和服务夹具。Windows 另跑 `scripts/test_native_install.ps1` 离线校验版本、摘要及令牌入口。不会安装系统服务 |
-| `.github/workflows/service-tests.yml` | 被 `ci.yml` / `release.yml` 调用 | Ubuntu 24.04 真实 systemd 服务与更新回滚测试、Alpine 3.22 真实 OpenRC 服务与更新回滚测试、Alpine 3.21 `amd64`/`arm64`（QEMU）真实 OpenRC 引擎生命周期夹具测试，并通过 `scripts/test_dsm_linux.sh` 在隔离容器中用模拟 DSM 标记验证真实 Agent 启停、升级后重启和卸载 |
-| `.github/workflows/release.yml` | 推送 `v*` 标签 | 先跑完 `service-tests.yml` 与安装器/单测，核对标签与 `internal/version/version.go` 一致，使用 `release` Environment 的 `AGENT_UPDATE_SIGNING_KEY` / `AGENT_UPDATE_PUBLIC_KEY` 完成 14 个目标的构建、签名验签和发布，每种含程序、`.sha256` 与 `.sig`。只有 Linux amd64 和 arm64 嵌入公钥 |
+| `.github/workflows/ci.yml` | 推送 `main` 或 `codex/viorka-handoff-20261212`、PR、标签工作流调用 | `gofmt`、安装/服务/卸载/发布 Python 回归、`go test -race ./...`、`go vet`、协议生成检查、14 个目标的测试编译、服务和原生工作流。分支与 PR 还用临时公钥构建并对 Linux 产物做 QEMU 冒烟，构建六个原生探针。标签运行另跑普通 Go 测试，产物构建与冒烟在签名前完成 |
+| `.github/workflows/native-probes.yml` | 被 `ci.yml` 调用 | macOS、Windows 和 FreeBSD 14 虚拟机的计数器、回环、临时状态和服务夹具。Windows 另跑 `scripts/test_native_install.ps1` 离线校验版本、摘要及令牌入口。不会安装系统服务 |
+| `.github/workflows/service-tests.yml` | 被 `ci.yml` 调用 | Ubuntu 24.04 真实 systemd 服务与更新回滚测试、Alpine 3.22 真实 OpenRC 服务与更新回滚测试、Alpine 3.21 `amd64`/`arm64`（QEMU）真实 OpenRC 引擎生命周期夹具测试，并通过 `scripts/test_dsm_linux.sh` 在隔离容器中用模拟 DSM 标记验证真实 Agent 启停、升级后重启和卸载 |
+| `.github/workflows/release.yml` | 推送 `v*` 标签 | 直接调用该提交的 `ci.yml`，核对标签与 `internal/version/version.go` 一致，使用 `release` Environment 的 `AGENT_UPDATE_SIGNING_KEY` / `AGENT_UPDATE_PUBLIC_KEY` 完成 14 个目标的构建、签名验签和发布，每种含程序、`.sha256` 与 `.sig`。只有 Linux amd64 和 arm64 嵌入公钥 |
 
 ## 4. 交互式发布流程
 
-版本号唯一定义于 `internal/version/version.go` 的 `Version` 常量。发布前确保位于 `main` 分支、工作区干净且具备远端推送权限：
+版本以 `internal/version/version.go` 中的 `Version` 为准。两个入口都会在最终确认后提交、打标签并推送。日常验证请单独执行 `scripts/validate.sh`。
 
-```bash
-make release
-# 或 python3 scripts/release.py（支持 NO_COLOR=1）
-```
+1. 在干净的 `main` 上运行 `make release`（`python3 scripts/release.py`）。脚本核对推送和抓取地址、远端分支和标签，拒绝落后、分叉、重复标签和版本倒退。可选择补丁、次版本、主版本、自定义、当前版本、预发布递增或转正式版。
+2. 默认检查候选版本与标签、全部受跟踪 Go 文件的格式和语法、`sh -n install.sh`，只编译 `./internal/version`。选择 `make release-full`（`python3 scripts/release.py --full`）会在确认前执行上文的 16 项完整验证，包括所有平台的构建和测试编译。
+3. 检查失败、取消或在提交前按 Ctrl-C 时，脚本只还原自己写入且未被其他进程改动的版本预览。确认后再次核对远端、分支、HEAD、标签和工作区。版本有变化才提交，附注标签和 `main` 通过 `git push --atomic` 一同推送。推送失败会保留本地提交和标签，重试前请先核实远端状态。
+4. 两种模式都必须通过标签工作流的全量检查。服务和原生工作流各自校验所有任务结果，CI 汇总时同时核对成功状态和提交 SHA。任何依赖失败、取消、跳过或返回其他 SHA，发布任务均不能进入 `release` 环境。
+5. 发布任务核对源码和二进制版本，用正式公钥构建并冒烟验证 8 个 Linux 目标，另构建 6 个原生探针。签名和上传前分别重新核对远端标签指向。只有签名步骤读取私钥，逐件验签后才自动公开发布或更新同一标签的资产。预发布使用 `--prerelease --latest=false`。建议在 GitHub 为 `v*` 配置禁止更新和删除的标签规则，防止最终核对与上传之间发生变更。
 
-脚本流程：
-
-1. 校验位于 `main`、工作区无未提交改动、远端仅单一 push URL 且与 fetch URL 一致，同步远端分支与标签，拒绝本地落后或分叉。
-2. 交互式选择版本号（补丁/次版本/主版本/自定义/当前版本/预发布递增/转正式版），拒绝版本倒退与重复标签。
-3. 更新 `internal/version/version.go`，自动运行 `./scripts/validate.sh`，其中包含所有发行目标的测试编译、构建和平台校验。
-4. 展示变更摘要与待推送提交，输入 `y`/`Y` 确认后再次校验远端状态，随后创建 `chore: release vX.Y.Z` 提交、附注标签并执行 `git push --atomic` 原子推送。
-5. GitHub Actions 完成测试与签名构建后自动公开发布 Release；含预发布后缀的标签自动标记为 prerelease，不覆盖 Latest。
+`python3 scripts/test_release_workflow.py` 可离线验证工作流依赖和标签复核逻辑。该项由 CI 单独安装 `PyYAML==6.0.2` 后执行，常规本地发布脚本不依赖 PyYAML。
 
 ## 5. 验收与测试边界
 

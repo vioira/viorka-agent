@@ -1,8 +1,11 @@
-.PHONY: doctor test fmt-check build release
+.PHONY: doctor test fmt-check build release release-full
 .DEFAULT_GOAL := doctor
 
 release:
 	python3 scripts/release.py
+
+release-full:
+	python3 scripts/release.py --full
 
 doctor:
 	go run ./cmd/viorka-agent doctor

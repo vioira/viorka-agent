@@ -12,6 +12,7 @@ from unittest.mock import patch
 sys.dont_write_bytecode = True
 import build_linux
 import release
+from test_release_entry import ReleaseEntryTests
 
 
 class LinuxBuildTests(unittest.TestCase):
@@ -106,7 +107,7 @@ class ReleaseTests(unittest.TestCase):
         def run(*args, **kwargs):
             # Validation/build behavior is tested separately by validate.sh itself.
             # All Git mutations, refs and transport here are real.
-            if args[0] in ('sh', 'go'):
+            if args[0] in ('sh', 'gofmt', 'go'):
                 if self.fail_validation:
                     raise subprocess.CalledProcessError(1, args)
                 return None
@@ -128,6 +129,11 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 release.normalize_version(value)
 
+    def test_tag_mismatch_rejected(self):
+        with self.assertRaisesRegex(ValueError, '标签'):
+            release.check_versions('v9.0.0')
+        self.assertEqual(release.check_versions('v0.1.0-bate.1'), '0.1.0-bate.1')
+
     def test_publish(self):
         self.invoke(['4', '0.2.0-bate.1', 'y'])
         self.assertIn('"0.2.0-bate.1"', self.version.read_text())
@@ -140,11 +146,48 @@ class ReleaseTests(unittest.TestCase):
         self.invoke(['5', 'Y'])
         self.assertEqual(release.git('rev-parse', 'HEAD'), self.head)
 
-    def test_cancel_keeps_edit_without_tag(self):
-        self.invoke(['4', '0.2.0', ''])
-        self.assertIn('"0.2.0"', self.version.read_text())
+    def assert_unchanged(self):
+        self.assertEqual(release.git('status', '--porcelain'), '')
         self.assertEqual(release.git('rev-parse', 'HEAD'), self.head)
         self.assertEqual(release.git('tag'), '')
+        self.assertEqual(release.git('ls-remote', 'origin'), '')
+
+    def test_cancel_restores_original_without_tag(self):
+        for answer in ['', KeyboardInterrupt(), EOFError()]:
+            with self.subTest(answer=answer):
+                expected = self.assertRaises(type(answer)) if answer else contextlib.nullcontext()
+                with expected:
+                    self.invoke(['4', '0.2.0', answer])
+                self.assert_unchanged()
+
+    def test_preserves_concurrent_edit(self):
+        def answer(prompt):
+            if '[y/N]' in prompt:
+                self.version.write_text('concurrent edit')
+                return 'y'
+            return '1'
+
+        with self.assertRaisesRegex(ValueError, '额外变化'):
+            self.invoke(answer)
+        self.assertEqual(self.version.read_text(), 'concurrent edit')
+        self.assertEqual(release.git('diff', '--name-only'), release.VERSION_FILE)
+        self.assertEqual(release.git('tag'), '')
+        self.assertEqual(release.git('ls-remote', 'origin'), '')
+
+    def test_remote_replaced_during_confirmation(self):
+        other = self.repo.parent / 'other.git'
+        release.git('init', '--bare', str(other))
+
+        def answer(prompt):
+            if '[y/N]' in prompt:
+                release.git('remote', 'set-url', 'origin', str(other))
+                return 'y'
+            return '1'
+
+        with self.assertRaisesRegex(ValueError, '远端地址'):
+            self.invoke(answer)
+        self.assert_unchanged()
+        self.assertEqual(release.git('ls-remote', str(self.remote)), '')
 
     def test_dirty_worktree(self):
         (self.repo / 'untracked').write_text('keep me')
@@ -168,8 +211,7 @@ class ReleaseTests(unittest.TestCase):
         self.fail_validation = True
         with self.assertRaises(subprocess.CalledProcessError):
             self.invoke(['4', '0.2.0'])
-        self.assertEqual(release.git('tag'), '')
-        self.assertEqual(release.git('rev-parse', 'HEAD'), self.head)
+        self.assert_unchanged()
 
     def test_failed_push_keeps_local_tag(self):
         hook = self.remote / 'hooks' / 'pre-receive'
@@ -179,6 +221,16 @@ class ReleaseTests(unittest.TestCase):
             self.invoke(['4', '0.2.0', 'y'])
         self.assertEqual(release.git('tag'), 'v0.2.0')
         self.assertEqual(release.git('ls-remote', 'origin'), '')
+
+    def test_tag_rejection_also_blocks_branch_push(self):
+        # Unlike pre-receive, update can reject just one ref of a non-atomic push.
+        hook = self.remote / 'hooks' / 'update'
+        hook.write_text('#!/bin/sh\ntest "$1" != refs/tags/v0.2.0\n')
+        hook.chmod(0o755)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.invoke(['4', '0.2.0', 'y'])
+        self.assertEqual(release.git('tag'), 'v0.2.0')
+        self.assertEqual(release.git('ls-remote', '--refs', 'origin'), '')
 
     def test_detached_head(self):
         release.git('checkout', '--detach')
