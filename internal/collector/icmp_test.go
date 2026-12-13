@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"runtime"
 	"syscall"
 	"testing"
 	"time"
@@ -19,7 +20,8 @@ func TestICMPEchoLoopback(t *testing.T) {
 			if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EAFNOSUPPORT) {
 				t.Skip(err)
 			}
-			if err != nil || ms <= 0 {
+			// A successful Windows loopback echo can finish within one clock tick.
+			if err != nil || ms < 0 || (ms == 0 && runtime.GOOS != "windows") {
 				t.Fatalf("RTT %f: %v", ms, err)
 			}
 		})
