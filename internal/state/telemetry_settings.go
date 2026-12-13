@@ -7,10 +7,22 @@ import (
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
-// ReadTelemetrySettings reads only the fixed v3 settings file. It does not
-// relax legacy decoding or permit remotely supplied state paths.
+const (
+	TelemetrySettingsFile            = "node-telemetry-settings.json"
+	TelemetryConcurrencySettingsFile = "node-telemetry-settings-concurrency.json"
+)
+
 func (s *Store) ReadTelemetrySettings(value any) error {
-	f, err := s.openRead("node-telemetry-settings.json", v1.TelemetryMaxFrameBytes)
+	return s.readTelemetrySettings(TelemetrySettingsFile, value)
+}
+
+func (s *Store) ReadTelemetryConcurrencySettings(value any) error {
+	return s.readTelemetrySettings(TelemetryConcurrencySettingsFile, value)
+}
+
+// Both fixed v3 snapshots use the same private-file and strict decoding rules.
+func (s *Store) readTelemetrySettings(name string, value any) error {
+	f, err := s.openRead(name, v1.TelemetryMaxFrameBytes)
 	if err != nil {
 		return err
 	}

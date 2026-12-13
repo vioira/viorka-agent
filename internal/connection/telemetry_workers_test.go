@@ -280,6 +280,32 @@ func TestEngineProfileOnlySuppressesInheritedProbeTargets(t *testing.T) {
 			if !sources.probeEnabled() {
 				t.Fatal("explicit per-node probe was ignored")
 			}
+			changed := func() bool {
+				select {
+				case <-sources.probeChanged:
+					return true
+				default:
+					return false
+				}
+			}
+			if !changed() {
+				t.Fatal("no notification for new targets")
+			}
+			updated := *custom
+			if tt.cfg.LowResource() {
+				updated.Concurrency = 11
+			} else {
+				updated.LowResourceConcurrency = 5
+			}
+			sources.configureProbe(&updated)
+			if changed() {
+				t.Fatal("inactive concurrency setting restarted the round")
+			}
+			updated.Concurrency, updated.LowResourceConcurrency = 11, 5
+			sources.configureProbe(&updated)
+			if !changed() {
+				t.Fatal("active concurrency setting did not restart the round")
+			}
 			sources.configureProbe(&v1.TelemetryTCPProbeSettings{Targets: []string{}})
 			if sources.probeEnabled() {
 				t.Fatal("explicit per-node disable was ignored")

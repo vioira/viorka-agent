@@ -122,7 +122,7 @@ func TestProbeOnlySession(t *testing.T) {
 						t.Errorf("unexpected engine capability %q", capability)
 					}
 				}
-				for _, capability := range []string{"node.inspect", "node.inventory.v1", "node.cpu_cores.v1", v1.TelemetryCapability, v1.TrafficCapability, v1.TCPProbeCapability, v1.ICMPProbeCapability} {
+				for _, capability := range []string{"node.inspect", "node.inventory.v1", "node.cpu_cores.v1", v1.TelemetryCapability, v1.TrafficCapability, v1.TCPProbeCapability, v1.TCPProbeConcurrencyCapability, v1.ICMPProbeCapability} {
 					if !slices.Contains(hello.Capabilities, capability) {
 						t.Errorf("missing node capability %q", capability)
 					}

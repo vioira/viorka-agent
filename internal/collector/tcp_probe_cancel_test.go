@@ -12,14 +12,15 @@ import (
 )
 
 func TestTCPProbeReconfigureCancelsRound(t *testing.T) {
-	initial := &config.TCPProbe{Targets: []string{"one.example:443", "two.example:443"}, TimeoutMS: 1000}
+	initial := &config.TCPProbe{Targets: []string{"one.example:443", "two.example:443"}, TimeoutMS: 1000, Concurrency: 1}
 	for _, tc := range []struct {
 		name string
 		next *config.TCPProbe
 	}{
 		{"disabled", nil},
-		{"targets", &config.TCPProbe{Targets: []string{"new.example:443"}, TimeoutMS: 1000}},
-		{"timeout", &config.TCPProbe{Targets: initial.Targets, TimeoutMS: 500}},
+		{"targets", &config.TCPProbe{Targets: []string{"new.example:443"}, TimeoutMS: 1000, Concurrency: 1}},
+		{"timeout", &config.TCPProbe{Targets: initial.Targets, TimeoutMS: 500, Concurrency: 1}},
+		{"concurrency", &config.TCPProbe{Targets: initial.Targets, TimeoutMS: 1000, Concurrency: 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

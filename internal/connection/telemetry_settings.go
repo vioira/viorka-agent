@@ -35,24 +35,30 @@ type telemetrySettings struct {
 
 func loadTelemetrySettings(store *state.Store, id state.Identity) (*telemetrySettings, error) {
 	settings := &telemetrySettings{panel: id.PanelURL, node: id.NodeID, write: store.Write}
-	// Older files can contain capability flags. They have no bearing on the
-	// configuration or whether a received revision conflicts with it.
-	var saved struct {
-		savedTelemetrySettings
-		ICMPProbes        bool `json:"icmp_probes"`
-		ExpandedTCPProbes bool `json:"expanded_tcp_probes"`
+	// A rollback can advance the old snapshot. Validate both before picking
+	// the newest revision, even if one is stale.
+	for _, read := range []func(any) error{store.ReadTelemetrySettings, store.ReadTelemetryConcurrencySettings} {
+		var saved struct {
+			savedTelemetrySettings
+			// Earlier versions persisted these capability flags.
+			ICMPProbes        bool `json:"icmp_probes"`
+			ExpandedTCPProbes bool `json:"expanded_tcp_probes"`
+		}
+		if err := read(&saved); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return nil, fmt.Errorf("load telemetry settings: %w", err)
+		}
+		if saved.PanelURL != id.PanelURL || saved.NodeID != id.NodeID || saved.Settings.Validate() != nil {
+			return nil, fmt.Errorf("telemetry settings identity or values invalid")
+		}
+		current := settings.current
+		if current == nil || saved.Settings.Revision > current.Revision {
+			settings.current = &saved.Settings
+		} else if saved.Settings.Revision == current.Revision && !sameTelemetrySettings(saved.Settings, *current) {
+			return nil, fmt.Errorf("conflicting saved telemetry settings revision %d", current.Revision)
+		}
 	}
-	err := store.ReadTelemetrySettings(&saved)
-	if errors.Is(err, os.ErrNotExist) {
-		return settings, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("load telemetry settings: %w", err)
-	}
-	if saved.PanelURL != id.PanelURL || saved.NodeID != id.NodeID || saved.Settings.Validate() != nil {
-		return nil, fmt.Errorf("telemetry settings identity or values invalid")
-	}
-	settings.current = &saved.Settings
 	return settings, nil
 }
 func (s *telemetrySettings) apply(next v1.TelemetrySettings) v1.TelemetrySettingsResult {
@@ -80,7 +86,13 @@ func (s *telemetrySettings) apply(next v1.TelemetrySettings) v1.TelemetrySetting
 			}
 		}
 		if !identical {
-			if err := s.write("node-telemetry-settings.json", savedTelemetrySettings{PanelURL: s.panel, NodeID: s.node, Settings: next}); err != nil {
+			// Old Agents strictly decode the original file before connecting.
+			// Publish a single complete revision, never a pair of partial writes.
+			name := state.TelemetrySettingsFile
+			if probe := next.TcpProbe; probe != nil && (probe.Concurrency != 0 || probe.LowResourceConcurrency != 0) {
+				name = state.TelemetryConcurrencySettingsFile
+			}
+			if err := s.write(name, savedTelemetrySettings{PanelURL: s.panel, NodeID: s.node, Settings: next}); err != nil {
 				result.ErrorCode = "persist_failed"
 				return result
 			}
@@ -118,7 +130,9 @@ func sameTelemetrySettings(a, b v1.TelemetrySettings) bool {
 		return left == right
 	}
 	// An empty optional names array is omitted by the durable JSON encoder.
-	return left.UseGlobal == right.UseGlobal && slices.Equal(left.Targets, right.Targets) && slices.Equal(left.Names, right.Names)
+	return left.UseGlobal == right.UseGlobal &&
+		left.Concurrency == right.Concurrency && left.LowResourceConcurrency == right.LowResourceConcurrency &&
+		slices.Equal(left.Targets, right.Targets) && slices.Equal(left.Names, right.Names)
 }
 
 // telemetryCadence contains deadlines only, never data baselines. Its owner

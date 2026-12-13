@@ -14,6 +14,7 @@ import (
 func TestTCPProbeLocalErrorsPreserveHistory(t *testing.T) {
 	p := probeForTest()
 	p.settings.Targets = []string{"one.example:443", "two.example:80"}
+	p.settings.Concurrency = 1 // The dial stub advances the shared test clock.
 	clock := time.Now()
 	p.now = func() time.Time { return clock }
 	var dialErr error

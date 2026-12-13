@@ -32,6 +32,9 @@ func DefaultTelemetrySettings() TelemetrySettings {
 }
 func (s TelemetrySettings) Validate() error {
 	if s.TcpProbe != nil {
+		if s.TcpProbe.Concurrency > MaxTCPProbeConcurrency || s.TcpProbe.LowResourceConcurrency > MaxTCPProbeConcurrency {
+			return errors.New("invalid tcp_probe concurrency")
+		}
 		if err := ValidateTCPProbeNames(s.TcpProbe.Targets, s.TcpProbe.Names); err != nil {
 			return err
 		}

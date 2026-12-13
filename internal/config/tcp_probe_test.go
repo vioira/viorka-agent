@@ -2,8 +2,36 @@ package config
 
 import (
 	"fmt"
+	"slices"
 	"testing"
+
+	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
+
+func TestProbeSettingsLocalFallbackAndGlobalProfile(t *testing.T) {
+	local := &TCPProbe{Targets: []string{"local.example:443"}, TimeoutMS: 400}
+	inherited := &v1.TelemetryTCPProbeSettings{
+		Targets: []string{"global.example:443"}, UseGlobal: true, Concurrency: 11, LowResourceConcurrency: 5,
+	}
+	for _, tc := range []struct {
+		cfg               Local
+		fallback, managed uint64
+		targets           []string
+	}{
+		{Local{TCPProbe: local}, 8, 11, inherited.Targets},
+		{Local{ProbeOnly: true, TCPProbe: local}, 2, 5, inherited.Targets},
+		{Local{Engine: "realm", TCPProbe: local}, 2, 5, local.Targets},
+	} {
+		old := tc.cfg.ProbeSettings(nil)
+		if old.Concurrency != tc.fallback || old.TimeoutMS != local.TimeoutMS || !slices.Equal(old.Targets, local.Targets) {
+			t.Fatalf("unexpected local settings: %+v", old)
+		}
+		global := tc.cfg.ProbeSettings(inherited)
+		if global.Concurrency != tc.managed || global.TimeoutMS != local.TimeoutMS || !slices.Equal(global.Targets, tc.targets) {
+			t.Fatalf("unexpected inherited settings: %+v", global)
+		}
+	}
+}
 
 func TestTCPProbeValidation(t *testing.T) {
 	valid := TCPProbe{Targets: []string{"example.com:443", "1.1.1.1:443", "[2606:4700:4700::1111]:443", "localhost:80", "127.0.0.1:80", "10.0.0.1:80", "169.254.169.254:80", "100.64.0.1:80", "[::1]:80"}, TimeoutMS: 1000}

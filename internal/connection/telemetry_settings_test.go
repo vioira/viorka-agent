@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -289,6 +290,54 @@ func TestExpandedTCPProbeRequiresNewRevision(t *testing.T) {
 	}
 }
 
+func TestTCPProbeConcurrencyRequiresNewRevision(t *testing.T) {
+	store, err := state.Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	id := state.Identity{PanelURL: "https://panel.test", NodeID: "node"}
+	settings, err := loadTelemetrySettings(store, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changes := 0
+	settings.configureProbe = func(*v1.TelemetryTCPProbeSettings) { changes++ }
+	current := v1.DefaultTelemetrySettings()
+	current.TcpProbe = &v1.TelemetryTCPProbeSettings{Targets: []string{"example.com:443"}}
+	if r := settings.apply(current); r.State != "applied" {
+		t.Fatal(r)
+	}
+	cadence, err := newTelemetryCadence(current, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, limits := range [][2]uint64{{9, 0}, {9, 7}, {0, 7}, {0, 0}} {
+		next := current
+		next.TcpProbe = &v1.TelemetryTCPProbeSettings{Targets: current.TcpProbe.Targets, Concurrency: limits[0], LowResourceConcurrency: limits[1]}
+		if r := settings.apply(next); r.ErrorCode != "revision_conflict" || changes != i+1 || cadence.change(next, time.Now()) == nil {
+			t.Fatal("same revision changed probe concurrency", limits, r, changes)
+		}
+		next.Revision++
+		if r := settings.apply(next); r.State != "applied" || changes != i+2 || cadence.change(next, time.Now()) != nil {
+			t.Fatal("new revision did not reconfigure probes", limits, r, changes)
+		}
+		restored, err := loadTelemetrySettings(store, id)
+		if err != nil || restored.current == nil || !sameTelemetrySettings(*restored.current, next) {
+			t.Fatal("concurrency was not persisted", limits, err)
+		}
+		current = next
+	}
+	for _, limits := range [][2]uint64{{31, 1}, {8, 31}} {
+		next := current
+		next.Revision++
+		next.TcpProbe = &v1.TelemetryTCPProbeSettings{Targets: current.TcpProbe.Targets, Concurrency: limits[0], LowResourceConcurrency: limits[1]}
+		if r := settings.apply(next); r.ErrorCode != "invalid_settings" || changes != 5 {
+			t.Fatal("invalid concurrency applied", limits, r, changes)
+		}
+	}
+}
+
 func TestICMPSettingsRequireCapabilityAndNewRevision(t *testing.T) {
 	next := v1.DefaultTelemetrySettings()
 	next.TcpProbe = &v1.TelemetryTCPProbeSettings{Targets: []string{"icmp:example.com", "example.net:443"}, Names: []string{"Echo", "TCP"}, UseGlobal: true}
@@ -305,5 +354,150 @@ func TestICMPSettingsRequireCapabilityAndNewRevision(t *testing.T) {
 	next.Revision++
 	if r := s.apply(next); r.State != "applied" {
 		t.Fatal(r)
+	}
+}
+
+func TestTelemetrySettingsRollbackSnapshots(t *testing.T) {
+	store, err := state.Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	id := state.Identity{PanelURL: "https://panel.test", NodeID: "node"}
+	load := func() *telemetrySettings {
+		t.Helper()
+		s, err := loadTelemetrySettings(store, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	managed := v1.DefaultTelemetrySettings()
+	managed.TcpProbe = &v1.TelemetryTCPProbeSettings{Targets: []string{"example.com:443"}, Concurrency: 8, LowResourceConcurrency: 2}
+	if r := load().apply(managed); r.State != "applied" {
+		t.Fatal(r)
+	}
+	var legacy savedTelemetrySettings
+	if err := store.ReadTelemetrySettings(&legacy); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("new fields were written into the old Agent's file", err)
+	}
+	if got := load().current; got == nil || !sameTelemetrySettings(*got, managed) {
+		t.Fatal("could not restore a standalone concurrency snapshot", got)
+	}
+
+	// A downgraded Agent receives a newer revision projected to the legacy format.
+	old := managed
+	old.Revision++
+	old.TcpProbe = &v1.TelemetryTCPProbeSettings{Targets: managed.TcpProbe.Targets}
+	if err := store.Write(state.TelemetrySettingsFile, savedTelemetrySettings{id.PanelURL, id.NodeID, old}); err != nil {
+		t.Fatal(err)
+	}
+	s := load()
+	if s.current == nil || !sameTelemetrySettings(*s.current, old) {
+		t.Fatal("ignored a newer revision written by an old Agent", s.current)
+	}
+	managed.Revision = old.Revision + 1
+	if r := s.apply(managed); r.State != "applied" {
+		t.Fatal(r)
+	}
+	if err := store.ReadTelemetrySettings(&legacy); err != nil || !sameTelemetrySettings(legacy.Settings, old) {
+		t.Fatal("old Agent's snapshot changed during upgrade", err)
+	}
+	s = load()
+	if s.current == nil || !sameTelemetrySettings(*s.current, managed) {
+		t.Fatal("upgrade restored stale settings", s.current)
+	}
+	old.Revision = managed.Revision + 1
+	s.write = func(string, any) error { return errors.New("disk full") }
+	if r := s.apply(old); r.ErrorCode != "persist_failed" || r.AppliedRevision != managed.Revision {
+		t.Fatal("failed write advanced revision", r)
+	}
+	s = load()
+	if s.current == nil || !sameTelemetrySettings(*s.current, managed) {
+		t.Fatal("failed write discarded committed revision", s.current)
+	}
+	if r := s.apply(old); r.State != "applied" {
+		t.Fatal(r)
+	}
+	var preserved savedTelemetrySettings
+	if err := store.ReadTelemetryConcurrencySettings(&preserved); err != nil || !sameTelemetrySettings(preserved.Settings, managed) {
+		t.Fatal("restoring defaults removed the concurrency snapshot", err)
+	}
+	if got := load().current; got == nil || !sameTelemetrySettings(*got, old) {
+		t.Fatal("default settings were not restored", got)
+	}
+}
+
+func TestTelemetrySettingsRejectInvalidSnapshotEvenIfOlder(t *testing.T) {
+	for _, name := range []string{state.TelemetrySettingsFile, state.TelemetryConcurrencySettingsFile} {
+		t.Run(name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "state")
+			store, err := state.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			id := state.Identity{PanelURL: "https://panel.test", NodeID: "node"}
+			other := state.TelemetryConcurrencySettingsFile
+			if name == other {
+				other = state.TelemetrySettingsFile
+			}
+			valid := savedTelemetrySettings{id.PanelURL, id.NodeID, v1.DefaultTelemetrySettings()}
+			valid.Settings.Revision = 2
+			valid.Settings.TcpProbe = &v1.TelemetryTCPProbeSettings{Targets: []string{}}
+			if err := store.Write(other, valid); err != nil {
+				t.Fatal(err)
+			}
+			reject := func(reason string) {
+				t.Helper()
+				if _, err := loadTelemetrySettings(store, id); err == nil {
+					t.Fatalf("ignored %s in %s", reason, name)
+				}
+			}
+			for _, reason := range []string{"node", "panel", "revision", "concurrency", "conflict"} {
+				invalid := valid
+				invalid.Settings.Revision = 1
+				switch reason {
+				case "node":
+					invalid.NodeID = "other"
+				case "panel":
+					invalid.PanelURL = "https://other.test"
+				case "revision":
+					invalid.Settings.Revision = 0
+				case "concurrency":
+					invalid.Settings.TcpProbe = &v1.TelemetryTCPProbeSettings{Targets: []string{}, Concurrency: 31}
+				case "conflict":
+					invalid.Settings.Revision = valid.Settings.Revision
+					invalid.Settings.TcpProbe = &v1.TelemetryTCPProbeSettings{Targets: []string{}, LowResourceConcurrency: 4}
+				}
+				if err := store.Write(name, invalid); err != nil {
+					t.Fatal(err)
+				}
+				reject(reason)
+			}
+			if err := store.Write(name, valid); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := loadTelemetrySettings(store, id); err != nil {
+				t.Fatal("rejected identical revisions", err)
+			}
+			path := filepath.Join(dir, name)
+			// Extra whitespace keeps the JSON valid but exceeds the 64 KiB limit.
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, append(raw, []byte(strings.Repeat(" ", v1.TelemetryMaxFrameBytes))...), 0600); err != nil {
+				t.Fatal(err)
+			}
+			reject("oversized file")
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(dir, other), path); err != nil {
+				t.Fatal(err)
+			}
+			reject("symlink")
+		})
 	}
 }

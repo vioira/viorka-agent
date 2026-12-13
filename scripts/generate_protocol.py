@@ -16,8 +16,14 @@ for title,v in [('Envelope',s),*s['$defs'].items()]:
  text+='type '+title+' struct {\n'
  for k,prop in v['properties'].items():
   t=typ(prop);optional=k not in v['required']
-  if optional and t in ('uint64','float64'):t='*'+t
-  text+=name(k)+' '+t+' `json:"'+k+(',omitempty' if optional else '')+'"`\n'
+  # A positive minimum and a schema default let zero represent omission in Go.
+  tags=''
+  if optional and t in ('uint64','float64'):
+   if 'default' in prop and prop.get('minimum',0)>0:
+    tags=''.join(' '+key+':"'+str(prop[key])+'"' for key in ('minimum','maximum') if key in prop)
+    if 'description' in prop:tags+=' doc:'+json.dumps(prop['description'],ensure_ascii=False)
+   else:t='*'+t
+  text+=name(k)+' '+t+' `json:"'+k+(',omitempty' if optional else '')+'"'+tags+'`\n'
  text+='}\n'
 telemetry_defs={k:v for k,v in s['$defs'].items() if k.startswith('Telemetry')}
 if telemetry_defs:

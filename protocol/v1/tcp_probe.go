@@ -12,13 +12,20 @@ import (
 
 const MaxTCPProbeTargets = 30
 const ExpandedTCPProbeCapability = "node.tcp_probe.expanded.v1"
+const TCPProbeConcurrencyCapability = "node.tcp_probe.concurrency.v1"
+const (
+	DefaultTCPProbeConcurrency            = 8
+	DefaultLowResourceTCPProbeConcurrency = 2
+	MaxTCPProbeConcurrency                = 30
+)
 
 const ICMPProbeCapability = "node.icmp_probe.v1"
 const ICMPPrefix = "icmp:"
 
 // TCPOnly projects settings onto the methods understood by older Agents.
 func (p TelemetryTCPProbeSettings) TCPOnly() TelemetryTCPProbeSettings {
-	out := TelemetryTCPProbeSettings{UseGlobal: p.UseGlobal, Targets: []string{}}
+	out := p
+	out.Targets, out.Names = []string{}, nil
 	for i, target := range p.Targets {
 		if strings.HasPrefix(target, ICMPPrefix) {
 			continue
@@ -31,31 +38,60 @@ func (p TelemetryTCPProbeSettings) TCPOnly() TelemetryTCPProbeSettings {
 	return out
 }
 
+// ProbeTargetKey validates a target and returns a method-specific identity for
+// comparisons. Keep the original text for settings, dialing and display.
+func ProbeTargetKey(target string) (string, error) {
+	host, icmp := strings.CutPrefix(target, ICMPPrefix)
+	var port string
+	if !icmp {
+		var err error
+		host, port, err = net.SplitHostPort(target)
+		n, e := strconv.Atoi(port)
+		if err != nil || e != nil || n < 1 || n > 65535 {
+			return "", fmt.Errorf("tcp_probe target must be host:port")
+		}
+		port = strconv.Itoa(n)
+	}
+	if len(target) > 259 || host == "" || strings.ContainsAny(host, "/%@\\ \t\r\n") {
+		return "", fmt.Errorf("tcp_probe target must be host:port")
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if !AllowedProbeIP(ip) {
+			return "", fmt.Errorf("tcp_probe target cannot be an unspecified or multicast address")
+		}
+		host = ip.Unmap().String()
+	} else if validHostname(host, false) {
+		host = strings.ToLower(strings.TrimSuffix(host, "."))
+	} else {
+		return "", fmt.Errorf("invalid tcp_probe hostname")
+	}
+	if icmp {
+		return ICMPPrefix + host, nil
+	}
+	return "tcp:" + net.JoinHostPort(host, port), nil
+}
+
+// SameProbeTarget compares validated addresses without rewriting either one.
+func SameProbeTarget(a, b string) bool {
+	ka, err := ProbeTargetKey(a)
+	if err != nil {
+		return false
+	}
+	kb, err := ProbeTargetKey(b)
+	return err == nil && ka == kb
+}
+
 // ValidateTCPProbeTargets validates both local bootstrap and Panel settings.
 func ValidateTCPProbeTargets(targets []string) error {
 	if len(targets) > MaxTCPProbeTargets {
 		return fmt.Errorf("tcp_probe allows at most %d targets", MaxTCPProbeTargets)
 	}
-	seen := map[string]bool{}
+	seen := make(map[string]bool, len(targets))
 	for _, target := range targets {
-		host, port, err := net.SplitHostPort(target)
-		icmp := strings.HasPrefix(target, ICMPPrefix)
-		if icmp {
-			host, port, err = strings.TrimPrefix(target, ICMPPrefix), "0", nil
+		key, err := ProbeTargetKey(target)
+		if err != nil {
+			return err
 		}
-		n, e := strconv.Atoi(port)
-		if err != nil || e != nil || (!icmp && n < 1) || n < 0 || n > 65535 || len(target) > 259 || host == "" || strings.ContainsAny(host, "/%@\\ \t\r\n") {
-			return fmt.Errorf("tcp_probe target must be host:port")
-		}
-		if ip, err := netip.ParseAddr(host); err == nil {
-			if !AllowedProbeIP(ip) {
-				return fmt.Errorf("tcp_probe target cannot be an unspecified or multicast address")
-			}
-			host = ip.Unmap().String()
-		} else if !validHostname(host, false) {
-			return fmt.Errorf("invalid tcp_probe hostname")
-		}
-		key := net.JoinHostPort(strings.ToLower(strings.TrimSuffix(host, ".")), strconv.Itoa(n))
 		if seen[key] {
 			return fmt.Errorf("duplicate tcp_probe target")
 		}

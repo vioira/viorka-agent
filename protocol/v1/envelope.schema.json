@@ -3524,6 +3524,20 @@
           },
           "maxItems": 30,
           "description": "Display names in target order; omitted names use the target address."
+        },
+        "concurrency": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 30,
+          "default": 8,
+          "description": "Global normal-mode probe limit with node.tcp_probe.concurrency.v1. Node settings may omit or echo the current value."
+        },
+        "low_resource_concurrency": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 30,
+          "default": 2,
+          "description": "Global low-resource probe limit with node.tcp_probe.concurrency.v1. Node settings may omit or echo the current value."
         }
       },
       "required": [

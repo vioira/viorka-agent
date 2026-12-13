@@ -77,21 +77,33 @@ func (p *TCPProbes) Configure(settings *config.TCPProbe) {
 		next = *settings
 		next.Targets = slices.Clone(settings.Targets)
 	}
-	if slices.Equal(p.settings.Targets, next.Targets) && p.settings.TimeoutMS == next.TimeoutMS {
+	sameTargets := slices.Equal(p.settings.Targets, next.Targets)
+	if sameTargets && p.settings.TimeoutMS == next.TimeoutMS && p.settings.Concurrency == next.Concurrency {
 		return
 	}
 	if p.stopRound != nil {
 		p.stopRound()
 	}
-	histories := map[string]*rollingProbeHistory{}
-	for _, target := range next.Targets {
-		if h := p.histories[target]; h != nil {
-			histories[target] = h
+	if !sameTargets {
+		// Match equivalent spellings only on reconfiguration. Samples and
+		// published batches remain keyed by the configured target text.
+		previous := make(map[string]*rollingProbeHistory, len(p.histories))
+		for target, history := range p.histories {
+			if key, err := v1.ProbeTargetKey(target); err == nil {
+				previous[key] = history
+			}
 		}
+		histories := map[string]*rollingProbeHistory{}
+		for _, target := range next.Targets {
+			if key, err := v1.ProbeTargetKey(target); err == nil && previous[key] != nil {
+				histories[target] = previous[key]
+			}
+		}
+		p.histories = histories
+		p.offset = 0
 	}
-	p.settings, p.histories = next, histories
+	p.settings = next
 	p.revision++
-	p.offset = 0
 	p.snapshot.Store(nil)
 	p.next = time.Time{}
 	select {
@@ -133,17 +145,30 @@ func (p *TCPProbes) Sample(ctx context.Context, at time.Time) (*v1.TelemetryTCPP
 	targets := settings.Targets
 	observations := make([]tcpObservation, len(targets))
 	localErrors := make([]error, len(targets))
-	// Keep short rounds serial. Four workers can finish 30 one-second attempts within the round deadline.
-	workers := min(4, (len(targets)+2)/3)
-	if p.budget != nil {
-		workers = min(workers, p.budget.Limit())
+	limit := settings.Concurrency
+	if limit == 0 {
+		limit = v1.DefaultTCPProbeConcurrency
+		if p.budget != nil {
+			limit = uint64(p.budget.Limit())
+		}
 	}
+	workers := min(len(targets), int(min(limit, v1.MaxTCPProbeConcurrency)))
+	var dedicated *network.ProbeBudget
+	if p.budget != nil && workers > p.budget.Limit() {
+		// Only line probes may use the extra slots, and only for this round.
+		dedicated = network.NewProbeBudget(workers - p.budget.Limit())
+	}
+	var next atomic.Int32
 	var wg sync.WaitGroup
-	for worker := range workers {
+	for range workers {
 		wg.Go(func() {
-			for index := worker; index < len(targets) && roundCtx.Err() == nil; index += workers {
+			for roundCtx.Err() == nil {
+				index := int(next.Add(1)) - 1
+				if index >= len(targets) {
+					return
+				}
 				i := (index + offset) % len(targets)
-				ms, ok, err := p.measure(roundCtx, targets[i], settings.TimeoutMS)
+				ms, ok, err := p.measure(roundCtx, targets[i], settings.TimeoutMS, dedicated)
 				if roundCtx.Err() != nil {
 					return
 				}
@@ -157,7 +182,7 @@ func (p *TCPProbes) Sample(ctx context.Context, at time.Time) (*v1.TelemetryTCPP
 	defer p.mu.Unlock()
 	p.stopRound = nil
 	roundErr := ctx.Err()
-	if roundErr != nil && (p.budget == nil || !errors.Is(roundErr, context.DeadlineExceeded)) {
+	if roundErr != nil && !errors.Is(roundErr, context.DeadlineExceeded) {
 		return nil, roundErr
 	}
 	if revision != p.revision {
@@ -206,8 +231,15 @@ func (p *TCPProbes) Sample(ctx context.Context, at time.Time) (*v1.TelemetryTCPP
 	}
 	p.histories = histories
 	p.next = at.Add(TCPProbeInterval)
-	if p.budget != nil {
-		// A timeout should not starve the same targets in every round.
+	if roundErr != nil {
+		// Resume at the first incomplete attempt. Advancing by one worker
+		// would take too many rounds to cover 30 slow targets serially.
+		advance := 0
+		for advance < len(targets) && !observations[(offset+advance)%len(targets)].at.IsZero() {
+			advance++
+		}
+		p.offset = (offset + max(1, advance)) % len(targets)
+	} else if p.budget != nil {
 		p.offset = (offset + workers) % len(targets)
 	}
 	if roundErr != nil && len(batch.Targets) == 0 {
@@ -219,7 +251,7 @@ func (p *TCPProbes) Sample(ctx context.Context, at time.Time) (*v1.TelemetryTCPP
 	p.snapshot.Store(batch)
 	return batch, errors.Join(errors.Join(localErrors...), roundErr)
 }
-func (p *TCPProbes) measure(parent context.Context, target string, timeoutMS uint64) (ms float64, ok bool, localErr error) {
+func (p *TCPProbes) measure(parent context.Context, target string, timeoutMS uint64, dedicated *network.ProbeBudget) (ms float64, ok bool, localErr error) {
 	started := p.now()
 	stage := "dns"
 	var probeErr error
@@ -257,11 +289,12 @@ func (p *TCPProbes) measure(parent context.Context, target string, timeoutMS uin
 		p.logger.DebugContext(parent, message, attrs...)
 	}()
 	if p.budget != nil {
-		if err := p.budget.Acquire(parent); err != nil {
+		slot, err := p.budget.AcquireWith(parent, dedicated)
+		if err != nil {
 			stage, probeErr = "budget", err
 			return 0, false, err
 		}
-		defer p.budget.Release()
+		defer slot.Release()
 		started = p.now()
 	}
 	host, port, _ := net.SplitHostPort(target)
@@ -270,6 +303,10 @@ func (p *TCPProbes) measure(parent context.Context, target string, timeoutMS uin
 	}
 	ctx, cancel := context.WithTimeout(parent, time.Duration(timeoutMS)*time.Millisecond)
 	defer cancel()
+	// Cancellation can race with taking a target or acquiring a budget slot.
+	if probeErr = ctx.Err(); probeErr != nil {
+		return 0, false, probeErr
+	}
 	addresses, probeErr = p.lookup(ctx, host)
 	dnsMS = p.now().Sub(started).Seconds() * 1000
 	if probeErr != nil || len(addresses) == 0 {

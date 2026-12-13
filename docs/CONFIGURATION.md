@@ -99,7 +99,7 @@ Linux 上，无 root 权限或缺少受支持的引擎管理环境时，新装�
 
 `run` 的启动、握手成功、连接断开重试与停止消息不受 `log_level` 过滤，输出到服务日志（前台为 `stderr`，新版 OpenRC 模板为本地 syslog）。
 
-在启用 `telemetry_v3` 并完成协商后，Panel 可通过 `node.settings.v3` 动态下发日志等级并原子写入 `node-telemetry-settings.json`。重启时若存在已保存的远程等级，优先于本地 `agent.json` 中的 `log_level`；远程设置省略等级时默认按 `warn` 处理。
+在启用 `telemetry_v3` 并完成协商后，Panel 可通过 `node.settings.v3` 动态下发日志等级并原子写入对应的遥测设置快照。重启时若存在已保存的远程等级，优先于本地 `agent.json` 中的 `log_level`；远程设置省略等级时默认按 `warn` 处理。
 
 ### 2.2 备用 DNS（`dns_fallback_servers`）
 
@@ -120,6 +120,8 @@ Panel 指定的精确网卡白名单临时覆盖本地过滤规则。清空名�
 
 ### 2.4 本地 TCP 探测（`tcp_probe`）
 
+并发上限由 Panel 管理。协商 `node.tcp_probe.concurrency.v1` 后，普通节点使用 `concurrency`，纯探针或显式配置 `engine` 的节点使用 `low_resource_concurrency`。未下发相应字段时分别使用 8 和 2。本地配置文件无需新增字段。并发上限对 TCP 和 ICMP 都生效。
+
 Panel 协商 `node.tcp_probe.settings.v2` 后，可通过 `TelemetrySettings.tcp_probe` 覆盖目标列表。该字段省略时使用本地目标。超时始终由本地配置决定，省略本地 `tcp_probe` 时使用 1000 毫秒。即使配置了目标，Agent 也只在 `node.telemetry.ready` 确认 `tcp_probe: true` 后执行探测。
 
 显式设置 `engine` 的节点在继承模式下使用本地 `tcp_probe`。本地没有目标时，周期线路探测保持停用。Panel 为节点单独指定的 TCP 或 ICMP 目标仍可覆盖本地设置，显式空列表可停用探测。
@@ -138,7 +140,7 @@ Panel 协商 `node.tcp_probe.settings.v2` 后，可通过 `TelemetrySettings.tcp
 | --- | --- | --- | --- |
 | Bootstrap | 本地运维/安装器 | `agent.json`（`0600`） | Panel 初始地址、状态路径与本地运行参数 |
 | Identity | 本地生成 + 注册响应 | `<state_dir>/identity.json`（`0600`） | Ed25519 私钥、`node_id`、`panel_url`、`active_origin` |
-| Remote Settings | Panel `node.settings.v3` | `<state_dir>/node-telemetry-settings.json`（`0600`） | 单调 `revision`、采集/上报周期、日志等级、流量与探测设置 |
+| Remote Settings | Panel `node.settings.v3` | `<state_dir>/node-telemetry-settings.json` 或带并发字段的 `<state_dir>/node-telemetry-settings-concurrency.json`（`0600`） | 单调 `revision`、采集/上报周期、日志等级、流量与探测设置 |
 | Traffic Ledger | Agent 本地采集与校准 | `<state_dir>/traffic.dat`（`0600`） | 带 SHA-256 校验的月计费周期累计、日流量与校准幂等记录 |
 | Task Journal | Agent 任务执行器 | `<state_dir>/tasks.json`、`<state_dir>/engine-tasks.json`（`0600`） | 幂等去重、阶段检查点与终态结果 |
 | Engine State | 托管引擎运行时 | `/var/lib/viorka-engines/<name>/state.json`（`0600`） | 托管引擎 ID、Observed Revision、配置与运行意愿 |
@@ -147,7 +149,7 @@ Panel 协商 `node.tcp_probe.settings.v2` 后，可通过 `TelemetrySettings.tcp
 
 - Unix 使用当前用户所有的 `0700` 目录，拒绝末级符号链接。`agent.lock` 使用非阻塞排他 `flock`。写入时先同步同目录的 `.pending-*`，原子替换后再同步目录。
 - Unix 使用 `O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC` 打开文件，按文件描述符检查普通文件、精确 `0600`、单硬链接及当前 UID。Windows 通过文件句柄检查类型、硬链接数、所有者及私有 DACL，拒绝路径重解析点。系统服务目录仅允许 SYSTEM 和本地管理员组访问。使用 `LockFileEx` 独占状态，写入后同步并用 `MoveFileEx` 写穿替换。表中八进制权限仅适用于 Unix。
-- `node-telemetry-settings.json` 上限为 64 KiB，`traffic.dat` 上限为 256 KiB。身份与任务 Journal 等通用状态文件上限为 4 MiB。文件损坏或不满足访问限制时保留原文件。
+- 两份遥测设置快照各自上限为 64 KiB，`traffic.dat` 上限为 256 KiB。身份与任务 Journal 等通用状态文件上限为 4 MiB。文件损坏或不满足访问限制时保留原文件。
 
 ## 4. Panel 公开地址迁移（`panel.origin.v1`）
 

@@ -104,21 +104,12 @@ func newTelemetrySources(cfg config.Local, store *state.Store, id state.Identity
 		engines = managed.NewManaged(logger)
 	}
 	full, ip := collector.NewTelemetryFull(), collector.NewTelemetryPublicIP(addresses)
-	probes := collector.NewTCPProbes(cfg.TCPProbe, cfg.DNSFallbackServers, logger).WithBudget(probeBudget)
+	initial := cfg.ProbeSettings(nil)
+	probes := collector.NewTCPProbes(&initial, cfg.DNSFallbackServers, logger).WithBudget(probeBudget)
 	var peerDiagnostics atomic.Bool
 	sources := telemetrySources{
 		configureProbe: func(next *v1.TelemetryTCPProbeSettings) {
-			// An explicit engine profile uses local defaults for inherited probes.
-			// The Panel's revision and explicit per-node settings retain their meaning.
-			if next == nil || cfg.Engine != "" && next.UseGlobal {
-				probes.Configure(cfg.TCPProbe)
-				return
-			}
-			local := config.TCPProbe{TimeoutMS: 1000}
-			if cfg.TCPProbe != nil {
-				local = *cfg.TCPProbe
-			}
-			local.Targets = next.Targets
+			local := cfg.ProbeSettings(next)
 			probes.Configure(&local)
 		},
 		probeChanged: probes.Changes(),

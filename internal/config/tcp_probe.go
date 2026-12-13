@@ -10,8 +10,35 @@ import (
 
 // TCPProbe supplies a local timeout and targets for Panels without managed settings.
 type TCPProbe struct {
-	Targets   []string `json:"targets"`
-	TimeoutMS uint64   `json:"timeout_ms"`
+	Targets     []string `json:"targets"`
+	TimeoutMS   uint64   `json:"timeout_ms"`
+	Concurrency uint64   `json:"-"` // Effective Panel setting, never a local override.
+}
+
+func (c Local) LowResource() bool { return c.ProbeOnly || c.Engine != "" }
+
+// ProbeSettings resolves one profile's managed concurrency independently of
+// target inheritance. Engine profiles keep their local targets in global mode.
+func (c Local) ProbeSettings(panel *v1.TelemetryTCPProbeSettings) TCPProbe {
+	settings := TCPProbe{TimeoutMS: 1000}
+	if c.TCPProbe != nil {
+		settings = *c.TCPProbe
+	}
+	if panel != nil && (c.Engine == "" || !panel.UseGlobal) {
+		settings.Targets = panel.Targets
+	}
+	if c.LowResource() {
+		settings.Concurrency = v1.DefaultLowResourceTCPProbeConcurrency
+		if panel != nil && panel.LowResourceConcurrency != 0 {
+			settings.Concurrency = panel.LowResourceConcurrency
+		}
+	} else {
+		settings.Concurrency = v1.DefaultTCPProbeConcurrency
+		if panel != nil && panel.Concurrency != 0 {
+			settings.Concurrency = panel.Concurrency
+		}
+	}
+	return settings
 }
 
 func (p TCPProbe) Validate() error {

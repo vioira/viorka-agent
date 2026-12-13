@@ -32,7 +32,7 @@ flowchart TB
 | `internal/version` | 唯一版本号常量 `Version`（CLI 与 `system.hello` 共用） | 已实现 |
 | `internal/config` | `agent.json` 严格解析与校验、`network_filter`、`tcp_probe`、`dns_fallback_servers` | 已实现（不含引擎配置 staging） |
 | `internal/network` | 系统优先、仅在 `net.DNSError` 时回退 DNS over TCP 的解析器与拨号器 | 已实现 |
-| `internal/state` | 私有状态目录锁（Unix `flock` 或 Windows `LockFileEx`）、`identity.json`、`node-telemetry-settings.json` 与月/日流量账本 `traffic.dat` | 已实现 |
+| `internal/state` | 私有状态目录锁（Unix `flock` 或 Windows `LockFileEx`）、`identity.json`、遥测设置快照与月/日流量账本 `traffic.dat` | 已实现 |
 | `internal/connection` | 注册/换钥重注册、进程级 `sessionCoordinator`、Origin 迁移、管理 WSS 循环、重连退避与完整 Telemetry v3 调度/传输/补传状态机 | 已实现 |
 | `internal/collector` | 系统资产、Linux CPU 核数、fast/full/public_ip/uptime 采集、去重本地文件系统、底层整盘 I/O 汇总、公网 IP 诊断与 TCP 线路探测 | 已实现，支持 Linux、FreeBSD、macOS 和 Windows，详见[指标口径](MONITORING.md) |
 | `internal/probeinstall` | FreeBSD rc.d、macOS launchd 和 Windows SCM 安装、升级恢复与安全卸载 | 仅本机安装命令可用 |
@@ -84,7 +84,8 @@ Agent 自身数据与托管代理引擎目录物理隔离：
 | `<state_dir>/agent.lock` | `0600` | 单实例内核 `flock` 锁文件 |
 | `<state_dir>/identity.json` | `0600` | Ed25519 私钥、`node_id`、`panel_url` 与 `active_origin` |
 | `<state_dir>/reenrollment.json` | `0600` | 显式换钥重注册时的幂等重试密钥缓存 |
-| `<state_dir>/node-telemetry-settings.json` | `0600` | Panel 下发的持久化 Telemetry v3 与日志等级设置 |
+| `<state_dir>/node-telemetry-settings.json` | `0600` | 未携带并发字段的 Telemetry v3 设置快照 |
+| `<state_dir>/node-telemetry-settings-concurrency.json` | `0600` | 携带并发字段的完整设置快照，启动时使用两份快照中版本较高的一份 |
 | `<state_dir>/traffic.dat` | `0600` | 带 SHA-256 校验封装的月/日流量与校准账本 |
 | `<state_dir>/tasks.json` | `0600` | 节点级任务（`node.inspect`、`traffic.calibrate`）幂等 Journal |
 | `<state_dir>/engine-tasks.json` | `0600` | 引擎任务执行意图、阶段检查点与终态 Journal（`engine.recover` 跳过此文件） |
@@ -93,7 +94,7 @@ Agent 自身数据与托管代理引擎目录物理隔离：
 ## 6. 资源与吞吐边界
 
 - **管理连接**通常为 1 条出站 WSS。启用 Telemetry v3 时，Panel 必须协商 `node.telemetry.wss.v1`，普通和实时遥测共用管理连接。HTTPS 处理注册和会话引导。
-- **网络诊断**在配置 `engine` 的节点上共享 2 个并发名额，涵盖线路探测、公网 IP 查询和按需 REALITY 探测。REALITY 同时最多运行 1 个请求，名额不足时返回 `busy`。周期线路探测到达轮次超时时只发布已完成的结果。管理连接独立于诊断额度。
+- **网络诊断**在纯探针和配置 `engine` 的节点上共享 2 个并发名额，涵盖线路探测、公网 IP 查询和按需 REALITY 探测。Panel 将低资源并发上限设为大于 2 时，超出部分仅供该轮线路探测使用。REALITY 同时最多运行 1 个请求，名额不足时返回 `busy`。周期线路探测到达轮次超时时只发布已完成的结果。管理连接独立于诊断额度。
 - **消息与缓存**的 WSS 单帧上限为 64 KiB，证书同步任务和引擎恢复终态回执上限为 128 KiB。本地未确认指标默认最多 512 KiB、512 条，可设为 256 KiB、256 条或 1 MiB、1024 条。单批指标编码限制为 56 KiB。
-- **状态文件上限**：通用状态文件上限 4 MiB，`node-telemetry-settings.json` 上限 64 KiB，`traffic.dat` 上限 256 KiB，`tasks.json` 与 `engine-tasks.json` 各自最多保留 1000 条记录（截止时间超过 24 小时可清理）。
+- **状态文件上限**：通用状态文件上限 4 MiB，两份遥测设置快照各自上限 64 KiB，`traffic.dat` 上限 256 KiB，`tasks.json` 与 `engine-tasks.json` 各自最多保留 1000 条记录（截止时间超过 24 小时可清理）。
 - **下载流式落盘**：引擎安装包与自更新包均限制最大 128 MiB，解压落盘采用 32 KiB 固定缓冲区直接写入目标私有目录，避免占用 `/tmp`（常见 tmpfs）内存。

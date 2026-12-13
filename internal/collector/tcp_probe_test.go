@@ -10,10 +10,12 @@ import (
 	"net"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/vioira/viorka-agent/internal/config"
 	"github.com/vioira/viorka-agent/internal/network"
+	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
 func probeForTest() *TCPProbes {
@@ -261,10 +263,9 @@ func TestTCPProbeCanceledTickRetriesAllTargets(t *testing.T) {
 	p.settings.Targets = []string{"example.com:443", "example.net:443"}
 	at := time.Now()
 	ctx, cancel := context.WithCancel(context.Background())
-	calls := 0
+	var calls atomic.Int32
 	p.dial = func(context.Context, string, string) (net.Conn, error) {
-		calls++
-		if calls == 2 {
+		if calls.Add(1) == 2 {
 			cancel()
 		}
 		return nil, errors.New("refused")
@@ -276,8 +277,8 @@ func TestTCPProbeCanceledTickRetriesAllTargets(t *testing.T) {
 		t.Fatal("partial tick committed")
 	}
 	batch, err := p.Sample(context.Background(), at.Add(time.Second))
-	if err != nil || calls != 4 || len(batch.Targets) != 2 {
-		t.Fatal(batch, err, calls)
+	if err != nil || calls.Load() != 4 || len(batch.Targets) != 2 {
+		t.Fatal(batch, err, calls.Load())
 	}
 	for _, row := range batch.Targets {
 		if row.Loss != 100 || row.Ping != -1 {
@@ -317,12 +318,12 @@ func TestTCPProbeDiagnostics(t *testing.T) {
 					return []net.IPAddr{{IP: net.ParseIP("0.0.0.0")}}, nil
 				}
 			}
-			p.measure(ctx, "example.com:443", 1000)
+			p.measure(ctx, "example.com:443", 1000, nil)
 			if output.Len() != 0 {
 				t.Fatal("probe logged at info level")
 			}
 			level.Set(slog.LevelDebug)
-			p.measure(ctx, "example.com:443", 1000)
+			p.measure(ctx, "example.com:443", 1000, nil)
 			var record map[string]any
 			if err := json.Unmarshal(output.Bytes(), &record); err != nil {
 				t.Fatal(err)
@@ -357,30 +358,187 @@ func TestTCPProbeDiagnostics(t *testing.T) {
 	}
 }
 
-func TestTCPProbeExpandedRoundPreservesOrder(t *testing.T) {
-	p := probeForTest()
-	targets := make([]string, 30)
+func probeTargets(count int) []string {
+	targets := make([]string, count)
 	for i := range targets {
 		targets[i] = fmt.Sprintf("probe%d.example.org:443", i)
 	}
-	p.Configure(&config.TCPProbe{Targets: targets, TimeoutMS: 100})
-	var active, peak, calls atomic.Int32
-	p.dial = func(context.Context, string, string) (net.Conn, error) {
-		n := active.Add(1)
-		defer active.Add(-1)
-		for m := peak.Load(); n > m && !peak.CompareAndSwap(m, n); m = peak.Load() {
-		}
-		calls.Add(1)
-		time.Sleep(time.Millisecond)
-		return nil, errors.New("test connection refused")
+	return targets
+}
+
+func TestTCPProbeExpandedRoundPreservesOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		cfg                      config.Local
+		concurrency, lowResource uint64
+		count, want              int
+	}{
+		{"ordinary defaults", config.Local{}, 0, 0, 30, 8},
+		{"ordinary override", config.Local{}, 13, 4, 30, 13},
+		{"probe only defaults", config.Local{ProbeOnly: true}, 13, 0, 30, 2},
+		{"engine defaults", config.Local{Engine: "realm"}, 13, 0, 30, 2},
+		{"engine override", config.Local{Engine: "realm"}, 13, 7, 30, 7},
+		{"probe only serial", config.Local{ProbeOnly: true}, 13, 1, 30, 1},
+		{"probe only maximum", config.Local{ProbeOnly: true}, 13, 30, 30, 30},
+		{"fewer targets", config.Local{}, 30, 4, 3, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				targets := probeTargets(tc.count)
+				settings := tc.cfg.ProbeSettings(&v1.TelemetryTCPProbeSettings{Targets: targets, Concurrency: tc.concurrency, LowResourceConcurrency: tc.lowResource})
+				p := probeForTest()
+				p.Configure(&settings)
+				if tc.cfg.LowResource() {
+					p.WithBudget(network.NewProbeBudget(2))
+				}
+				var active, peak, calls atomic.Int32
+				p.dial = func(context.Context, string, string) (net.Conn, error) {
+					n := active.Add(1)
+					defer active.Add(-1)
+					for m := peak.Load(); n > m && !peak.CompareAndSwap(m, n); m = peak.Load() {
+					}
+					calls.Add(1)
+					time.Sleep(time.Millisecond)
+					return nil, errors.New("test connection refused")
+				}
+				batch, err := p.Sample(t.Context(), time.Now())
+				if err != nil || batch == nil || len(batch.Targets) != tc.count || int(calls.Load()) != tc.count || int(peak.Load()) != tc.want {
+					t.Fatalf("batch=%+v err=%v calls=%d peak=%d want=%d", batch, err, calls.Load(), peak.Load(), tc.want)
+				}
+				for i, result := range batch.Targets {
+					if result.Target != targets[i] || result.Ping != -1 || result.Loss != 100 {
+						t.Fatal(i, result)
+					}
+				}
+			})
+		})
 	}
-	batch, err := p.Sample(context.Background(), time.Now())
-	if err != nil || len(batch.Targets) != 30 || calls.Load() != 30 || peak.Load() > 4 {
-		t.Fatal(batch, err, calls.Load(), peak.Load())
-	}
-	for i, result := range batch.Targets {
-		if result.Target != targets[i] || result.Ping != -1 || result.Loss != 100 {
-			t.Fatal(i, result)
+}
+
+func TestTCPProbeWorkersTakeNextAvailableTarget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		targets := probeTargets(7)
+		p := NewTCPProbes(&config.TCPProbe{Targets: targets, TimeoutMS: 1000, Concurrency: 2}, nil)
+		release := make(chan struct{})
+		var calls atomic.Int32
+		p.lookup = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+			calls.Add(1)
+			if host == "probe0.example.org" {
+				<-release
+			}
+			return nil, errors.New("test lookup failure")
 		}
+		go func() {
+			batch, err := p.Sample(t.Context(), time.Now())
+			if err != nil || batch == nil || len(batch.Targets) != len(targets) {
+				t.Errorf("incomplete round: %+v %v", batch, err)
+			}
+		}()
+		synctest.Wait()
+		beforeRelease := calls.Load()
+		close(release)
+		synctest.Wait()
+		if int(beforeRelease) != len(targets) {
+			t.Fatalf("blocked first target held up other probes: %d of %d started", beforeRelease, len(targets))
+		}
+	})
+}
+
+func TestTCPProbeSerialDeadlinesRotateAllSlowTargets(t *testing.T) {
+	for _, profile := range []string{"ordinary", "low resource"} {
+		t.Run(profile, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				targets := probeTargets(30)
+				p := NewTCPProbes(&config.TCPProbe{Targets: targets, TimeoutMS: 1000, Concurrency: 1}, nil)
+				if profile == "low resource" {
+					p.WithBudget(network.NewProbeBudget(2))
+				}
+				p.lookup = func(ctx context.Context, _ string) ([]net.IPAddr, error) {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				seen := map[string]int{}
+				for range 3 {
+					at := time.Now()
+					ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+					batch, err := p.Sample(ctx, at)
+					cancel()
+					if !errors.Is(err, context.DeadlineExceeded) || batch == nil || len(batch.Targets) < 11 || len(batch.Targets) > 12 {
+						t.Fatalf("deadline discarded completed probes or counted unfinished ones: %+v %v", batch, err)
+					}
+					for _, entry := range batch.Targets {
+						seen[entry.Target]++
+						if entry.Loss != 100 || entry.Ping != -1 || len(p.histories[entry.Target].observations) != seen[entry.Target] {
+							t.Fatalf("invalid timeout history: %+v", entry)
+						}
+					}
+					time.Sleep(time.Until(at.Add(TCPProbeInterval)))
+				}
+				if len(seen) != len(targets) {
+					t.Fatalf("slow targets starved over three rounds: %+v", seen)
+				}
+			})
+		})
+	}
+}
+
+func TestTCPProbeExtraSlotsAreNotSharedWithOtherDiagnostics(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		budget := network.NewProbeBudget(2)
+		if !budget.TryAcquire() || !budget.TryAcquire() {
+			t.Fatal("shared slots unavailable")
+		}
+		p := probeForTest().WithBudget(budget)
+		p.Configure(&config.TCPProbe{Targets: probeTargets(10), TimeoutMS: 1000, Concurrency: 5})
+		var started atomic.Int32
+		p.dial = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			started.Add(1)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go func() {
+			batch, err := p.Sample(ctx, time.Now())
+			if batch != nil || !errors.Is(err, context.Canceled) {
+				t.Errorf("canceled round leaked observations: %+v %v", batch, err)
+			}
+		}()
+		for want := int32(3); want <= 5; want++ {
+			synctest.Wait()
+			if started.Load() != want || budget.TryAcquire() {
+				t.Fatalf("shared budget violated: got %d active, want %d", started.Load(), want)
+			}
+			if want < 5 {
+				budget.Release()
+			}
+		}
+		cancel()
+		synctest.Wait()
+		if !budget.TryAcquire() || !budget.TryAcquire() || budget.TryAcquire() || started.Load() != 5 {
+			t.Fatal("cancellation leaked slots or started queued probes")
+		}
+		budget.Release()
+		budget.Release()
+	})
+}
+
+func TestTCPProbeHistoryUsesEquivalentTargets(t *testing.T) {
+	p := probeForTest()
+	at := time.Now()
+	p.dial = func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("refused") }
+	if _, err := p.Sample(t.Context(), at); err != nil {
+		t.Fatal(err)
+	}
+	original := p.histories["example.com:443"]
+	next := config.TCPProbe{Targets: []string{"Example.COM.:0443", "example.com:80", "icmp:example.com"}, TimeoutMS: 1000}
+	p.Configure(&next)
+	if original == nil || len(p.histories) != 1 || p.histories[next.Targets[0]] != original || p.Snapshot(at) != nil {
+		t.Fatal("history crossed a port or method boundary, or was lost on equivalent spelling")
+	}
+	next.Concurrency = 12
+	p.Configure(&next)
+	if p.histories[next.Targets[0]] != original {
+		t.Fatal("concurrency update reset history")
 	}
 }

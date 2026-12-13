@@ -6,10 +6,11 @@ Agent 仅实现 **Telemetry v3**（`node.telemetry.v3`），已移除旧版 v1/v
 
 ## 1. 协商与启动激活
 
-1. 管理 WSS 握手（`system.hello`）声明 `node.telemetry.v3` 及可选扩展能力：`node.telemetry.activation.v1`、`node.traffic.v1`、`node.traffic.daily.v1`、`node.uptime.slow.v1`、`node.tcp_probe.v2`、`node.tcp_probe.settings.v2`、`node.tcp_probe.expanded.v1`、`node.icmp_probe.v1`。
+1. 管理 WSS 握手（`system.hello`）声明 `node.telemetry.v3` 及可选扩展能力：`node.telemetry.activation.v1`、`node.traffic.v1`、`node.traffic.daily.v1`、`node.uptime.slow.v1`、`node.tcp_probe.v2`、`node.tcp_probe.settings.v2`、`node.tcp_probe.expanded.v1`、`node.tcp_probe.concurrency.v1`、`node.icmp_probe.v1`。
 2. 握手完成后，Agent 在 10 秒内等待 Panel 发送 `node.telemetry.ready`（携带初始 `TelemetrySettings` 与本会话启用的扩展标志）；超时会断开重连（`ready_timeout`），不回退旧协议。
-3. Agent 校验设置并原子持久化至 `<state_dir>/node-telemetry-settings.json`（`0600`），成功后回传 `node.settings.v3_result`（`state: "applied"`）。若双方启用 `activation_ack`，须再收到关联该消息的 `node.telemetry.activated` 后才开始发送指标。
-4. `telemetryRunner` 在整个 `run` 进程生命周期内复用同一 `run_id` 与计数基线，普通管理连接重连不会重建 CPU、网卡或磁盘基线。
+3. Agent 校验设置，在私有状态目录中原子写入一份完整快照（`0600`）。含并发字段的版本写入 `node-telemetry-settings-concurrency.json`，其余版本写入 `node-telemetry-settings.json`，成功后回传 `node.settings.v3_result`（`state: "applied"`）。若双方启用 `activation_ack`，须再收到关联该消息的 `node.telemetry.activated` 后才开始发送指标。
+4. 新版 Agent 启动时核验两个文件中的节点、Panel 和配置内容，使用版本号较高的一份。同版本内容冲突时拒绝启动。回滚后旧版只读原文件，重连时由 Panel 根据能力重新下发。
+5. `telemetryRunner` 在整个 `run` 进程生命周期内复用同一 `run_id` 与计数基线，普通管理连接重连不会重建 CPU、网卡或磁盘基线。
 
 ## 2. 采集分组与口径
 
@@ -32,7 +33,9 @@ Windows 网卡在协议中使用 `if` 加接口索引，例如 `if12`，回环�
 | `public_ip` | 固定来源公网 IPv4/IPv6；协商 `node.uptime.slow.v1` 后附带主机运行时长 | 每 600s 刷新一次，缓存复用保持原 `sampled_at` 与序号；单次总超时 22s（worker 24s） | 直连出站、不走代理、不跟重定向、校验公网地址；IPv4 顺序为 `visa.cn/cdn-cgi/trace` → `qualcomm.cn/cdn-cgi/trace` → `api.ipify.org`，IPv6 顺序为 `api6.ipify.org` → `ipv6.icanhazip.com` → `cloudflare.com/cdn-cgi/trace` |
 | `tcp_probe` | 最多 30 个目标，Panel 默认下发 TCP 建连（`主机:端口`，未指定端口时使用 443），可选 ICMP Echo（`icmp:主机`） | 独立 worker 固定每 20s 一轮，统计窗口固定 120s（每目标最多 6 个样本）。单目标超时由本地配置设为 100–1000ms，默认 1000ms | `node.telemetry.ready` 确认 `tcp_probe: true` 后才探测。ICMP 另需协商 `node.icmp_probe.v1`，优先使用非特权 ping socket，系统禁止时尝试原始套接字。DNS 解析后仅过滤 `0.0.0.0`、`::` 等未指定地址与多播地址，按顺序直连首个可用单播地址（含回环、内网、CGNAT 等受限地址）；RTT 不含 DNS；上报中位数 `ping`（全败为 `-1`）与整数商 `loss`；不发 TLS/HTTP 业务载荷 |
 
-探测目标或超时设置变化时，Agent 取消当前轮次，丢弃旧结果。停用探测后不再开始新的目标。Windows 正在执行的同步 ICMP 调用可能要等到单次超时才返回。
+普通模式默认同时探测 8 个目标，纯探针和显式指定 `engine` 的低资源模式默认 2 个。管理员可在 Panel 的「系统设置 → 通用 → 探测并发上限」分别设置 1 至 30。并发数最多为当前目标数。每个工作协程完成一项后立即领取下一项，最终按配置顺序上报。轮次达到 12 秒上限时只发布已完成的结果，下一轮从未完成的位置继续。
+
+探测目标、超时或生效的并发上限变化时，Agent 取消当前轮次，丢弃旧结果。仅更改域名大小写、末尾根标签或 IP 和端口的等价写法时，保留同一目标的窗口历史。停用探测后不再开始新的目标。Windows 正在执行的同步 ICMP 调用可能要等到单次超时才返回。
 
 本机文件描述符、内存、网络缓冲区耗尽或无法打开 ICMP 套接字时，Agent 跳过受影响目标的本次采样，保留 120 秒窗口内的有效历史。目标拒绝连接、超时和普通 DNS 解析失败仍计入失败率。
 
