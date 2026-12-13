@@ -95,7 +95,14 @@ func singboxSharedEgress(c v1.EngineCommand, users map[string][]singboxGrant) ma
 		}
 		outbounds = append(outbounds, out)
 	}
+	dns := map[string]any{"servers": []any{map[string]any{"type": "local", "tag": "sb-egress-dns"}}}
 	rules := []any{}
+	if c.OutboundIpMode == v1.OutboundIPv4Only {
+		// The default strategy covers direct dials, upstream server names and
+		// resolve actions. Literal IPv6 destinations bypass DNS entirely.
+		dns["strategy"] = "ipv4_only"
+		rules = append(rules, map[string]any{"ip_version": 6, "action": "reject"})
+	}
 	enabled := map[string]bool{}
 	tags := []string{}
 	var tcpInbounds, sharedTags []string
@@ -263,7 +270,7 @@ func singboxSharedEgress(c v1.EngineCommand, users map[string][]singboxGrant) ma
 	if len(geo.definitions) > 0 {
 		route["rule_set"] = geo.definitions
 	}
-	return map[string]any{"outbounds": outbounds, "dns": map[string]any{"servers": []any{map[string]any{"type": "local", "tag": "sb-egress-dns"}}}, "route": route}
+	return map[string]any{"outbounds": outbounds, "dns": dns, "route": route}
 }
 
 func singboxAndCondition(match, other map[string]any) map[string]any {

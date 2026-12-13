@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,8 +18,13 @@ import (
 )
 
 func TestNativePlainProxyInbounds(t *testing.T) {
-	for _, engine := range []struct{ name, env string }{{"sing-box", "VIORKA_TEST_SINGBOX"}, {"xray", "VIORKA_TEST_XRAY"}} {
-		t.Run(engine.name, func(t *testing.T) {
+	for _, engine := range []struct{ name, env, mode string }{
+		{"sing-box", "VIORKA_TEST_SINGBOX", v1.OutboundDualStack},
+		{"sing-box", "VIORKA_TEST_SINGBOX", v1.OutboundIPv4Only},
+		{"xray", "VIORKA_TEST_XRAY", v1.OutboundDualStack},
+		{"xray", "VIORKA_TEST_XRAY", v1.OutboundIPv4Only},
+	} {
+		t.Run(engine.name+"/"+engine.mode, func(t *testing.T) {
 			binary := os.Getenv(engine.env)
 			if binary == "" {
 				t.Skipf("set %s to the pinned binary", engine.env)
@@ -28,6 +34,7 @@ func TestNativePlainProxyInbounds(t *testing.T) {
 			defer plain.Close()
 			defer secure.Close()
 			command := renderCommand(t, engine.name)
+			command.OutboundIpMode = engine.mode
 			command.Services = nil
 			endpoints := map[string]string{}
 			var held []net.Listener
@@ -96,6 +103,11 @@ func TestNativePlainProxyInbounds(t *testing.T) {
 							transport.Proxy = http.ProxyURL(proxyURL)
 							defer transport.CloseIdleConnections()
 							client := &http.Client{Transport: transport, Timeout: 2 * time.Second}
+							if auth.want && service.Protocol == "socks5" {
+								t.Run("outbound", func(t *testing.T) {
+									checkNativeIPMode(t, client, plain.URL, engine.mode)
+								})
+							}
 							for _, destination := range []string{plain.URL, secure.URL} {
 								resp, err := client.Get(destination)
 								if err != nil {
@@ -115,5 +127,39 @@ func TestNativePlainProxyInbounds(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func checkNativeIPMode(t *testing.T, client *http.Client, ipv4, mode string) {
+	check := func(target string, want bool) {
+		t.Helper()
+		resp, err := client.Get(target)
+		if err != nil {
+			if want {
+				t.Fatalf("%s: %v", target, err)
+			}
+			return
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil || (resp.StatusCode == http.StatusOK && string(b) == "verified") != want {
+			t.Fatalf("%s: unexpected HTTP %d, %v", target, resp.StatusCode, err)
+		}
+	}
+	// SOCKS5 passes the hostname through, so the native engine resolves it.
+	check(strings.Replace(ipv4, "127.0.0.1", "localhost", 1), true)
+	ln, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	ipv6 := &httptest.Server{Listener: ln, Config: &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, "verified")
+	})}}
+	ipv6.Start()
+	defer ipv6.Close()
+	check(ipv6.URL, mode == v1.OutboundDualStack)
+	if mode == v1.OutboundIPv4Only {
+		// No IPv4 listener at this port. A fallback to ::1 would succeed.
+		check(strings.Replace(ipv6.URL, "[::1]", "localhost", 1), false)
 	}
 }

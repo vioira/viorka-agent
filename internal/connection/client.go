@@ -450,7 +450,7 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 			}
 		}
 		if proxyEnabled {
-			capabilities = append(capabilities, v1.ShadowsocksInboundCapability, v1.SOCKS5InboundCapability, v1.HTTPInboundCapability)
+			capabilities = append(capabilities, v1.ShadowsocksInboundCapability, v1.SOCKS5InboundCapability, v1.HTTPInboundCapability, v1.EngineOutboundIPModeCapability)
 			if engineSelected("sing-box") {
 				capabilities = append(capabilities, v1.ShadowsocksOutboundCapability)
 			}
@@ -1022,6 +1022,9 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 				}
 				if offProfile && d.Operation != v1.EngineRecoverOperation && d.Operation != "engine.stop" && d.Operation != "engine.uninstall" {
 					return connectionError("task", "engine_profile_mismatch", nil)
+				}
+				if d.Engine != nil && d.Engine.OutboundIpMode != "" && !proxyEnabled {
+					return connectionError("task", "outbound_ip_mode_unavailable", nil)
 				}
 				if d.Engine != nil && !offProfile && !relayAdmission {
 					if d.Engine.RelayAdmissionOnly {

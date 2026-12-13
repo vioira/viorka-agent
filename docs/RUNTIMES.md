@@ -57,6 +57,10 @@ Agent 检测到 musl 时通过 `system.hello` 上报 `engine.release.musl.v1`。
 
 ### 4.1 入站、出口与分流
 
+sing-box 与 Xray 可按引擎配置出站地址族。协商 `engine.outbound.ip_mode.v1` 后，`engine.apply` 的 `outbound_ip_mode` 可选 `ipv4_only` 或 `dual_stack`。省略时沿用原有双栈配置，实际可用地址族取决于节点网络。模式不改变入站监听地址和公网端点，Realm 不支持此字段。
+
+选择 `ipv4_only` 后，直连域名必须解析到 IPv4，IPv6 字面地址会被拒绝。sing-box 使用 `dns.strategy=ipv4_only`，在自定义分流之前拒绝 IPv6 目标。连接共享出口时，出口服务器也须具备 IPv4 地址。域名若交给上游代理解析，远端所用地址族由上游决定。Xray 将本地 DNS 限定为 `UseIPv4`，在直连出站设置 `sockopt.domainStrategy=ForceIPv4`，并通过 Freedom 的 `finalRules` 阻断 `::/0`。
+
 - **`sing-box`（`conf.d` 分文件目录）**：
   - `00-base.json`：warn 级别日志、时间戳与 `direct` 出站。
   - `00-egress.json`：本地 DNS（`sb-egress-dns`）、默认直连出站（`sb-egress-direct`）、共享出口、300ms 域名嗅探（可关闭）与分流规则。

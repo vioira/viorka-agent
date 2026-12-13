@@ -632,7 +632,7 @@ func (m *Managed) applySingboxSharedBase(ctx context.Context, dir string, state 
 	if errors.Is(err, os.ErrNotExist) {
 		journal = singboxUserJournal{EngineID: state.EngineID, Tails: make(map[uint32]*v1.EngineSingboxCounter)}
 		current, err := singboxGeneration(dir)
-		if err != nil || current == "" && (wasRunning || len(state.Command.Services) != 0) {
+		if err != nil || current == "" && (wasRunning || requiresConfig(state.Command)) {
 			return fail("engine_config_unavailable")
 		}
 		if current != "" {

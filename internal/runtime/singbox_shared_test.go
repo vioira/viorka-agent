@@ -238,6 +238,18 @@ func TestSingboxSharedRouteOrderAndEligibleOutbounds(t *testing.T) {
 		!reflect.DeepEqual(rules[len(rules)-1].(map[string]any)["inbound"], []string{alice.ServiceID}) {
 		t.Fatal("an unknown shared identity could take an unmetered route")
 	}
+
+	c.OutboundIpMode = v1.OutboundIPv4Only
+	ipv4, err := renderSingboxNative(c, []singboxGrant{alice})
+	if err != nil {
+		t.Fatal(err)
+	}
+	restricted := ipv4["route"].(map[string]any)["rules"].([]any)
+	if ipv4["dns"].(map[string]any)["strategy"] != "ipv4_only" || len(restricted) != len(rules)+1 ||
+		!reflect.DeepEqual(restricted[0], map[string]any{"ip_version": 6, "action": "reject"}) ||
+		!reflect.DeepEqual(restricted[1:], rules) || !reflect.DeepEqual(ipv4["outbounds"], conf["outbounds"]) {
+		t.Fatal("IPv4 mode must precede and preserve all ordinary and marked routes")
+	}
 }
 
 func TestSingboxSharedStageAndInspection(t *testing.T) {
@@ -289,6 +301,7 @@ func TestSingboxSharedNativeCheck(t *testing.T) {
 		t.Skip("set VIORKA_TEST_SINGBOX to the pinned sing-box binary")
 	}
 	c, alice := sharedSingboxFixture(t, "shadowsocks", "2022-blake3-aes-128-gcm")
+	c.OutboundIpMode = v1.OutboundIPv4Only
 	c.Routing = &v1.EngineRouting{Final: "direct", Sniff: true, Rules: []*v1.EngineRouteRule{
 		{ID: "deny", Name: "Deny", Enabled: true, Port: []uint64{23}, Outbound: "reject"},
 		{ID: "marked", Name: "Marked", Enabled: true, Port: []uint64{443}, Network: []string{"tcp"}, Outbound: "direct"},

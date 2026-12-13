@@ -37,7 +37,7 @@ func (m *Managed) upgrade(ctx context.Context, dir string, old managedState, c v
 		} else {
 			// A newly installed sing-box can have a bootstrap unit and no configuration yet.
 			_, err := os.Lstat(activeConfig(dir, "sing-box"))
-			if status != "stopped" || len(old.Command.Services) != 0 || old.Command.Routing != nil || !errors.Is(err, os.ErrNotExist) {
+			if status != "stopped" || requiresConfig(old.Command) || !errors.Is(err, os.ErrNotExist) {
 				return fail("engine_config_unavailable")
 			}
 		}
@@ -121,7 +121,7 @@ func (m *Managed) upgrade(ctx context.Context, dir string, old managedState, c v
 		}
 	} else {
 		failureCode = "engine_start_failed"
-		if selected == nil && enabled(next.Command) > 0 {
+		if selected == nil && (enabled(next.Command) > 0 || next.Command.OutboundIpMode != "") {
 			err = m.validate(ctx, dir, next.Command, activeConfig(dir, c.Name), old.SessionLimits)
 		}
 		if err == nil && running {

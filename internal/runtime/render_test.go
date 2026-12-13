@@ -73,6 +73,74 @@ func TestRenderUsesSeparateNativeFormats(t *testing.T) {
 		})
 	}
 }
+
+func TestOutboundIPModeKeepsDualStackRendering(t *testing.T) {
+	for _, name := range []string{"sing-box", "xray"} {
+		t.Run(name, func(t *testing.T) {
+			c := renderCommand(t, name)
+			c.Services[0].ListenHost = "::"
+			legacy, err := Render(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.OutboundIpMode = v1.OutboundDualStack
+			dual, err := Render(c)
+			if err != nil || !bytes.Equal(legacy, dual) || bytes.Contains(dual, []byte("ipv4_only")) || bytes.Contains(dual, []byte("ForceIPv4")) {
+				t.Fatalf("dual stack changed the default configuration: %v", err)
+			}
+			c.OutboundIpMode = v1.OutboundIPv4Only
+			ipv4, err := Render(c)
+			if err != nil || bytes.Equal(dual, ipv4) || !bytes.Contains(ipv4, []byte(`"listen":"::"`)) {
+				t.Fatalf("outbound selection missing or changed the listener: %v", err)
+			}
+		})
+	}
+}
+
+func TestXrayOutboundIPv4WithSharedUsers(t *testing.T) {
+	c := renderCommand(t, "xray")
+	c.Services[0].SharedUsers, c.Services[0].Uuid = true, ""
+	c.OutboundIpMode = v1.OutboundIPv4Only
+	raw, err := Render(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		DNS       struct{ QueryStrategy string }
+		Outbounds []struct {
+			Protocol, Tag  string
+			StreamSettings struct {
+				Sockopt struct{ DomainStrategy string }
+			}
+			Settings struct {
+				FinalRules []struct {
+					Action string
+					IP     []string
+				}
+			}
+		}
+		Routing struct {
+			Rules []struct {
+				InboundTag  []string
+				OutboundTag string
+			}
+		}
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil || len(doc.Outbounds) != 2 {
+		t.Fatal("missing direct or metering outbound", err)
+	}
+	direct, discard := doc.Outbounds[0], doc.Outbounds[1]
+	if direct.Protocol != "freedom" || direct.StreamSettings.Sockopt.DomainStrategy != "ForceIPv4" || doc.DNS.QueryStrategy != "UseIPv4" {
+		t.Fatal("domain resolution is not restricted to IPv4")
+	}
+	if rules := direct.Settings.FinalRules; len(rules) != 1 || rules[0].Action != "block" || !reflect.DeepEqual(rules[0].IP, []string{"::/0"}) {
+		t.Fatal("literal IPv6 addresses are not blocked")
+	}
+	if rules := doc.Routing.Rules; discard.Protocol != "blackhole" || len(rules) != 1 || rules[0].OutboundTag != discard.Tag || !reflect.DeepEqual(rules[0].InboundTag, []string{meterTag}) {
+		t.Fatal("metering traffic escaped its dedicated discard route")
+	}
+}
+
 func TestRealmUDPOnlyAppliesToSelectedEndpoint(t *testing.T) {
 	cmd := renderCommand(t, "realm")
 	udp := *cmd.Services[0]

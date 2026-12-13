@@ -643,7 +643,7 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			return fail("engine_result_unknown")
 		}
 		_, configErr := os.Lstat(activeConfig(dir, c.Name))
-		if len(old.Command.Services) > 0 || c.Name == "sing-box" && !os.IsNotExist(configErr) {
+		if requiresConfig(old.Command) || c.Name == "sing-box" && !os.IsNotExist(configErr) {
 			if c.Name == "sing-box" {
 				var err error
 				if managedSingbox != nil {
@@ -706,7 +706,7 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			// A newly installed, stopped engine has no active configuration yet.
 			// Only report that empty state if neither supported configuration path
 			// exists; an unexpected file is never silently treated as empty.
-			empty := len(old.Command.Services) == 0 && r.Status == "stopped"
+			empty := !requiresConfig(old.Command) && r.Status == "stopped"
 			if empty {
 				for _, path := range []string{filepath.Join(dir, configName(c.Name)), filepath.Join(dir, "conf.d")} {
 					if _, err = os.Lstat(path); !os.IsNotExist(err) {
@@ -800,6 +800,12 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 	}
 	return r, nil
 }
+
+// An engine can be configured before its first service is added.
+func requiresConfig(c v1.EngineCommand) bool {
+	return len(c.Services) != 0 || c.Routing != nil || c.OutboundIpMode != ""
+}
+
 func enabled(c v1.EngineCommand) int {
 	n := 0
 	for _, s := range c.Services {
@@ -1098,7 +1104,7 @@ func (m *Managed) prepareSingle(ctx context.Context, dir string, c v1.EngineComm
 		return nil, nil, "engine_io_failed"
 	}
 	defer os.Remove(staging)
-	if enabled(c) > 0 && m.validate(ctx, dir, c, staging, m.sessionLimits) != nil {
+	if (enabled(c) > 0 || c.OutboundIpMode != "") && m.validate(ctx, dir, c, staging, m.sessionLimits) != nil {
 		return nil, nil, "engine_invalid_config"
 	}
 	if err := checkpoint(ctx, "apply_config"); err != nil {

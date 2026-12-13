@@ -13,7 +13,7 @@ import (
 )
 
 func TestRecoverySnapshotsRetainIdentityAndConfig(t *testing.T) {
-	for _, name := range []string{"sing-box", "realm"} {
+	for _, name := range []string{"sing-box", "xray", "realm"} {
 		t.Run(name, func(t *testing.T) {
 			root, err := filepath.EvalSymlinks(t.TempDir())
 			if err != nil {
@@ -49,8 +49,13 @@ func TestRecoverySnapshotsRetainIdentityAndConfig(t *testing.T) {
 				return nil
 			}
 			c := v1.EngineCommand{Name: name, Version: v1.EngineMinimumVersion(name), Revision: 7, RunIntent: "stopped", Services: []*v1.EngineService{}}
+			if name == "xray" {
+				c.OutboundIpMode = v1.OutboundIPv4Only
+			}
 			if name == "realm" {
 				c.Services = []*v1.EngineService{{ID: "svc", Name: "svc", Enabled: true, ListenHost: "127.0.0.1", ListenPort: 5443, TargetHost: "example.org", TargetPort: 443}}
+			}
+			if name != "sing-box" {
 				data, err := Render(c)
 				if err != nil {
 					t.Fatal(err)
@@ -116,6 +121,17 @@ func TestRecoverySnapshotsRetainIdentityAndConfig(t *testing.T) {
 			after, err := os.ReadFile(filepath.Join(dir, "state.json"))
 			if err != nil || string(before) != string(after) {
 				t.Fatal("state mutated", err)
+			}
+			if name == "xray" {
+				if preview.Recovery.Unconfigured || preview.Recovery.Command.OutboundIpMode != v1.OutboundIPv4Only {
+					t.Fatal("recovery lost the mode of an engine with no listeners")
+				}
+				if err = os.Remove(activeConfig(dir, name)); err != nil {
+					t.Fatal(err)
+				}
+				if _, code := m.recoverySnapshot(t.Context(), name); code != "engine_config_unavailable" {
+					t.Fatalf("missing applied config treated as unconfigured: %q", code)
+				}
 			}
 			m.readSupervisor = func(_ context.Context, w io.Writer, _ string, _ ...string) error {
 				_, err := fmt.Fprintf(w, "ActiveState=inactive\nFragmentPath=%s\nDropInPaths=/etc/systemd/override.conf\nNeedDaemonReload=no\n", m.unitPath(name))

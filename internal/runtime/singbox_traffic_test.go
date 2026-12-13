@@ -27,6 +27,13 @@ func TestSingboxNativeRoutingTraffic(t *testing.T) {
 	if binaryPath == "" {
 		t.Skip("set VIORKA_TEST_SINGBOX to the pinned sing-box binary")
 	}
+	for _, mode := range []string{v1.OutboundDualStack, v1.OutboundIPv4Only} {
+		t.Run(mode, func(t *testing.T) { testSingboxNativeRoutingTraffic(t, binaryPath, mode) })
+	}
+}
+
+func testSingboxNativeRoutingTraffic(t *testing.T, binaryPath, mode string) {
+	const remote = "localhost"
 	direct := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "direct") }))
 	defer direct.Close()
 	targetURL, _ := url.Parse(direct.URL)
@@ -63,22 +70,14 @@ func TestSingboxNativeRoutingTraffic(t *testing.T) {
 				if _, e = io.ReadFull(reader, request); e != nil {
 					return
 				}
-				size := 0
-				switch request[3] {
-				case 1:
-					size = 4
-				case 4:
-					size = 16
-				case 3:
-					n, e := reader.ReadByte()
-					if e != nil {
-						return
-					}
-					size = int(n)
-				default:
+				// A domain routed to an upstream SOCKS5 proxy must still reach
+				// that proxy by name, even when our own dial is IPv4-only.
+				size, e := reader.ReadByte()
+				if e != nil || request[3] != 3 || int(size) != len(remote) {
 					return
 				}
-				if _, e = io.CopyN(io.Discard, reader, int64(size+2)); e != nil {
+				address := make([]byte, len(remote)+2)
+				if _, e = io.ReadFull(reader, address); e != nil || string(address[:len(remote)]) != remote {
 					return
 				}
 				conn.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 0})
@@ -91,10 +90,11 @@ func TestSingboxNativeRoutingTraffic(t *testing.T) {
 	}()
 	port := socks.Addr().(*net.TCPAddr).Port
 	c := renderCommand(t, "sing-box")
+	c.OutboundIpMode = mode
 	c.Services = nil
-	c.Outbounds = []*v1.EngineOutbound{{ID: "proxy", Name: "Proxy", Type: "socks", Server: "127.0.0.1", ServerPort: uint64(port)}}
+	c.Outbounds = []*v1.EngineOutbound{{ID: "proxy", Name: "Proxy", Type: "socks", Server: "localhost", ServerPort: uint64(port)}}
 	c.Routing = &v1.EngineRouting{OutboundIds: []string{"proxy"}, Final: "reject", Rules: []*v1.EngineRouteRule{
-		{ID: "domain", Name: "Domain and port", Enabled: true, Domain: []string{"localhost"}, Port: []uint64{uint64(targetPort)}, Outbound: "proxy"},
+		{ID: "domain", Name: "Domain and port", Enabled: true, Domain: []string{remote}, Port: []uint64{uint64(targetPort)}, Outbound: "proxy"},
 		{ID: "direct", Name: "Local direct", Enabled: true, Port: []uint64{uint64(targetPort)}, Outbound: "direct"},
 	}}
 	raw, err := Render(c)
@@ -145,7 +145,8 @@ func TestSingboxNativeRoutingTraffic(t *testing.T) {
 	transport := &http.Transport{Proxy: http.ProxyURL(proxyURL), DisableKeepAlives: true}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: 3 * time.Second}
-	for _, tc := range []struct{ url, want string }{{"http://localhost:" + targetPortText + "/", "proxy"}, {direct.URL, "direct"}} {
+	proxied := "http://" + remote + ":" + targetPortText + "/"
+	for _, tc := range []struct{ url, want string }{{proxied, "proxy"}, {direct.URL, "direct"}} {
 		res, e := client.Get(tc.url)
 		if e != nil {
 			t.Fatal(e)
@@ -157,7 +158,7 @@ func TestSingboxNativeRoutingTraffic(t *testing.T) {
 		}
 	}
 	socks.Close()
-	failed, failErr := client.Get("http://localhost:" + targetPortText + "/")
+	failed, failErr := client.Get(proxied)
 	if failErr == nil {
 		defer failed.Body.Close()
 		if failed.StatusCode < 400 {

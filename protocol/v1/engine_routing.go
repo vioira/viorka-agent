@@ -11,6 +11,24 @@ import (
 	"unicode"
 )
 
+const (
+	OutboundIPv4Only  = "ipv4_only"
+	OutboundDualStack = "dual_stack"
+)
+
+func ValidOutboundIPMode(engine, mode string) bool {
+	return mode == "" || (engine == "sing-box" || engine == "xray") && (mode == OutboundIPv4Only || mode == OutboundDualStack)
+}
+
+// A named proxy can be resolved over IPv4. An IPv6 literal cannot.
+func ValidOutboundServerForIPMode(mode, server string) bool {
+	if mode != OutboundIPv4Only {
+		return true
+	}
+	addr, err := netip.ParseAddr(server)
+	return err != nil || addr.Is4()
+}
+
 func routingID(s string) bool {
 	if len(s) < 1 || len(s) > 64 {
 		return false
@@ -222,6 +240,9 @@ func (r EngineRouting) Validate(services []*EngineService) error {
 }
 func (c EngineCommand) ValidateRouting(operation string) error {
 	bad := errors.New("invalid engine routing")
+	if !ValidOutboundIPMode(c.Name, c.OutboundIpMode) || c.OutboundIpMode != "" && operation != "engine.apply" {
+		return bad
+	}
 	if len(c.Outbounds) == 0 && c.Routing == nil {
 		return nil
 	}
@@ -233,7 +254,7 @@ func (c EngineCommand) ValidateRouting(operation string) error {
 	}
 	seen := map[string]bool{}
 	for _, o := range c.Outbounds {
-		if o == nil || seen[o.ID] {
+		if o == nil || seen[o.ID] || !ValidOutboundServerForIPMode(c.OutboundIpMode, o.Server) {
 			return bad
 		}
 		if err := o.Validate(); err != nil {

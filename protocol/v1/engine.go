@@ -66,6 +66,7 @@ func validPlainProxyCredentials(s *EngineService) bool {
 const ShadowsocksInboundCapability = "engine.inbound.shadowsocks.v1"
 
 const ShadowsocksOutboundCapability = "engine.outbound.shadowsocks.v1"
+const EngineOutboundIPModeCapability = "engine.outbound.ip_mode.v1"
 
 const EngineCapability = "engine.manage.v9"
 const EngineUserCapability = "engine.user.xray.v1"
@@ -516,7 +517,7 @@ func ValidateEngineRecovery(items []*EngineRecovery) error {
 				return bad
 			}
 		}
-		if item.Command.Validate("engine.apply") != nil || item.Unconfigured && (item.Status != "stopped" || len(item.Command.Services) != 0 || item.Command.Routing != nil || len(item.Command.Outbounds) != 0 || item.EndpointBackup != nil) || item.EndpointBackup != nil && !item.EndpointBackup.Matches(item.EngineID, *item.Command) {
+		if item.Command.Validate("engine.apply") != nil || item.Unconfigured && (item.Status != "stopped" || len(item.Command.Services) != 0 || item.Command.Routing != nil || item.Command.OutboundIpMode != "" || len(item.Command.Outbounds) != 0 || item.EndpointBackup != nil) || item.EndpointBackup != nil && !item.EndpointBackup.Matches(item.EngineID, *item.Command) {
 			return bad
 		}
 		names[item.Command.Name] = true

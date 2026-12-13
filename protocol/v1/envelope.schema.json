@@ -119,7 +119,7 @@
           "items": {
             "type": "string"
           },
-          "maxItems": 40,
+          "maxItems": 48,
           "description": "engine.certificate.v1 declares support for certificate.sync, certificate.inspect and versioned panel certificates."
         },
         "os": {
@@ -297,6 +297,24 @@
               "required": [
                 "engine"
               ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "operation": {
+                "const": "engine.apply"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "engine": {
+                "properties": {
+                  "outbound_ip_mode": false
+                }
+              }
             }
           }
         },
@@ -2591,6 +2609,14 @@
         "routing": {
           "$ref": "#/$defs/EngineRouting"
         },
+        "outbound_ip_mode": {
+          "type": "string",
+          "enum": [
+            "ipv4_only",
+            "dual_stack"
+          ],
+          "description": "Local egress address families for sing-box and Xray. Omission preserves dual-stack behavior. Requires engine.outbound.ip_mode.v1 when present."
+        },
         "include_config": {
           "type": "boolean",
           "description": "Only engine.inspect: return complete native configuration after ownership and active-file verification."
@@ -2638,6 +2664,7 @@
       },
       "then": {
         "properties": {
+          "outbound_ip_mode": false,
           "services": {
             "items": {
               "properties": {

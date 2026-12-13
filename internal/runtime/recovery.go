@@ -114,7 +114,7 @@ func (m *Managed) observeManaged(ctx context.Context, name string, checkHealth b
 		return nil, "engine_result_unknown"
 	}
 
-	snapshot.Unconfigured = len(command.Services) == 0 && command.Routing == nil && snapshot.Status == "stopped"
+	snapshot.Unconfigured = !requiresConfig(command) && snapshot.Status == "stopped"
 	for _, path := range []string{filepath.Join(dir, configName(name)), filepath.Join(dir, "conf.d")} {
 		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 			snapshot.Unconfigured = false

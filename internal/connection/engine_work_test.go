@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -64,8 +65,12 @@ func TestEngineTaskReattachesWithoutDelayingReconnect(t *testing.T) {
 				}
 				return conn.Write(ctx, websocket.MessageText, raw)
 			}
-			if e, err := read(); err != nil || e.Type != "system.hello" {
+			var hello v1.Hello
+			if e, err := read(); err != nil || e.Type != "system.hello" || v1.Decode(e.Payload, &hello) != nil {
 				return fmt.Errorf("hello %s: %v", e.Type, err)
+			}
+			if !slices.Contains(hello.Capabilities, v1.EngineOutboundIPModeCapability) {
+				return fmt.Errorf("missing outbound IP mode capability")
 			}
 			if err := send("system.hello_ack", v1.HelloAck{ProtocolVersion: v1.Version, HeartbeatSeconds: 30}); err != nil {
 				return err

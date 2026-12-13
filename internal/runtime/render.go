@@ -80,7 +80,17 @@ func renderWithGrants(c v1.EngineCommand, dir string, grants map[string]v1.Engin
 			inbounds = append(inbounds, map[string]any{"tag": s.ID, "listen": s.ListenHost, "port": s.ListenPort, "protocol": "vless", "settings": map[string]any{"decryption": "none", "clients": clients}, "streamSettings": map[string]any{"network": "raw", "security": "reality", "realitySettings": map[string]any{"show": false, "target": net.JoinHostPort(s.TargetHost, strconv.FormatUint(s.TargetPort, 10)), "serverNames": []string{s.ServerName}, "privateKey": s.PrivateKey, "shortIds": s.ShortIds}}})
 		}
 	}
-	config := map[string]any{"log": map[string]any{"access": "none", "error": "none", "loglevel": "none"}, "inbounds": inbounds, "outbounds": []any{map[string]any{"protocol": "freedom", "tag": "direct"}}}
+	direct := map[string]any{"protocol": "freedom", "tag": "direct"}
+	config := map[string]any{"log": map[string]any{"access": "none", "error": "none", "loglevel": "none"}, "inbounds": inbounds, "outbounds": []any{direct}}
+	if c.OutboundIpMode == v1.OutboundIPv4Only {
+		// ForceIPv4 prevents a system resolver fallback. Freedom's final rules
+		// also cover literal destinations and address changes within a UDP flow.
+		config["dns"] = map[string]any{"servers": []string{"localhost"}, "queryStrategy": "UseIPv4"}
+		direct["streamSettings"] = map[string]any{"sockopt": map[string]any{"domainStrategy": "ForceIPv4"}}
+		direct["settings"] = map[string]any{"finalRules": []any{
+			map[string]any{"action": "block", "ip": []string{"::/0"}, "blockDelay": 0},
+		}}
+	}
 	if limits != nil && limits.TCPIdleSeconds != 0 {
 		// Xray's kernel splice path changes its activity timers to 24h.
 		// Keep the buffered path for explicit inactivity policies.
