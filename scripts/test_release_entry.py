@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -61,6 +62,8 @@ esac
                                 text=True, timeout=30)
         self.assertEqual(result.returncode == 0, mode == "cancel", result.stdout)
         self.assertEqual("[y/N]" in result.stdout, mode == "cancel", result.stdout)
+        if mode == "interrupt":
+            self.assertIn("操作中断", result.stdout)
         self.assertEqual(self.git("status", "--porcelain"), "", result.stdout)
         self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
         self.assertEqual(self.git("tag"), "")
@@ -85,6 +88,10 @@ esac
         self.assertIn("validate", self.exercise("release-full", "fail"))
 
     def test_full_sigint_rolls_back(self):
+        # Bash ignores SIGINT for check_installer.sh's background jobs. Give
+        # make the signal handling it would inherit from a foreground runner.
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
         self.assertIn("validate", self.exercise("release-full", "interrupt"))
 
 
