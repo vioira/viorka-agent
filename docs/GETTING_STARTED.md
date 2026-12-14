@@ -4,7 +4,7 @@
 
 ## 1. 生产安装
 
-从 Panel 注册弹层复制整行[通用安装命令](../packaging/README.md#panel-通用命令)，无需选择操作系统。Linux、FreeBSD 和 macOS 使用 root 的 `sh`、`bash` 或 `zsh`，Windows 使用管理员权限的 64 位 Windows PowerShell 5.1 或 PowerShell 7。FreeBSD、macOS 和 Windows 自动安装[原生纯探针](../packaging/README.md#原生纯探针)。
+从 Panel 注册弹层复制[通用安装命令](../packaging/README.md#panel-通用命令)，无需选择操作系统。较长的命令会自动分行，请保留换行，一次粘贴全部内容后按回车。Linux、FreeBSD 和 macOS 使用 root 的 `sh`、`bash` 或 `zsh`，Windows 使用管理员权限的 64 位 Windows PowerShell 5.1 或 PowerShell 7。FreeBSD、macOS 和 Windows 自动安装[原生纯探针](../packaging/README.md#原生纯探针)。
 
 Panel 根据注册入口自动传入参数。命令中的令牌可能留在剪贴板和终端历史中，请勿分享。
 
