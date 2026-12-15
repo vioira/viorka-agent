@@ -261,6 +261,8 @@ func TestManagedInspectNotInstalled(t *testing.T) {
 				}
 			} else if !os.IsNotExist(err) {
 				t.Fatalf("unexpected state: %+v %v", actual, err)
+			} else if _, err := os.Lstat(m.root); !os.IsNotExist(err) {
+				t.Fatalf("inspection created the engine directory: %v", err)
 			}
 			result, err = m.Execute(context.Background(), "engine", "engine.start", c)
 			if err != nil || result.ErrorCode != "engine_unsupported" {
@@ -274,7 +276,7 @@ func TestManagedInspectNotInstalled(t *testing.T) {
 // supervisor commands. Route their version probes through the same test runner.
 func newManagedWithMockVersion() *Managed {
 	m := NewManaged()
-	m.container = false // This fixture mocks a native init manager.
+	m.container, m.openrc = false, false // This fixture mocks systemd by default.
 	m.checkVersion = func(ctx context.Context, path string, c v1.EngineCommand) error {
 		if c.Name == "realm" {
 			return m.run(ctx, path, "--version")
@@ -282,4 +284,168 @@ func newManagedWithMockVersion() *Managed {
 		return m.run(ctx, path, "version")
 	}
 	return m
+}
+
+func TestStopConfirmsInactiveAfterFailedUnit(t *testing.T) {
+	m, _, c := stoppedSingboxFixture(t)
+	m.supported = func() bool { return true }
+	if err := os.Chmod(m.root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	c.Services = nil
+	if err := m.save(t.Context(), c.Name, managedState{EngineID: "id", Command: c, Installed: true}); err != nil {
+		t.Fatal(err)
+	}
+	c.Revision++
+	c.RunIntent = "stopped"
+	mockSystemdState(m, c.Name, "failed")
+	stops := 0
+	m.run = func(_ context.Context, _ string, args ...string) error {
+		if args[0] == "stop" {
+			stops++
+			if stops == 2 {
+				mockSystemdState(m, c.Name, "inactive")
+			}
+		}
+		return nil
+	}
+	r, err := m.Execute(t.Context(), "id", "engine.stop", c)
+	if err != nil || stops != 1 || r.ErrorCode != "engine_result_unknown" || r.Status != "unknown" {
+		t.Fatalf("failed state reported as stopped: %+v %v", r, err)
+	}
+	r, err = m.Execute(t.Context(), "id", "engine.stop", c)
+	if err != nil || stops != 2 || r.ErrorCode != "" || r.Status != "stopped" {
+		t.Fatalf("confirmed stop: %+v %v", r, err)
+	}
+}
+
+func TestApplySaveFailureRestoresPublishedConfiguration(t *testing.T) {
+	for _, tc := range []struct {
+		name, engine                 string
+		renamed, running, lostStatus bool
+	}{
+		{"before rename", "sing-box", false, false, false},
+		{"after rename", "sing-box", true, false, false},
+		{"running single file", "xray", true, true, false},
+		{"unconfirmed rollback", "sing-box", false, false, true},
+		{"unconfirmed single file", "xray", false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newManagedWithMockVersion()
+			m.supported = func() bool { return true }
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.root, m.units = filepath.Join(root, "engines"), root
+			dir := filepath.Join(m.root, tc.engine)
+			if err := privateDirectory(dir); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(m.unitPath(tc.engine), m.unit(tc.engine, dir), 0644); err != nil {
+				t.Fatal(err)
+			}
+			c := renderCommand(t, tc.engine)
+			c.OutboundIpMode = v1.OutboundDualStack
+			wantStatus := "stopped"
+			if tc.running {
+				listener, err := net.Listen("tcp", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer listener.Close()
+				c.Services[0] = &v1.EngineService{
+					ID: "local", Name: "local", Protocol: "socks5", Enabled: true,
+					ListenHost: "127.0.0.1", ListenPort: uint64(listener.Addr().(*net.TCPAddr).Port),
+					Username: "fixture-user", Password: "fixture-password", ShortIds: []string{},
+				}
+				mockSystemdState(m, c.Name, "active")
+				wantStatus = "running"
+			} else {
+				c.Services, c.RunIntent = nil, "stopped"
+				mockSystemdState(m, c.Name, "inactive")
+			}
+			old := managedState{EngineID: "engine", Command: c, Installed: true}
+			if err := m.save(t.Context(), c.Name, old); err != nil {
+				t.Fatal(err)
+			}
+			restarts, stops, enabled := 0, 0, tc.running
+			m.run = func(_ context.Context, path string, args ...string) error {
+				if path == systemctl() {
+					switch args[0] {
+					case "disable":
+						enabled = false
+					case "stop":
+						stops++
+						if tc.running {
+							mockSystemdState(m, c.Name, "inactive")
+						}
+					case "restart":
+						restarts++
+						mockSystemdState(m, c.Name, "active")
+					case "enable":
+						enabled = true
+					}
+				}
+				return nil
+			}
+			_, cleanup, code := m.prepareConfig(t.Context(), dir, c)
+			if code != "" {
+				t.Fatal(code)
+			}
+			if cleanup != nil {
+				cleanup()
+			}
+			next := c
+			next.Revision++
+			next.OutboundIpMode = v1.OutboundIPv4Only
+			injected := false
+			ctx, _ := TrackDiagnostics(t.Context(), func(stage string) error {
+				if stage != "persist_state" || injected {
+					return nil
+				}
+				injected = true
+				if tc.renamed {
+					// Simulate a directory sync failure after publishing state.json.
+					if err := m.save(t.Context(), next.Name, managedState{EngineID: "engine", Command: next, Installed: true}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.lostStatus {
+					m.readSupervisor = func(context.Context, io.Writer, string, ...string) error { return os.ErrPermission }
+				}
+				return os.ErrPermission
+			})
+			r, err := m.Execute(ctx, "engine", "engine.apply", next)
+			wantCode, generations := "engine_io_failed", 1
+			if tc.lostStatus {
+				wantCode, wantStatus, generations = "engine_rollback_failed", "degraded", 2
+			}
+			if err != nil || !injected || r.ErrorCode != wantCode || r.Status != wantStatus || enabled != tc.running ||
+				tc.running && (restarts != 2 || stops != 1) || !tc.running && restarts != 0 {
+				t.Fatalf("save failure: %+v err=%v injected=%v restarts=%d stops=%d enabled=%v", r, err, injected, restarts, stops, enabled)
+			}
+			if st, err := m.state(c.Name); err != nil || st.Command.Revision != c.Revision || st.Command.OutboundIpMode != c.OutboundIpMode {
+				t.Fatalf("previous revision not restored: %v", err)
+			}
+			if err := m.verifyBaseConfig(dir, old); err != nil {
+				t.Fatal("previous configuration not restored", err)
+			}
+			if c.Name == "sing-box" {
+				if dirs, err := filepath.Glob(filepath.Join(dir, ".conf-*")); err != nil || len(dirs) != generations {
+					t.Fatal("unexpected retained generations", dirs, err)
+				}
+			} else {
+				data, err := os.ReadFile(filepath.Join(dir, "pending-"+configName(c.Name)))
+				if tc.lostStatus {
+					expected, renderErr := m.renderManaged(dir, next, nil)
+					if err != nil || renderErr != nil || string(data) != string(expected) {
+						t.Fatal("lost candidate after unconfirmed rollback", err, renderErr)
+					}
+				} else if !os.IsNotExist(err) {
+					t.Fatal("left candidate after confirmed rollback", err)
+				}
+			}
+		})
+	}
 }

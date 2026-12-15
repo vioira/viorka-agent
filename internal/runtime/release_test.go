@@ -225,6 +225,7 @@ func TestUpgradeSingbox(t *testing.T) {
 		return stageBinaryFixture(dir, []byte("#!/bin/sh\necho 'sing-box version 1.14.6'\n"))
 	}
 	inactive := m.run
+	mockSystemdState(m, c.Name, "active")
 	var restarts int
 	m.run = func(_ context.Context, path string, args ...string) error {
 		if path == systemctl() && args[0] == "restart" {
@@ -241,6 +242,7 @@ func TestUpgradeSingbox(t *testing.T) {
 		t.Fatalf("did not restore the previous running binary: %+v restarts=%d read=%v", r, restarts, readErr)
 	}
 	m.run = inactive
+	mockSystemdState(m, c.Name, "inactive")
 	r, err = m.Execute(t.Context(), "id", "engine.upgrade", c)
 	if err != nil || r.ErrorCode != "" || r.Version != "1.14.6" || r.Status != "stopped" {
 		t.Fatalf("upgrade %+v, %v", r, err)
@@ -367,4 +369,59 @@ func TestUpgradeStoppedSingboxPreservesSharedUsers(t *testing.T) {
 	}
 	assertState(upgrade.Revision, upgrade.Version, newBinary)
 	assertCurrentBootstrap(t, dir)
+}
+
+func TestUnconfirmedServiceStatusBlocksInspectAndUpgrade(t *testing.T) {
+	m, dir, c := stoppedSingboxFixture(t)
+	m.supported = func() bool { return true }
+	if err := os.Chmod(m.root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	c.Services, c.Version = nil, "1.14.5"
+	if err := m.save(t.Context(), c.Name, managedState{EngineID: "id", Command: c, Installed: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, c.Name), []byte("previous"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	c.Revision++
+	c.Version = "1.14.6"
+	upgrade := mockSingboxUpgradeRelease(t, c)
+	m.run = func(_ context.Context, path string, args ...string) error {
+		if path == systemctl() {
+			t.Fatalf("unexpected service command: %v", args)
+		}
+		return nil
+	}
+	downloads := 0
+	m.download = func(_ context.Context, _ v1.EngineRelease, dir string, _ string) (string, error) {
+		downloads++
+		mockSystemdState(m, c.Name, "activating")
+		return stageBinaryFixture(dir, []byte("candidate"))
+	}
+	for _, status := range []string{"bus error", "activating", "deactivating", "failed", "inactive"} {
+		mockSystemdState(m, c.Name, status)
+		if status == "bus error" {
+			m.readSupervisor = func(context.Context, io.Writer, string, ...string) error { return errors.New("bus unavailable") }
+		}
+		if status != "inactive" {
+			r, err := m.Execute(t.Context(), "id", "engine.inspect", c)
+			if err != nil || r.ErrorCode != "engine_result_unknown" || r.Status != "unknown" || r.InstalledRevision != nil {
+				t.Fatalf("%s inspection: %+v %v", status, r, err)
+			}
+		}
+		r, err := m.Execute(t.Context(), "id", "engine.upgrade", upgrade)
+		if err != nil || r.ErrorCode != "engine_result_unknown" || r.Status != "unknown" {
+			t.Fatalf("%s upgrade: %+v %v", status, r, err)
+		}
+		if (status != "inactive" && downloads != 0) || (status == "inactive" && downloads != 1) {
+			t.Fatalf("%s: unexpected download count %d", status, downloads)
+		}
+		if b, err := os.ReadFile(filepath.Join(dir, c.Name)); err != nil || string(b) != "previous" {
+			t.Fatalf("%s: changed installed binary: %v", status, err)
+		}
+		if st, err := m.state(c.Name); err != nil || st.Command.Version != "1.14.5" || st.Command.Revision != c.Revision-1 {
+			t.Fatalf("%s: changed installed state: %v", status, err)
+		}
+	}
 }

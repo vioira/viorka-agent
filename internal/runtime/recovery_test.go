@@ -149,3 +149,34 @@ func TestRecoverySnapshotsRetainIdentityAndConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenRCServiceStatus(t *testing.T) {
+	m := newManagedWithMockVersion()
+	m.openrc = true
+	for _, tc := range []struct {
+		err          error
+		cancel       bool
+		status, code string
+	}{
+		{nil, false, "running", ""},
+		{stoppedOpenRC{}, false, "stopped", ""},
+		{errors.New("supervisor unavailable"), false, "", "engine_result_unknown"},
+		{stoppedOpenRC{}, true, "", "engine_result_unknown"},
+	} {
+		ctx, cancel := context.WithCancel(t.Context())
+		m.run = func(_ context.Context, path string, args ...string) error {
+			if path != "/sbin/rc-service" || len(args) != 2 || args[1] != "status" {
+				t.Fatalf("unexpected service command %q %v", path, args)
+			}
+			if tc.cancel {
+				cancel()
+			}
+			return tc.err
+		}
+		status, code := m.recoveryStatus(ctx, "xray")
+		cancel()
+		if status != tc.status || code != tc.code {
+			t.Fatalf("OpenRC %v, canceled=%v: %q %q", tc.err, tc.cancel, status, code)
+		}
+	}
+}

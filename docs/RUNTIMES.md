@@ -37,14 +37,15 @@ Agent 检测到 musl 时通过 `system.hello` 上报 `engine.release.musl.v1`。
 - `engine.apply` 先预检，再渲染、校验并原子切换结构化配置，按目标运行意愿启停。目标为运行时执行健康检查。
 - `engine.start` / `engine.stop`：验证二进制与归属后执行服务启停；systemd 和 OpenRC 还同步设置或取消开机自启。
 - `engine.uninstall` 停止并禁用托管服务，移除服务文件与引擎二进制，并在 `state.json` 中写入 `installed: false`。引擎目录、现有配置文件与状态文件会保留。
-- `engine.inspect`：只读核对归属、状态与监听；可选 `include_config=true` 读取生效原生配置、`recovery_check=true`（与 `include_config` 互斥）用于备份恢复核对，或 `relay_probe` 执行 Realm 线路检查。
+- `engine.inspect` 只读核对归属、状态与监听。可选 `include_config=true` 读取生效原生配置、`recovery_check=true`（与 `include_config` 互斥）用于备份恢复核对，或 `relay_probe` 执行 Realm 线路检查。sing-box 基础配置切换尚未确认时，检查返回 `engine_result_unknown`，保留配置链接和用户账本。后续获授权的 `engine.apply` 可核对并处理未完成的切换。
 - `engine.recover` 使用当前节点 ID 作为 `resource_id`，按 `EngineCommand.Name` 只读核对一个引擎。返回原引擎 ID、配置与实际状态，跳过 `engine-tasks.json` 以避免凭据滞留。首次注册时的 `RecoverySnapshots` 会逐一检查三种固定引擎。
 
 ### 第三方服务隔离
 
 - **常规托管操作**检查已有状态中的 `engine_id`，并检查能够读取的服务文件是否带有 Viorka 托管标记前缀。任一不匹配时返回 `engine_external`。
 - **引擎安装**额外扫描 `/usr/bin`、`/usr/local/bin`、`/bin`、`/opt` 中的同名二进制、`/etc/init.d/<name>`、常见 systemd unit 路径及 `/proc/<pid>/comm`。发现同类实例或无法枚举 `/proc` 时拒绝安装。`engine.inspect` 带 `recovery_check=true` 且本机记录为未安装时，也执行这项扫描。
-- **注册快照与 `engine.recover`** 核对完整服务模板及文件归属和权限。systemd 上还检查 `FragmentPath` 与 `DropInPaths`，用于确认实际加载的服务来源。两条路径只读取并核对托管状态。
+- 查询已安装服务的状态时，systemd 上会核对 `FragmentPath`、`DropInPaths` 和 `NeedDaemonReload`。状态查询失败或服务处于过渡状态时，检查和升级返回 `engine_result_unknown`。升级在替换程序前再次确认运行状态未变。
+- **注册快照与 `engine.recover`** 只读核对托管状态，包括完整服务模板及文件归属和权限。
 
 ## 3. 流式下载与二进制校验
 
@@ -84,7 +85,7 @@ SOCKS5 与 HTTP 入口分别要求协商 `engine.inbound.socks5.v1` 和 `engine.
    - OpenRC：`/etc/init.d/viorka-engine-<name>`（`0755`），基于 `supervise-daemon`，同样配置 10s/3 次/120s 崩溃恢复、`umask=0077` 与 `/dev/null` 输出。
 3. **健康检查**：最多轮询 10 次（间隔 300ms），服务管理器报告 active 后，核对启用的每个监听。TCP 执行本地拨号（超时 300ms），QUIC 入站验证本地握手与证书，Realm UDP 核对进程持有的监听套接字。失败时优先重试尚未就绪的监听；成功前同轮复核其他监听。重新进入非活动状态会清除本轮进程的已通过记录。
 4. **切换与回滚**。`apply` 切换配置后，服务操作或健康检查失败会触发回滚。`upgrade` 替换二进制后，配置校验、重启或健康检查失败会触发回滚。Agent 在独立于任务取消的 30 秒窗口内尝试恢复旧配置或二进制及原运行状态。回滚失败返回 `engine_rollback_failed`（`degraded`）。
-5. **保存修订**。服务操作和适用的健康检查完成后，Agent 才把新修订写入 `state.json`。`apply` 目标为停止时，停止服务后即可保存修订。升级写入修订失败时，Agent 尝试恢复原二进制、运行状态和修订。
+5. **保存修订**。服务操作和适用的健康检查完成后，Agent 才把新修订写入 `state.json`。普通配置发布或升级保存失败时，Agent 会回读状态，尝试恢复原配置或二进制、运行状态和修订。普通配置发布回滚后还会核对活动配置和服务状态，无法确认恢复时返回 `engine_rollback_failed` 并保留回滚材料。sing-box 共享用户配置切换另由用户账本记录。
 
 ## 5. 只读检查、诊断与线路探测
 

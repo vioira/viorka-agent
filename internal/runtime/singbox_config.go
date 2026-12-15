@@ -66,10 +66,7 @@ func singboxGeneration(dir string) (string, error) {
 	if filepath.Base(target) != target || !strings.HasPrefix(target, ".conf-") {
 		return "", errors.New("unsafe configuration link")
 	}
-	if _, err := os.Lstat(filepath.Join(dir, target)); err != nil {
-		return "", err
-	}
-	if err := privateDirectory(filepath.Join(dir, target)); err != nil {
+	if err := checkPrivateDirectory(filepath.Join(dir, target)); err != nil {
 		return "", err
 	}
 	return target, nil

@@ -83,7 +83,6 @@ func (m *Managed) observeManaged(ctx context.Context, name string, checkHealth b
 		return nil, "engine_io_failed"
 	}
 	expected := m.unit(name, dir)
-	config := activeConfig(dir, name)
 	var singbox *singboxUserJournal
 	if name == "sing-box" && singboxUserJournalExists(dir) {
 		journal, err := loadSingboxUserJournal(dir, state.EngineID)
@@ -121,24 +120,12 @@ func (m *Managed) observeManaged(ctx context.Context, name string, checkHealth b
 		}
 	}
 	if !snapshot.Unconfigured {
-		if name == "sing-box" {
-			if singbox != nil {
-				if !wrapped || inspectSingboxWithUsers(dir, command, singbox.Current.grants()) != nil || checkHealth && m.verifySingboxSelection(ctx, dir, singbox.Current, snapshot.Status == "running") != nil {
-					return nil, "engine_config_unavailable"
-				}
-			} else if err := inspectSingbox(dir, command); err != nil {
+		if singbox != nil {
+			if !wrapped || inspectSingboxWithUsers(dir, command, singbox.Current.grants()) != nil || checkHealth && m.verifySingboxSelection(ctx, dir, singbox.Current, snapshot.Status == "running") != nil {
 				return nil, "engine_config_unavailable"
 			}
-		} else {
-			expected, err := m.renderManaged(dir, command, state.SessionLimits)
-			info, statErr := os.Lstat(config)
-			if err != nil || statErr != nil || !info.Mode().IsRegular() || !recoveryOwned(info) || info.Mode().Perm() != 0600 || info.Size() != int64(len(expected)) {
-				return nil, "engine_config_unavailable"
-			}
-			data, err := os.ReadFile(config)
-			if err != nil || !bytes.Equal(expected, data) {
-				return nil, "engine_config_unavailable"
-			}
+		} else if err := m.verifyBaseConfig(dir, state); err != nil {
+			return nil, "engine_config_unavailable"
 		}
 		if checkHealth && singbox == nil && snapshot.Status == "running" && m.healthyWithSessionLimits(ctx, command, state.SessionLimits) != nil {
 			return nil, "engine_result_unknown"
@@ -150,20 +137,52 @@ func (m *Managed) observeManaged(ctx context.Context, name string, checkHealth b
 	return snapshot, ""
 }
 
+func (m *Managed) verifyBaseConfig(dir string, state managedState) error {
+	c := state.Command
+	if c.Name == "sing-box" {
+		return inspectSingbox(dir, c)
+	}
+	expected, err := m.renderManaged(dir, c, state.SessionLimits)
+	if err != nil {
+		return err
+	}
+	path := activeConfig(dir, c.Name)
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || !recoveryOwned(info) || info.Mode().Perm() != 0600 || info.Size() != int64(len(expected)) {
+		return errors.New("unsafe or mismatched engine configuration")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(expected, data) {
+		return errors.New("engine configuration differs from applied state")
+	}
+	return nil
+}
+
 func (m *Managed) recoveryStatus(ctx context.Context, name string) (string, string) {
 	if m.openrc || m.container {
 		err := m.ctl(ctx, name, "is-active")
+		if ctx.Err() != nil {
+			return "", "engine_result_unknown"
+		}
 		if err == nil {
 			return "running", ""
 		}
 		var exit interface{ ExitCode() int }
-		if ctx.Err() == nil && (errors.Is(err, ErrContainerStopped) || errors.As(err, &exit) && exit.ExitCode() == 3) {
+		if m.container && errors.Is(err, ErrContainerStopped) || m.openrc && errors.As(err, &exit) && exit.ExitCode() == 3 {
 			return "stopped", ""
 		}
+		reportFailure(ctx, err)
 		return "", "engine_result_unknown"
 	}
 	props, err := m.systemdEngineProperties(ctx, name)
-	if err != nil {
+	if err != nil || ctx.Err() != nil {
+		reportFailure(ctx, err)
 		return "", "engine_result_unknown"
 	}
 	if drops, ok := props["DropInPaths"]; !ok || drops != "" || props["FragmentPath"] != m.unitPath(name) {

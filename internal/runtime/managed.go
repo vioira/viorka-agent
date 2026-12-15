@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	goruntime "runtime"
 	"slices"
 	"strconv"
@@ -140,13 +141,17 @@ func privateDirectory(path string) error {
 	if err := os.MkdirAll(path, 0700); err != nil {
 		return err
 	}
-	resolved, err := filepath.EvalSymlinks(path)
-	if err != nil || resolved != path {
-		return errors.New("unsafe engine directory")
-	}
+	return checkPrivateDirectory(path)
+}
+
+func checkPrivateDirectory(path string) error {
 	i, err := os.Lstat(path)
 	if err != nil {
 		return err
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil || resolved != path {
+		return errors.New("unsafe engine directory")
 	}
 	if !i.IsDir() || i.Mode().Perm()&0077 != 0 {
 		return errors.New("engine directory must be private")
@@ -358,16 +363,23 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			return fail("engine_io_failed")
 		}
 	}
-	if err := privateDirectory(m.root); err != nil {
-		reportFailure(ctx, err)
-		return fail("engine_io_failed")
-	}
 	dir := filepath.Join(m.root, c.Name)
-	if err := privateDirectory(dir); err != nil {
-		reportFailure(ctx, err)
-		return fail("engine_io_failed")
+	prepareDir := privateDirectory
+	if operation == "engine.inspect" {
+		prepareDir = checkPrivateDirectory
 	}
-	if m.container {
+	missing := false
+	for _, path := range []string{m.root, dir} {
+		if err := prepareDir(path); err != nil {
+			if operation == "engine.inspect" && os.IsNotExist(err) {
+				missing = true
+				break
+			}
+			reportFailure(ctx, err)
+			return fail("engine_io_failed")
+		}
+	}
+	if m.container && !missing {
 		if err := checkContainerDirectory(dir); err != nil {
 			reportFailure(ctx, err)
 			return fail("engine_external")
@@ -393,22 +405,28 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 		} else if operation != "engine.upgrade" && operation != "engine.install" && c.Version != old.Command.Version {
 			return fail("engine_result_unknown")
 		}
-		r.Status = "stopped"
-		if statusErr := m.ctl(ctx, c.Name, "is-active"); statusErr == nil {
-			r.Status = "running"
-		} else if m.container && !errors.Is(statusErr, ErrContainerStopped) {
-			reportFailure(ctx, statusErr)
-			return fail("engine_result_unknown")
+		if operation == "engine.stop" {
+			// A failed or transitioning service can still require an explicit
+			// stop. Check ownership first and confirm inactivity afterwards.
+			if !m.openrc && !m.container {
+				if err := m.checkLocalSystemdUnit(ctx, c.Name, false); err != nil {
+					reportFailure(ctx, err)
+					return fail("engine_result_unknown")
+				}
+			}
+		} else {
+			status, code := m.recoveryStatus(ctx, c.Name)
+			if code != "" {
+				return fail(code)
+			}
+			r.Status = status
 		}
 	} else {
 		r.Status = "not_installed"
 	}
-	if old.Installed && c.IncludeConfig && old.Command.UsesSharedUsers() {
-		reportReason(ctx, "运行配置包含个人凭据，无法导出。可核对引擎状态。", nil)
-		return fail("engine_config_unavailable")
-	}
-	reconciledBase := false
-	if c.Name == "sing-box" && old.Installed && (operation == "engine.apply" || operation == "engine.inspect") && singboxUserJournalExists(dir) {
+	// Resolving a pending base switch can change the selected generation and
+	// restart or stop the service. Only an apply may perform this repair.
+	if c.Name == "sing-box" && old.Installed && operation == "engine.apply" && singboxUserJournalExists(dir) {
 		journal, err := loadSingboxUserJournal(dir, id)
 		if err != nil {
 			return fail("engine_config_unavailable")
@@ -418,11 +436,7 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			if err != nil || !m.singboxUnitOwned(dir, unit) {
 				return fail("engine_external")
 			}
-			status, code := m.recoveryStatus(ctx, "sing-box")
-			if code != "" {
-				return fail(code)
-			}
-			_, running, err := m.reconcileSingboxSwitch(ctx, dir, &journal, status == "running")
+			_, running, err := m.reconcileSingboxSwitch(ctx, dir, &journal, r.Status == "running")
 			if err != nil {
 				return fail("engine_result_unknown")
 			}
@@ -434,13 +448,12 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			if running {
 				r.Status = "running"
 			}
-			reconciledBase = true
-			if operation == "engine.apply" && old.Command.Revision == c.Revision && singboxDigest(old.Command) == singboxDigest(c) {
+			if old.Command.Revision == c.Revision && singboxDigest(old.Command) == singboxDigest(c) {
 				return r, nil
 			}
 		}
 	}
-	if operation != v1.EngineUserOperation && operation != v1.EngineUserListOperation && operation != v1.EngineSingboxUserOperation && old.Command.Revision >= c.Revision && !c.RecoveryCheck && !(reconciledBase && operation == "engine.inspect") {
+	if operation != v1.EngineUserOperation && operation != v1.EngineUserListOperation && operation != v1.EngineSingboxUserOperation && old.Command.Revision >= c.Revision && !c.RecoveryCheck {
 		return fail("engine_result_unknown")
 	}
 	unitPath := m.unitPath(c.Name)
@@ -566,8 +579,8 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			// Stopping is safe when a transition has no verifiable outcome.
 			// Preserve the original revision fence for batch reconciliation.
 			if operation == "engine.stop" {
-				if m.ctl(ctx, c.Name, "disable") != nil || m.ctl(ctx, c.Name, "stop") != nil {
-					return fail("engine_io_failed")
+				if code := m.stopAndConfirm(ctx, c.Name); code != "" {
+					return fail(code)
 				}
 				r.Status = "stopped"
 			}
@@ -577,6 +590,10 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 		if operation == "engine.uninstall" && (len(journal.Current.grants()) != 0 || len(journal.Tails) != 0) {
 			return fail("engine_invalid_config")
 		}
+	}
+	if c.IncludeConfig && old.Command.UsesSharedUsers() {
+		reportReason(ctx, "运行配置包含个人凭据，无法导出。可核对引擎状态。", nil)
+		return fail("engine_config_unavailable")
 	}
 	if operation == "engine.upgrade" {
 		r = m.upgrade(ctx, dir, old, c, r, managedSingbox)
@@ -750,9 +767,8 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 	current.Revision = c.Revision
 	current.RunIntent = c.RunIntent
 	if operation == "engine.stop" {
-		if m.ctl(ctx, c.Name, "disable") != nil || m.ctl(ctx, c.Name, "stop") != nil {
-			reportFailure(ctx, err)
-			return fail("engine_io_failed")
+		if code := m.stopAndConfirm(ctx, c.Name); code != "" {
+			return fail(code)
 		}
 		r.Status = "stopped"
 		if c.Name == "realm" && (admissionPolicyExists(dir) || hasRelayFlowLimits(old.SessionLimits)) && m.saveAdmission(ctx, dir, id, current, old.SessionLimits) != nil {
@@ -806,6 +822,17 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 		return fail("engine_io_failed")
 	}
 	return r, nil
+}
+
+func (m *Managed) stopAndConfirm(ctx context.Context, name string) string {
+	if err := errors.Join(m.ctl(ctx, name, "disable"), m.ctl(ctx, name, "stop")); err != nil {
+		reportFailure(ctx, err)
+		return "engine_io_failed"
+	}
+	if status, code := m.recoveryStatus(ctx, name); code != "" || status != "stopped" {
+		return "engine_result_unknown"
+	}
+	return ""
 }
 
 // An engine can be configured before its first service is added.
@@ -1004,7 +1031,7 @@ func (m *Managed) apply(ctx context.Context, id string, c v1.EngineCommand, old 
 	rollbackConfig, cleanup, code := m.prepareConfig(ctx, dir, c)
 	if cleanup != nil {
 		defer func() {
-			if r.ErrorCode != "engine_rollback_failed" && !(code == "" && r.ErrorCode == "engine_io_failed") {
+			if r.ErrorCode != "engine_rollback_failed" {
 				cleanup()
 			}
 		}()
@@ -1050,29 +1077,47 @@ func (m *Managed) apply(ctx context.Context, id string, c v1.EngineCommand, old 
 	if err == nil && rollbackAdmission != nil {
 		err = setRelayAdmission(ctx, c, false, m.sessionLimits)
 	}
+	next := managedState{EngineID: id, Command: c, Installed: true, SessionLimits: m.sessionLimits}
+	failureCode := "engine_start_failed"
+	if err == nil {
+		failureCode = "engine_io_failed"
+		err = m.save(ctx, c.Name, next)
+	}
 	if err != nil {
 		reportUnrecordedFailure(ctx, err)
 		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 		m.logger.Warn("Engine configuration rollback started")
 		rollback := checkpoint(recovery, "rollback")
-		if rollback == nil {
-			if rollbackAdmission != nil {
-				rollback = rollbackAdmission(recovery)
-			}
-			if rollback == nil {
-				rollback = rollbackConfig(recovery)
+		// A healthy candidate may already be serving traffic when persistence
+		// fails. Do not expose its listeners under the previous admission rules.
+		stopCandidate := running && failureCode == "engine_io_failed"
+		if rollback == nil && stopCandidate {
+			if code := m.stopAndConfirm(recovery, c.Name); code != "" {
+				rollback = errors.New(code)
 			}
 		}
-		if rollback != nil {
-			reportFailure(recovery, rollback)
+		if rollback == nil && rollbackAdmission != nil {
+			rollback = rollbackAdmission(recovery)
+		}
+		if rollback == nil {
+			rollback = rollbackConfig(recovery)
+		}
+		if rollback == nil && failureCode == "engine_io_failed" {
+			rollback = m.restoreApplyState(recovery, old, next)
+		}
+		if rollback == nil {
+			_, statErr := os.Lstat(activeConfig(dir, c.Name))
+			if r.Status == "running" || requiresConfig(old.Command) || !os.IsNotExist(statErr) {
+				rollback = m.verifyBaseConfig(dir, old)
+			}
 		}
 		if rollback == nil && r.Status == "running" {
 			rollback = m.ctl(recovery, c.Name, "restart")
 			if rollback == nil {
 				rollback = m.healthyWithSessionLimits(recovery, old.Command, old.SessionLimits)
 			}
-		} else if rollback == nil {
+		} else if rollback == nil && !stopCandidate {
 			rollback = m.ctl(recovery, c.Name, "stop")
 		}
 		if rollback == nil {
@@ -1082,22 +1127,50 @@ func (m *Managed) apply(ctx context.Context, id string, c v1.EngineCommand, old 
 				rollback = m.ctl(recovery, c.Name, "disable")
 			}
 		}
+		if rollback == nil {
+			if status, code := m.recoveryStatus(recovery, c.Name); code != "" || status != r.Status {
+				rollback = errors.New("cannot confirm restored engine service state")
+			}
+		}
 		if rollback != nil {
+			reportFailure(recovery, rollback)
 			r.Status = "degraded"
 			return fail("engine_rollback_failed")
 		}
-		return fail("engine_start_failed")
-	}
-	if err = m.save(ctx, c.Name, managedState{EngineID: id, Command: c, Installed: true, SessionLimits: m.sessionLimits}); err != nil {
-		r.Status = "unknown"
-		reportFailure(ctx, err)
-		return fail("engine_io_failed")
+		return fail(failureCode)
 	}
 	r.Status = "stopped"
 	if running {
 		r.Status = "running"
 	}
 	return r, nil
+}
+
+// A failed save can leave the prior state intact or publish the candidate
+// before the directory sync fails. Never overwrite an unrelated revision.
+func (m *Managed) restoreApplyState(ctx context.Context, old, next managedState) error {
+	name := next.Command.Name
+	saved, err := m.state(name)
+	if err != nil || reflect.DeepEqual(saved, old) {
+		return err
+	}
+	// Compare the persisted form so omitted empty slices match after decoding.
+	expected, err := json.Marshal(next)
+	if err != nil {
+		return err
+	}
+	actual, err := json.Marshal(saved)
+	if err != nil || !bytes.Equal(actual, expected) {
+		return errors.New("unexpected engine state after failed save")
+	}
+	if err := m.save(ctx, name, old); err != nil {
+		return err
+	}
+	saved, err = m.state(name)
+	if err != nil || !reflect.DeepEqual(saved, old) {
+		return errors.New("cannot confirm restored engine revision")
+	}
+	return nil
 }
 
 func (m *Managed) prepareSingle(ctx context.Context, dir string, c v1.EngineCommand) (func(context.Context) error, func(), string) {
@@ -1110,30 +1183,38 @@ func (m *Managed) prepareSingle(ctx context.Context, dir string, c v1.EngineComm
 	if err = atomicEngineFile(staging, data, 0600); err != nil {
 		return nil, nil, "engine_io_failed"
 	}
-	defer os.Remove(staging)
+	// Retain the candidate alongside the previous file if rollback fails.
+	cleanup := func() {
+		if err := os.Remove(staging); err != nil && !os.IsNotExist(err) {
+			m.logger.Warn("Could not clean staged engine configuration", "error", err)
+		}
+	}
 	if (enabled(c) > 0 || c.OutboundIpMode != "") && m.validate(ctx, dir, c, staging, m.sessionLimits) != nil {
-		return nil, nil, "engine_invalid_config"
+		return nil, cleanup, "engine_invalid_config"
 	}
 	if err := checkpoint(ctx, "apply_config"); err != nil {
-		return nil, nil, "engine_io_failed"
+		return nil, cleanup, "engine_io_failed"
 	}
 	previous, readErr := os.ReadFile(target)
 	if readErr != nil && !os.IsNotExist(readErr) {
-		return nil, nil, "engine_io_failed"
+		return nil, cleanup, "engine_io_failed"
 	}
 	if readErr == nil {
 		if err = atomicEngineFile(filepath.Join(dir, "previous-"+configName(c.Name)), previous, 0600); err != nil {
-			return nil, nil, "engine_io_failed"
+			return nil, cleanup, "engine_io_failed"
 		}
 	}
 	if err = atomicEngineFile(target, data, 0600); err != nil {
-		return nil, nil, "engine_io_failed"
+		return nil, cleanup, "engine_io_failed"
 	}
 
 	return func(context.Context) error {
 		if readErr == nil {
 			return atomicEngineFile(target, previous, 0600)
 		}
-		return os.Remove(target)
-	}, nil, ""
+		if err := os.Remove(target); err != nil {
+			return err
+		}
+		return syncEngineDir(dir)
+	}, cleanup, ""
 }

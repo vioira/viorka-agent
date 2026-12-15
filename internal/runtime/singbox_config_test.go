@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -29,11 +30,19 @@ func singboxFixture(t *testing.T) (*Managed, string, v1.EngineCommand) {
 		}
 	}
 	m.run = func(context.Context, string, ...string) error { return nil }
+	mockSystemdState(m, "sing-box", "inactive")
 	c := renderCommand(t, "sing-box")
 	if err := os.WriteFile(m.unitPath(c.Name), m.unit(c.Name, dir), 0644); err != nil {
 		t.Fatal(err)
 	}
 	return m, dir, c
+}
+
+func mockSystemdState(m *Managed, name, status string) {
+	m.readSupervisor = func(_ context.Context, out io.Writer, _ string, _ ...string) error {
+		_, err := fmt.Fprintf(out, "ActiveState=%s\nFragmentPath=%s\nDropInPaths=\nNeedDaemonReload=no\n", status, m.unitPath(name))
+		return err
+	}
 }
 
 // A stopped fixture has no engine processes, including on hosts without procfs.
@@ -271,7 +280,7 @@ func TestSingboxStartReportsFailureBeforeRollback(t *testing.T) {
 	for _, tc := range []struct{ stage, message, operations string }{
 		{"enable", "权限不足，无法完成操作", "enable,disable,stop"},
 		{"start", "权限不足，无法完成操作", "enable,start,disable,stop"},
-		{"health", "操作失败，请查看节点运行日志", "enable,start,disable,stop"},
+		{"health", "权限不足，无法完成操作", "enable,start,disable,stop"},
 	} {
 		t.Run(tc.stage, func(t *testing.T) {
 			m, dir, applied := singboxFixture(t)
@@ -316,7 +325,13 @@ func TestSingboxStartReportsFailureBeforeRollback(t *testing.T) {
 				}
 				return nil
 			}
-			m.readSupervisor = func(context.Context, io.Writer, string, ...string) error { return os.ErrPermission }
+			initial := m.readSupervisor
+			m.readSupervisor = func(ctx context.Context, out io.Writer, path string, args ...string) error {
+				if len(operations) != 0 {
+					return os.ErrPermission
+				}
+				return initial(ctx, out, path, args...)
+			}
 			ctx, diagnostics := TrackDiagnostics(t.Context(), nil)
 			start := v1.EngineCommand{Name: applied.Name, Version: applied.Version, Revision: applied.Revision + 1, RunIntent: "running"}
 			result, err := m.Execute(ctx, "engine", "engine.start", start)
@@ -484,11 +499,14 @@ func TestSingboxStateWriteFailureRetainsPreviousGeneration(t *testing.T) {
 	}
 	c.Revision++
 	result, err := m.apply(context.Background(), "engine", c, old, v1.EngineResult{Status: "stopped"})
-	if err != nil || result.ErrorCode != "engine_io_failed" || result.Status != "unknown" {
+	if err != nil || result.ErrorCode != "engine_rollback_failed" || result.Status != "degraded" {
 		t.Fatalf("%+v %v", result, err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, previous)); err != nil {
-		t.Fatal("recovery configuration removed", err)
+	if active, err := singboxGeneration(dir); err != nil || active != previous {
+		t.Fatal("prior configuration not selected", err)
+	}
+	if matches, err := filepath.Glob(filepath.Join(dir, ".conf-*")); err != nil || len(matches) != 2 {
+		t.Fatal("lost rollback evidence", matches, err)
 	}
 }
 
@@ -551,5 +569,62 @@ func TestSingboxGeoRoutingRender(t *testing.T) {
 	site := sets[2].(map[string]any)
 	if site["url"] != "https://raw.githubusercontent.com/SagerNet/sing-geosite/"+singboxGeoSiteRevision+"/geosite-apple@cn.srs" {
 		t.Fatalf("unexpected rule-set source: %+v", site)
+	}
+}
+
+func TestInspectLeavesPendingSingboxBaseUntouched(t *testing.T) {
+	m, dir, c := stoppedSingboxFixture(t)
+	m.supported = func() bool { return true }
+	if err := os.Chmod(m.root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	c.Services, c.RunIntent, c.SingboxMetering = nil, "stopped", true
+	if err := m.save(t.Context(), c.Name, managedState{EngineID: "engine", Command: c, Installed: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(m.unitPath(c.Name), m.managedUnit(c.Name, dir, true), 0644); err != nil {
+		t.Fatal(err)
+	}
+	c.Revision++
+	gen, err := m.stageSingboxUsers(t.Context(), dir, c, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := &singboxUserSwitch{Candidate: singboxUserConfig{Generation: gen, Command: c}}
+	journal := singboxUserJournal{EngineID: "engine", Pending: pending}
+	m.run = func(_ context.Context, path string, args ...string) error {
+		t.Fatalf("unexpected command during pending inspection: %s %v", path, args)
+		return nil
+	}
+	read := func(name string) string {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	state := read("state.json")
+	for _, selected := range []string{"", gen} {
+		pending.Launching = selected != ""
+		if err := selectSingboxLink(dir, selected); err != nil {
+			t.Fatal(err)
+		}
+		if err := journal.save(t.Context(), dir); err != nil {
+			t.Fatal(err)
+		}
+		before := read(singboxUserFile)
+		check := c
+		check.SingboxMetering = false
+		for _, recovery := range []bool{false, true} {
+			check.RecoveryCheck = recovery
+			r, err := m.Execute(t.Context(), "engine", "engine.inspect", check)
+			if err != nil || r.ErrorCode != "engine_result_unknown" || r.Recovery != nil || r.RecoveryRevision != nil || r.InstalledRevision != nil {
+				t.Fatalf("unconfirmed switch returned a result: %+v %v", r, err)
+			}
+			if active, err := singboxGeneration(dir); err != nil || active != selected || read(singboxUserFile) != before || read("state.json") != state {
+				t.Fatalf("inspection mutated pending state: active=%q err=%v", active, err)
+			}
+		}
 	}
 }

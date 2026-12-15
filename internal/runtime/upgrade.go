@@ -21,15 +21,10 @@ func (m *Managed) upgrade(ctx context.Context, dir string, old managedState, c v
 		if err != nil || !m.singboxUnitOwned(dir, unit) {
 			return fail("engine_external")
 		}
-		status, code := m.recoveryStatus(ctx, "sing-box")
-		if code != "" {
-			return fail(code)
-		}
-		r.Status = status
 		if journal != nil && journal.Current.Generation != "" {
 			current := journal.Current
 			current.Command = old.Command
-			if err := m.verifySingboxSelection(ctx, dir, current, status == "running"); err != nil {
+			if err := m.verifySingboxSelection(ctx, dir, current, r.Status == "running"); err != nil {
 				reportUnrecordedFailure(ctx, err)
 				return fail("engine_config_unavailable")
 			}
@@ -37,7 +32,7 @@ func (m *Managed) upgrade(ctx context.Context, dir string, old managedState, c v
 		} else {
 			// A newly installed sing-box can have a bootstrap unit and no configuration yet.
 			_, err := os.Lstat(activeConfig(dir, "sing-box"))
-			if status != "stopped" || requiresConfig(old.Command) || !errors.Is(err, os.ErrNotExist) {
+			if r.Status != "stopped" || requiresConfig(old.Command) || !errors.Is(err, os.ErrNotExist) {
 				return fail("engine_config_unavailable")
 			}
 		}
@@ -95,6 +90,9 @@ func (m *Managed) upgrade(ctx context.Context, dir string, old managedState, c v
 		if running {
 			return m.healthyWithSessionLimits(ctx, old.Command, old.SessionLimits)
 		}
+		if status, code := m.recoveryStatus(ctx, c.Name); code != "" || status != "stopped" {
+			return errors.New("cannot confirm stopped engine after binary replacement")
+		}
 		return nil
 	}
 
@@ -114,6 +112,15 @@ func (m *Managed) upgrade(ctx context.Context, dir string, old managedState, c v
 	}
 	if err := checkpoint(ctx, "install_binary"); err != nil {
 		return fail("engine_io_failed")
+	}
+	// Downloads can take minutes. Do not replace a binary based on an
+	// observation that no longer holds or cannot be confirmed.
+	if status, code := m.recoveryStatus(ctx, c.Name); code != "" || status != r.Status {
+		r.Status = "unknown"
+		if code != "" {
+			return fail(code)
+		}
+		return fail("engine_result_unknown")
 	}
 
 	next := old
