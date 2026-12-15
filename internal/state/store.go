@@ -143,6 +143,9 @@ func (s *Store) Identity(origin string, create bool) (Identity, error) {
 	var v Identity
 	err := s.Read("identity.json", &v)
 	if errors.Is(err, os.ErrNotExist) && create {
+		if err := s.CheckUnbound(false); err != nil {
+			return v, err
+		}
 		_, key, e := ed25519.GenerateKey(rand.Reader)
 		if e != nil {
 			return v, e

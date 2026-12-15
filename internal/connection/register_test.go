@@ -6,13 +6,47 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/vioira/viorka-agent/internal/config"
 	"github.com/vioira/viorka-agent/internal/state"
+	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
+
+func TestRegisterRejectsOrphanedStateBeforeCreatingIdentity(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("registration contacted Panel with orphaned state")
+	}))
+	defer server.Close()
+	dir := filepath.Join(t.TempDir(), "state")
+	store, err := state.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	settings := savedTelemetrySettings{server.URL, "previous", v1.DefaultTelemetrySettings()}
+	if err := store.Write(state.TelemetrySettingsFile, settings); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, state.TelemetrySettingsFile)
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Client{cfg: config.Local{PanelURL: server.URL, ProbeOnly: true}, store: store, http: server.Client()}
+	if err := c.Register(t.Context(), strings.Repeat("a", 64), ""); err == nil {
+		t.Fatal("registration accepted a state directory with a missing identity")
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "identity.json")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected identity file: %v", err)
+	}
+	if after, err := os.ReadFile(path); err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("previous settings changed: %v", err)
+	}
+}
 
 func TestRegisterPersistsIdentityAndRetries(t *testing.T) {
 	t.Run("default", func(t *testing.T) { testRegisterPersistsIdentityAndRetries(t, false) })

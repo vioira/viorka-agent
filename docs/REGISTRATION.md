@@ -20,7 +20,7 @@ viorka-agent register --config /root/.viorka-agent/agent.json --token-stdin --na
 执行流程：
 
 1. 打开并锁定 `state_dir`；若 `identity.json` 已有非空 `node_id`，直接拒绝并保留现有身份（不自动覆盖）。
-2. 若本地尚未生成私钥，则生成 Ed25519 密钥对并在请求前持久化到 `identity.json`（此时 `node_id` 为空）。
+2. 若缺少 `identity.json`，先检查目录。除 `agent.lock` 外还有其他内容时，Agent 保留原文件并停止注册，不生成密钥，也不联系 Panel。目录检查通过后，Agent 生成 Ed25519 密钥对并在请求前写入 `identity.json`（此时 `node_id` 为空）。
 3. 收集宿主机 `hostname` 以及 `/var/lib/viorka-engines` 中通过完整性核验的 Viorka 托管引擎快照（见「托管引擎复用与已发布入口备份」）。
 4. 向 `POST <panel_url>/api/v1/agents/register` 提交 `token`、`public_key`（Base64）、`protocol_version: "1.0"`、可选 `name`、`hostname` 与可选 `engines`。Panel 自动识别单节点令牌或批量令牌。
 5. 校验响应的 `node_id` 与 `protocol_version == "1.0"` 后，原子写入最终 `identity.json`。
