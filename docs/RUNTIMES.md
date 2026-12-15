@@ -36,7 +36,7 @@ Agent 检测到 musl 时通过 `system.hello` 上报 `engine.release.musl.v1`。
 - 使用 `restore-users` 启动的托管 sing-box 实例在 Agent 启动时自动同步该程序，无需连接 Panel。签名自更新会等监管进程确认试运行成功后再同步。Agent 核对本地安装记录、服务模板和文件归属，副本缺失或内容不一致时用当前 Agent 的可执行文件原子替换，权限为 `0700`。同步本身不会重启 sing-box，也不会修改配置、授权或计量账本。启动时同步失败会记录错误，后续应用共享配置、启动或升级引擎时会再次检查。若此前发布失败，升级 Agent 后在 Panel 点击「重试同步」。
 - `engine.apply` 先预检，再渲染、校验并原子切换结构化配置，按目标运行意愿启停。目标为运行时执行健康检查。
 - `engine.start` / `engine.stop`：验证二进制与归属后执行服务启停；systemd 和 OpenRC 还同步设置或取消开机自启。
-- `engine.uninstall` 停止并禁用托管服务，移除服务文件与引擎二进制，并在 `state.json` 中写入 `installed: false`。引擎目录、现有配置文件与状态文件会保留。
+- `engine.uninstall` 停止并禁用托管服务，移除服务文件与引擎二进制，并在 `state.json` 中写入 `installed: false`。使用 `restore-users` 的 sing-box 须先撤销有效授权并结清尾量。卸载时移除该助手选用的配置目录，保留撤销记录和计量序号。随后采用普通模板重装时，这些历史记录不会启用助手，重装后可直接升级。
 - `engine.inspect` 只读核对归属、状态与监听。可选 `include_config=true` 读取生效原生配置、`recovery_check=true`（与 `include_config` 互斥）用于备份恢复核对，或 `relay_probe` 执行 Realm 线路检查。sing-box 基础配置切换尚未确认时，检查返回 `engine_result_unknown`，保留配置链接和用户账本。后续获授权的 `engine.apply` 可核对并处理未完成的切换。
 - `engine.recover` 使用当前节点 ID 作为 `resource_id`，按 `EngineCommand.Name` 只读核对一个引擎。返回原引擎 ID、配置与实际状态，跳过 `engine-tasks.json` 以避免凭据滞留。首次注册时的 `RecoverySnapshots` 会逐一检查三种固定引擎。
 

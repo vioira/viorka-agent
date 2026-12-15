@@ -5,14 +5,48 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"os"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
 	managed "github.com/vioira/viorka-agent/internal/runtime"
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
+
+// ReadRegistrationToken is used before opening state by the one-shot CLI
+// commands. Inherited stdin pipes do not necessarily support read deadlines.
+func ReadRegistrationToken(parent context.Context, in io.Reader) (string, error) {
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+	defer cancel()
+	type result struct {
+		raw []byte
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		raw, err := io.ReadAll(io.LimitReader(in, 130))
+		done <- result{raw, err}
+	}()
+	select {
+	case <-ctx.Done():
+		return "", fmt.Errorf("read registration token: %w", ctx.Err())
+	case res := <-done:
+		if err := ctx.Err(); err != nil {
+			return "", fmt.Errorf("read registration token: %w", err)
+		}
+		if res.err != nil {
+			return "", fmt.Errorf("read registration token: %w", res.err)
+		}
+		token := strings.TrimSpace(string(res.raw))
+		if len(res.raw) >= 130 || len(token) != 64 {
+			return "", fmt.Errorf("invalid enrollment token length")
+		}
+		return token, nil
+	}
+}
 
 // Register accepts single-node and batch tokens. Panel selects the binding flow.
 // Existing local identities require explicit replacement through Reenroll.

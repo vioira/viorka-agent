@@ -8,7 +8,13 @@ import (
 )
 
 func TestRejectInsecurePanelURL(t *testing.T) {
-	for _, raw := range []string{"http://example.com", "https://alice:pass@example.com", "https://example.com?a=b", "https://example.com/v1"} {
+	for _, raw := range []string{
+		"http://example.com", "https://alice:pass@example.com", "https://example.com?a=b", "https://example.com/v1",
+		"https://:443", "https://example.com:", "https://example.com:0", "https://example.com:65536",
+		"https://example.com?", "https://example.com#", "https://example.com/", "https://*.example.com",
+		"https://a..b", "https://host..", "https://host。。", "https://-host",
+		"https://[host]", "https://::1", "https://[::1]:0",
+	} {
 		if err := (Local{PanelURL: raw, NodeName: "node", StateDir: "/var/lib/viorka-agent"}).Validate(); err == nil {
 			t.Fatalf("unexpected valid URL: %q", raw)
 		}
@@ -16,8 +22,13 @@ func TestRejectInsecurePanelURL(t *testing.T) {
 }
 
 func TestAcceptBaseURL(t *testing.T) {
-	if err := (Local{PanelURL: "https://panel.example.com:8443", NodeName: "vps-01", StateDir: "/var/lib/viorka-agent"}).Validate(); err != nil {
-		t.Fatal(err)
+	for _, raw := range []string{
+		"https://panel.example.com:8443", "https://localhost", "https://127.0.0.1:1", "https://面板.测试", "https://host.",
+		"https://[::1]", "https://[2001:db8::1]:65535", "https://[::ffff:127.0.0.1]:443",
+	} {
+		if err := (Local{PanelURL: raw, NodeName: "vps-01", StateDir: "/var/lib/viorka-agent"}).Validate(); err != nil {
+			t.Errorf("rejected %q: %v", raw, err)
+		}
 	}
 }
 

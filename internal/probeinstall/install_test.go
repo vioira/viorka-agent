@@ -319,18 +319,18 @@ func TestProbeInstallRetryInitialEnrollment(t *testing.T) {
 func TestInstallerOnlyReadsTokenFromStdin(t *testing.T) {
 	token := strings.Repeat("b", 64)
 	for _, args := range [][]string{{"--token=" + token}, {"--engine=realm"}, {"--uninstall", "--url=x"}, {"--registration"}, {"--token-stdin", "--url=https://test", "--reenroll-node=../invalid"}} {
-		if _, err := parse(args, strings.NewReader(token)); err == nil || strings.Contains(err.Error(), token) {
+		if _, err := parse(t.Context(), args, strings.NewReader(token)); err == nil || strings.Contains(err.Error(), token) {
 			t.Fatal("invalid options accepted or leaked")
 		}
 	}
-	opt, err := parse([]string{"--url=https://test", "--token-stdin", "--registration"}, strings.NewReader(token+"\r\n"))
+	opt, err := parse(t.Context(), []string{"--url=https://test", "--token-stdin", "--registration"}, strings.NewReader(token+"\r\n"))
 	if err != nil || opt.token != token || !opt.batch {
 		t.Fatal(err)
 	}
-	if status, err := parse([]string{"--registration-status"}, nil); err != nil || !status.status {
+	if status, err := parse(t.Context(), []string{"--registration-status"}, nil); err != nil || !status.status {
 		t.Fatal(err)
 	}
-	if _, err := parse([]string{"--registration-status", "--url=https://test"}, nil); err == nil {
+	if _, err := parse(t.Context(), []string{"--registration-status", "--url=https://test"}, nil); err == nil {
 		t.Fatal("status accepted additional arguments")
 	}
 }

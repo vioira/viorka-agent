@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -124,13 +125,17 @@ func (s singboxUserJournal) selection() singboxUserConfig {
 }
 
 func validSingboxUserConfig(s singboxUserConfig, serial uint32, pending bool) bool {
-	if s.Generation == "" {
-		return s.Command.Name == "" && len(s.Users) == 0
-	}
-	if !strings.HasPrefix(s.Generation, ".conf-") || filepath.Base(s.Generation) != s.Generation || s.Command.Name != "sing-box" || s.Command.Validate("engine.apply") != nil || len(s.Users) > singboxMaxFences {
+	if len(s.Users) > singboxMaxFences {
 		return false
 	}
-	if _, err := singboxGrantsByService(s.Command, s.grants()); err != nil {
+	if s.Generation == "" {
+		// Uninstall removes the configuration but preserves revocation fences.
+		if s.Command.Name != "" || len(s.grants()) != 0 {
+			return false
+		}
+	} else if !strings.HasPrefix(s.Generation, ".conf-") || filepath.Base(s.Generation) != s.Generation || s.Command.Name != "sing-box" || s.Command.Validate("engine.apply") != nil {
+		return false
+	} else if _, err := singboxGrantsByService(s.Command, s.grants()); err != nil {
 		return false
 	}
 	for id, g := range s.Users {
@@ -157,6 +162,37 @@ func validSingboxUserConfig(s singboxUserConfig, serial uint32, pending bool) bo
 		}
 	}
 	return true
+}
+
+// Uninstall retains the counter serial and revocation fences. Only a plain
+// installation with no active or pending user configuration can ignore them.
+func (m *Managed) installedSingboxJournal(dir, id string, c v1.EngineCommand) (*singboxUserJournal, error) {
+	if c.Name != "sing-box" {
+		return nil, nil
+	}
+	var journal *singboxUserJournal
+	if singboxUserJournalExists(dir) {
+		loaded, err := loadSingboxUserJournal(dir, id)
+		if err != nil {
+			return nil, err
+		}
+		journal = &loaded
+	}
+	// A metered install can precede the first publication and its journal.
+	if c.SingboxMetering || journal != nil && (journal.Current.Generation != "" || journal.Pending != nil || len(journal.Tails) != 0) {
+		return journal, nil
+	}
+	unit, err := readManagedUnit(m.unitPath("sing-box"))
+	if err != nil {
+		return nil, err
+	}
+	if bytes.Equal(unit, m.unit("sing-box", dir)) {
+		return nil, nil
+	}
+	if journal == nil || !m.singboxUnitOwned(dir, unit) {
+		return nil, errSingboxUserState
+	}
+	return journal, nil
 }
 
 func loadSingboxUserJournal(dir, engine string) (singboxUserJournal, error) {

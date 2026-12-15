@@ -3,12 +3,12 @@ package state
 import (
 	"fmt"
 	"math"
-	"net/url"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/vioira/viorka-agent/internal/config"
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
@@ -63,8 +63,7 @@ type TrafficLedger struct {
 }
 
 func NewTrafficLedger(panel, node string) (*TrafficLedger, error) {
-	u, err := url.Parse(panel)
-	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "" || node == "" || len(node) > 128 {
+	if !config.ValidPanelOrigin(panel) || node == "" || len(node) > 128 {
 		return nil, fmt.Errorf("invalid traffic identity")
 	}
 	return &TrafficLedger{writer: make(chan struct{}, 1), panel: panel, node: node, settings: v1.DefaultTrafficSettings()}, nil

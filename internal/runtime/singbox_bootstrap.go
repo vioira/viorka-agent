@@ -52,11 +52,11 @@ func (m *Managed) SyncSingboxBootstrap(ctx context.Context) error {
 	if state.EngineID == "" || state.Command.Name != "sing-box" {
 		return errSingboxUserState
 	}
-	if singboxUserJournalExists(dir) {
-		if _, err := loadSingboxUserJournal(dir, state.EngineID); err != nil {
-			return err
-		}
-	} else if !state.Command.SingboxMetering {
+	journal, err := m.installedSingboxJournal(dir, state.EngineID, state.Command)
+	if err != nil {
+		return err
+	}
+	if journal == nil && !state.Command.SingboxMetering {
 		return nil
 	}
 	if err := m.checkOtherService("sing-box"); err != nil {

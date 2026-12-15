@@ -149,6 +149,9 @@ func (c *Client) post(ctx context.Context, path string, v, out any) error {
 	return c.postAt(ctx, c.origin(), path, v, out)
 }
 func (c *Client) postAt(ctx context.Context, origin, path string, v, out any) error {
+	if !config.ValidPanelOrigin(origin) {
+		return fmt.Errorf("invalid Panel origin")
+	}
 	ctx, stop := context.WithTimeout(ctx, 30*time.Second)
 	defer stop()
 	b, err := json.Marshal(v)

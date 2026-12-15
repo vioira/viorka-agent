@@ -2,12 +2,16 @@ package executor
 
 import (
 	"context"
-	"github.com/vioira/viorka-agent/internal/state"
-	v1 "github.com/vioira/viorka-agent/protocol/v1"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/vioira/viorka-agent/internal/state"
+	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
 func TestJournalSurvivesRestartAndRejectsConflicts(t *testing.T) {
@@ -104,5 +108,97 @@ func TestCalibrationJournalIntentAndTerminalReplay(t *testing.T) {
 	d.TrafficCalibration = &changed
 	if _, err = restarted.Execute(d); err == nil {
 		t.Fatal("changed payload reused idempotency key")
+	}
+}
+
+func TestReviewCalibrationLimit(t *testing.T) {
+	store, err := state.Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ledger, err := state.OpenTrafficLedger(store, "https://panel.test", "node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	traffic, err := ledger.Observe(now, "11111111-1111-4111-8111-111111111111", strings.Repeat("a", 64), []state.TrafficInterface{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := v1.TrafficCalibration{PeriodStart: traffic.MonthStart, RXBytes: "10", TXBytes: "20"}
+	for i := 1; i <= 64; i++ {
+		if err := ledger.Calibrate(t.Context(), fmt.Sprint(i), target, now); err != nil {
+			t.Fatal(i, err)
+		}
+	}
+	if err := ledger.Calibrate(t.Context(), "64", target, now); err != nil {
+		t.Fatal("replay at capacity", err)
+	}
+	e, err := New(store, "node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Calibrate = ledger.CalibrateWithReceipt
+	attempt := uint64(1)
+	target.RXBytes = "999"
+	d := v1.TaskDispatch{TaskID: "over-limit", Operation: "traffic.calibrate", IdempotencyKey: "65", ResourceKind: "node",
+		ResourceID: "node", Attempt: &attempt, DeadlineAt: now.Add(time.Minute), TrafficCalibration: &target}
+	for ; attempt <= 2; attempt++ {
+		reply, err := e.Execute(d)
+		if err != nil || reply.State != "failed" || reply.ErrorCode != "traffic_unavailable" || reply.Attempt != attempt ||
+			reply.TrafficCalibration != nil || reply.TrafficBefore != nil {
+			t.Fatalf("attempt %d: %+v %v", attempt, reply, err)
+		}
+		e, err = New(store, "node")
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.Calibrate = func(context.Context, string, v1.TrafficCalibration, time.Time) (*v1.TrafficCalibration, error) {
+			t.Fatal("replayed rejected calibration")
+			return nil, nil
+		}
+	}
+	if s, ok := ledger.Snapshot(); !ok || s.RX != 10 || s.TX != 20 || len(s.Calibrations) != 64 {
+		t.Fatal("refusal changed the ledger")
+	}
+}
+
+func TestCalibrationUncertainWriteRequiresReconciliation(t *testing.T) {
+	store, err := state.Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	e, err := New(store, "node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	attempt := uint64(1)
+	target := v1.TrafficCalibration{PeriodStart: now.Add(-time.Hour), RXBytes: "10", TXBytes: "20"}
+	d := v1.TaskDispatch{TaskID: "calibration", Operation: "traffic.calibrate", IdempotencyKey: "once", ResourceKind: "node",
+		ResourceID: "node", Attempt: &attempt, DeadlineAt: now.Add(time.Minute), TrafficCalibration: &target}
+	before := &v1.TrafficCalibration{PeriodStart: target.PeriodStart, RXBytes: "1", TXBytes: "2"}
+	diskErr := errors.New("sync failed")
+	e.Calibrate = func(context.Context, string, v1.TrafficCalibration, time.Time) (*v1.TrafficCalibration, error) {
+		return before, diskErr
+	}
+	if _, err = e.Execute(d); !errors.Is(err, diskErr) {
+		t.Fatal("lost uncertain write", err)
+	}
+	e, err = New(store, "node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Calibrate = func(_ context.Context, key string, got v1.TrafficCalibration, _ time.Time) (*v1.TrafficCalibration, error) {
+		if key != d.IdempotencyKey || got != target {
+			t.Fatal("changed calibration identity")
+		}
+		return before, nil
+	}
+	attempt++
+	if reply, err := e.Execute(d); err != nil || reply.State != "succeeded" || reply.TrafficBefore != before {
+		t.Fatal(reply, err)
 	}
 }

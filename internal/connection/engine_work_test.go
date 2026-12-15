@@ -206,11 +206,30 @@ func TestCalibrationWaitKeepsControlResponsive(t *testing.T) {
 				return fmt.Errorf("unexpected control reply before calibration completed: %+v %v", frame, err)
 			}
 			close(release)
-			for _, want := range []struct{ kind, state string }{{"task.ack", "accepted"}, {"task.result", "succeeded"}} {
-				frame, err := read()
-				var reply v1.TaskReply
-				if err != nil || frame.Type != want.kind || frame.CorrelationID != d.TaskID || v1.Decode(frame.Payload, &reply) != nil || reply.State != want.state || reply.Attempt != attempt {
-					return fmt.Errorf("invalid %s response: %+v %v", want.kind, frame, err)
+			check := func(result, code string) error {
+				for _, want := range []struct{ kind, state, code string }{{"task.ack", "accepted", ""}, {"task.result", result, code}} {
+					frame, err := read()
+					var reply v1.TaskReply
+					if err != nil || frame.Type != want.kind || frame.CorrelationID != d.TaskID || v1.Decode(frame.Payload, &reply) != nil ||
+						reply.TaskID != d.TaskID || reply.State != want.state || reply.ErrorCode != want.code || reply.Attempt != attempt {
+						return fmt.Errorf("invalid %s response: %+v %v", want.kind, frame, err)
+					}
+				}
+				return nil
+			}
+			if err := check("succeeded", ""); err != nil {
+				return err
+			}
+			// A definitive refusal and its retry both finish on this same socket.
+			d.TaskID, d.IdempotencyKey = "over-limit", "calibrate-over-limit"
+			for ; attempt <= 2; attempt++ {
+				frame := v1.Message("task.dispatch", "node", ID(), d)
+				frame.CorrelationID = d.TaskID
+				if err := send(frame); err != nil {
+					return err
+				}
+				if err := check("failed", "traffic_unavailable"); err != nil {
+					return err
 				}
 			}
 			return nil
@@ -220,7 +239,10 @@ func TestCalibrationWaitKeepsControlResponsive(t *testing.T) {
 	client := &Client{cfg: config.Local{PanelURL: server.URL}, http: server.Client(), runCtx: ctx, supportsEngines: func() bool { return true }}
 	defer client.Close()
 	client.sessions.current = sessionCredential{Token: strings.Repeat("a", 64), ExpiresAt: time.Now().Add(15 * time.Minute)}
-	client.trafficCalibrate = func(ctx context.Context, _ string, change v1.TrafficCalibration, _ time.Time) (*v1.TrafficCalibration, error) {
+	client.trafficCalibrate = func(ctx context.Context, key string, change v1.TrafficCalibration, _ time.Time) (*v1.TrafficCalibration, error) {
+		if key == "calibrate-over-limit" {
+			return nil, state.ErrCalibrationLimit
+		}
 		close(started)
 		select {
 		case <-ctx.Done():

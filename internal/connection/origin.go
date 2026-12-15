@@ -5,10 +5,9 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"fmt"
-	"net/url"
-	"strings"
 	"time"
 
+	"github.com/vioira/viorka-agent/internal/config"
 	"github.com/vioira/viorka-agent/internal/state"
 )
 
@@ -27,8 +26,7 @@ func (c *Client) credentialOrigin(v sessionCredential) string {
 	return c.cfg.PanelURL
 }
 func validMigrationOrigin(value string) bool {
-	u, err := url.Parse(value)
-	return err == nil && len(value) <= 2048 && u.Scheme == "https" && u.Hostname() != "" && u.User == nil && value == "https://"+u.Host && !strings.ContainsAny(value, "*#")
+	return config.ValidPanelOrigin(value)
 }
 func (c *Client) restoreOrigin(id state.Identity) error {
 	if id.ActiveOrigin != "" {

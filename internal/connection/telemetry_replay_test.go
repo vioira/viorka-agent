@@ -114,6 +114,31 @@ func TestTelemetryReplayBudgetDuringFailure(t *testing.T) {
 	}
 }
 
+func TestTelemetryReplayDowngradeRespectsByteLimit(t *testing.T) {
+	fast := uploadFixture(t).Fast[0]
+	fast.Errors = []string{"sockets_unavailable", "traffic_unavailable"}
+	for i := 1; i <= 7; i++ {
+		nic := *fast.Interfaces[0]
+		nic.Name = fmt.Sprintf("eth%d", i)
+		nic.Ifindex += uint64(i)
+		fast.Interfaces = append(fast.Interfaces, &nic)
+	}
+	w := telemetryWindow{maxBytes: 256 << 10}
+	for seq := 1; seq <= 256; seq++ {
+		fast.Sequence = uint64(seq)
+		if err := w.add(fast); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := w.droppedLimit
+	w.discardUnsupported(0)
+	size, count := w.usage()
+	if before == 0 || w.droppedLimit <= before || size > w.maxBytes || w.droppedUnsupported != 0 ||
+		count != 256-int(w.droppedLimit) || w.pending.at(0).sequence != w.droppedLimit+1 {
+		t.Fatal("expanded fast errors were not charged against the FIFO byte budget")
+	}
+}
+
 func TestTelemetryReplayAfterThreeMinuteDisconnect(t *testing.T) {
 	settings := v1.DefaultTelemetrySettings()
 	settings.CollectionSeconds = 2

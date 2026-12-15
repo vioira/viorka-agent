@@ -5,10 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
-	"os"
 	"time"
 
 	"github.com/vioira/viorka-agent/internal/config"
@@ -24,6 +22,14 @@ type engineEntry struct {
 	Hash       string       `json:"hash"`
 	Deadline   time.Time    `json:"deadline"`
 	Reply      v1.TaskReply `json:"reply"`
+}
+
+func (item engineEntry) interruptedDiagnostic() *v1.EngineDiagnostic {
+	stage := item.Stage
+	if stage == "" {
+		stage = "prepare"
+	}
+	return &v1.EngineDiagnostic{Stage: stage, Message: "上次执行异常中断，未重复执行有副作用的操作", Interrupted: true}
 }
 
 // ExecuteEngine journals intent before touching the runtime. An interrupted
@@ -72,13 +78,17 @@ func (e *Executor) ExecuteEngine(ctx context.Context, d v1.TaskDispatch) (reply 
 		return runEngineTask(ctx, d, logger, e.EngineProfile, e.EngineSessionLimits, nil)
 	}
 	stage = "journal_read"
-	journal := map[string]engineEntry{}
-	if err = e.store.Read("engine-tasks.json", &journal); err != nil && !errors.Is(err, os.ErrNotExist) {
+	journal, err := readJournal(e.store, "engine-tasks.json", validEngineEntry)
+	if err != nil {
 		return v1.TaskReply{}, err
 	}
 	if old, ok := journal[d.IdempotencyKey]; ok {
 		if old.TaskID != d.TaskID || old.ResourceID != d.ResourceID || old.Operation != d.Operation || old.Hash != hash || !old.Deadline.Equal(d.DeadlineAt) {
 			return v1.TaskReply{}, fmt.Errorf("engine idempotency conflict")
+		}
+		if result := old.Reply.Engine; result != nil && (result.Name != d.Engine.Name || result.Revision != d.Engine.Revision ||
+			d.Operation != "engine.inspect" && result.Version != d.Engine.Version) {
+			return v1.TaskReply{}, fmt.Errorf("engine-tasks.json: result does not match the recorded command")
 		}
 		stage = "journal_replay"
 		logger.Debug("Engine task journal replay", "previous_state", old.Reply.State)
@@ -88,11 +98,7 @@ func (e *Executor) ExecuteEngine(ctx context.Context, d v1.TaskDispatch) (reply 
 			logger.Warn("Engine task interrupted; refusing to repeat side effects")
 			r.State = "failed"
 			r.ErrorCode = "engine_result_unknown"
-			lastStage := old.Stage
-			if lastStage == "" {
-				lastStage = "prepare"
-			}
-			r.Engine = &v1.EngineResult{Diagnostic: &v1.EngineDiagnostic{Stage: lastStage, Message: "上次执行异常中断，未重复执行有副作用的操作", Interrupted: true}, Name: d.Engine.Name, Version: d.Engine.Version, Revision: d.Engine.Revision, Status: "unknown", ErrorCode: r.ErrorCode}
+			r.Engine = &v1.EngineResult{Diagnostic: old.interruptedDiagnostic(), Name: d.Engine.Name, Version: d.Engine.Version, Revision: d.Engine.Revision, Status: "unknown", ErrorCode: r.ErrorCode}
 		}
 		return r, nil
 	}
@@ -101,7 +107,7 @@ func (e *Executor) ExecuteEngine(ctx context.Context, d v1.TaskDispatch) (reply 
 			delete(journal, key)
 		}
 	}
-	if len(journal) >= 1000 {
+	if len(journal) >= journalCapacity {
 		return v1.TaskReply{}, fmt.Errorf("engine journal full")
 	}
 	reply = v1.TaskReply{TaskID: d.TaskID, ResourceID: d.ResourceID, Attempt: *d.Attempt, State: "running"}

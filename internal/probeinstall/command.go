@@ -11,7 +11,7 @@ import (
 )
 
 func Command(parent context.Context, args []string, out, errOut io.Writer) int {
-	opt, err := parse(args, os.Stdin)
+	opt, err := parse(parent, args, os.Stdin)
 	if err != nil {
 		fmt.Fprintln(errOut, err)
 		return 2

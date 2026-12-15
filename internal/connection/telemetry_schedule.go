@@ -56,9 +56,10 @@ func (r *telemetryRound) take(w *telemetryWindow) *telemetryFlight {
 }
 
 type telemetrySend struct {
-	attempt telemetryAttempt
-	flight  *telemetryFlight
-	round   *telemetryRound
+	attempt        telemetryAttempt
+	flight         *telemetryFlight
+	round          *telemetryRound
+	demandRevision uint64
 }
 
 // telemetrySchedule is the single owner of cadence, pending samples, leases,
@@ -281,7 +282,7 @@ func (s *telemetrySchedule) take(now time.Time) *telemetrySend {
 	// rolling budget across ordinary, realtime, history and metering traffic.
 	s.frameSlots[s.nextSlot] = now.Add(time.Minute)
 	s.nextSlot = (s.nextSlot + 1) % len(s.frameSlots)
-	s.active = &telemetrySend{attempt: attempt, flight: flight, round: s.round}
+	s.active = &telemetrySend{attempt: attempt, flight: flight, round: s.round, demandRevision: s.lease.current.DemandRevision}
 	if attempt.meterWSS || continuing {
 		return s.active
 	}
@@ -308,11 +309,12 @@ func (s *telemetrySchedule) finish(send *telemetrySend, now time.Time, code stri
 		s.limitedRounds++
 	}
 	if owned && code != "" && !send.attempt.baseWSS && !send.attempt.meterWSS {
-		// A new demand revision is needed after failed realtime. Duplicate enable
-		// cannot resurrect the invalidated lease. The unconfirmed suffix stays queued.
-		s.lease.realtime = false
-		s.lease.pending = false
-		s.lease.expires = time.Time{}
+		// Reconnect fences attempts across sessions. Within this session only
+		// invalidate the lease that sent the frame; settle newer intent below.
+		if send.demandRevision == s.lease.current.DemandRevision {
+			s.lease.realtime = false
+			s.lease.expires = time.Time{}
+		}
 		s.resumeBase = true
 	}
 	if owned && code != "" && send.attempt.baseWSS {

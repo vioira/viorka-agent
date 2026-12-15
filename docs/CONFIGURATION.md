@@ -24,7 +24,7 @@ viorka-agent config-check --config /root/.viorka-agent/agent.json --registration
 
 | 字段 | 类型 | 必填 | 默认值 | 校验规则与说明 |
 | --- | --- | --- | --- | --- |
-| `panel_url` | `string` | 是 | 无 | 必须为 `https://` Origin（有 Host，无路径、查询参数、片段或用户信息） |
+| `panel_url` | `string` | 是 | 无 | 必须为 `https://` Origin，包含有效主机名或 IP 地址，IPv6 使用方括号。可选端口为 1–65535。禁止用户信息、路径及查询或片段分隔符，包括末尾单独的 `?` 和 `#` |
 | `node_name` | `string` | 是 | 无 | 非空白字符串，作为本地启动标签 |
 | `state_dir` | `string` | 是 | 无 | 非空白路径，存放身份、设置、账本与任务 Journal |
 | `log_level` | `string` | 否 | `"warn"` | 支持 `debug`、`info`、`warn`、`error`；收到 Panel 下发等级后以持久化远程设置为准 |
@@ -52,7 +52,7 @@ Linux 上，无 root 权限或缺少受支持的引擎管理环境时，新装�
 
 新节点可给安装脚本传入 `--engine=realm`、`--engine=sing-box` 或 `--engine=xray`。纯 TCP/UDP 中转选 Realm，订阅节点按入口协议和授权变更要求选择引擎。单引擎节点在 systemd 上常驻 Agent 与引擎两个进程，OpenRC 另有两个 `supervise-daemon`。
 
-选定引擎后，配置上限为 8 个启用入口、4 个自定义出站和 16 条路由。共享用户上限为 128 个有效授权，sing-box 每次发布另限制 512 条预估用户路由和 256 个带计量标记的出站。已有节点可显式更改本地 `engine` 并重启 Agent。启动新引擎前需要确认其他受管引擎已停止。
+选定引擎后，配置上限为 8 个启用入口、4 个自定义出站和 16 条路由。共享用户上限为 128 个有效授权，sing-box 另限制 512 条预估用户路由和 256 个带计量标记的出站。已有节点可显式更改本地 `engine` 并重启 Agent。启动引擎前，Agent 确认其他受管引擎已停止，并核对即将加载的本地配置和有效授权。已有配置超限时，需先发布符合上限的配置。
 
 `engine_session_limits` 由本地配置选择，重新应用引擎后生效。省略的字段沿用原行为。
 
@@ -142,7 +142,7 @@ Panel 协商 `node.tcp_probe.settings.v2` 后，可通过 `TelemetrySettings.tcp
 | Identity | 本地生成 + 注册响应 | `<state_dir>/identity.json`（`0600`） | Ed25519 私钥、`node_id`、`panel_url`、`active_origin` |
 | Remote Settings | Panel `node.settings.v3` | `<state_dir>/node-telemetry-settings.json` 或带并发字段的 `<state_dir>/node-telemetry-settings-concurrency.json`（`0600`） | 单调 `revision`、采集/上报周期、日志等级、流量与探测设置 |
 | Traffic Ledger | Agent 本地采集与校准 | `<state_dir>/traffic.dat`（`0600`） | 带 SHA-256 校验的月计费周期累计、日流量与校准幂等记录 |
-| Task Journal | Agent 任务执行器 | `<state_dir>/tasks.json`、`<state_dir>/engine-tasks.json`（`0600`） | 幂等去重、阶段检查点与终态结果 |
+| Task Journal | Agent 任务执行器 | `<state_dir>/tasks.json`、`<state_dir>/engine-tasks.json`、`<state_dir>/certificate-tasks.json`（`0600`） | 幂等去重、阶段检查点与终态结果。读取时核对任务标识、资源与回执，拒绝 `null` 和损坏记录并保留原文件 |
 | Engine State | 托管引擎运行时 | `/var/lib/viorka-engines/<name>/state.json`（`0600`） | 托管引擎 ID、Observed Revision、配置与运行意愿 |
 
 ### 状态目录安全要求

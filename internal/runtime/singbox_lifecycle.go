@@ -615,15 +615,20 @@ func (m *Managed) applySingboxSharedBase(ctx context.Context, dir string, state 
 	journal, err := loadSingboxUserJournal(dir, state.EngineID)
 	if errors.Is(err, os.ErrNotExist) {
 		journal = singboxUserJournal{EngineID: state.EngineID, Tails: make(map[uint32]*v1.EngineSingboxCounter)}
+	} else if err != nil || journal.Pending != nil {
+		return fail("engine_result_unknown")
+	}
+	previous := journal.Current
+	if journal.Current.Generation == "" {
+		// A plain reinstall may have published a new base since the last
+		// uninstall. Retain that generation for rollback when opting back in.
 		current, err := singboxGeneration(dir)
 		if err != nil || current == "" && (wasRunning || requiresConfig(state.Command)) {
 			return fail("engine_config_unavailable")
 		}
 		if current != "" {
-			journal.Current = singboxUserConfig{Generation: current, Command: state.Command, Users: make(map[string]singboxUserRecord)}
+			journal.Current.Generation, journal.Current.Command = current, state.Command
 		}
-	} else if err != nil || journal.Pending != nil {
-		return fail("engine_result_unknown")
 	}
 	if !c.SingboxMetering && (len(journal.Current.grants()) != 0 || len(journal.Tails) != 0) {
 		return fail("engine_invalid_config")
@@ -657,12 +662,12 @@ func (m *Managed) applySingboxSharedBase(ctx context.Context, dir string, state 
 			return fail("engine_io_failed")
 		}
 	}
+	if err := m.installSingboxBootstrap(ctx, dir); err != nil {
+		return fail("engine_io_failed")
+	}
 	generation, err := m.stageSingboxUsers(ctx, dir, c, grants)
 	if err != nil {
 		return fail("engine_invalid_config")
-	}
-	if err := m.installSingboxBootstrap(ctx, dir); err != nil {
-		return fail("engine_io_failed")
 	}
 	candidate := journal.Current
 	candidate.Generation, candidate.Command = generation, c
@@ -684,7 +689,7 @@ func (m *Managed) applySingboxSharedBase(ctx context.Context, dir string, state 
 		if atomicEngineFile(m.unitPath("sing-box"), unit, m.unitMode()) != nil {
 			return fail("engine_rollback_failed")
 		}
-		journal.Pending = nil
+		journal.Current, journal.Pending = previous, nil
 		if journal.save(fallback, dir) != nil {
 			return fail("engine_result_unknown")
 		}
@@ -822,8 +827,14 @@ func (m *Managed) singboxUserTraffic(ctx context.Context) []*v1.EngineUserTraffi
 // Certificate tasks already own the coordinated restart and rollback across
 // engines. Their alternative generations carry the exact same personal grants.
 func (m *Managed) stageSingboxCertificate(ctx context.Context, dir, id string, next v1.EngineCommand) (func(context.Context) error, func(), string) {
-	journal, err := loadSingboxUserJournal(dir, id)
-	if err != nil || journal.Pending != nil {
+	journal, err := m.installedSingboxJournal(dir, id, next)
+	if err != nil {
+		return nil, nil, "engine_config_unavailable"
+	}
+	if journal == nil {
+		return m.prepareConfig(ctx, dir, next)
+	}
+	if journal.Pending != nil {
 		return nil, nil, "engine_config_unavailable"
 	}
 	old := journal.Current
@@ -831,7 +842,7 @@ func (m *Managed) stageSingboxCertificate(ctx context.Context, dir, id string, n
 	if err != nil {
 		return nil, nil, "engine_invalid_config"
 	}
-	fresh := journal
+	fresh := *journal
 	fresh.Current.Generation, fresh.Current.Command = gen, next
 	restore := func(ctx context.Context) error {
 		if err := journal.save(ctx, dir); err != nil {
@@ -863,12 +874,12 @@ func (m *Managed) stageSingboxCertificate(ctx context.Context, dir, id string, n
 
 func (m *Managed) healthyCertificateRuntime(ctx context.Context, id string, c v1.EngineCommand) error {
 	dir := filepath.Join(m.root, c.Name)
-	if c.Name != "sing-box" || !singboxUserJournalExists(dir) {
-		return m.healthy(ctx, c)
-	}
-	journal, err := loadSingboxUserJournal(dir, id)
-	if err != nil || journal.Pending != nil {
+	journal, err := m.installedSingboxJournal(dir, id, c)
+	if err != nil || journal != nil && journal.Pending != nil {
 		return errSingboxUserState
+	}
+	if journal == nil {
+		return m.healthy(ctx, c)
 	}
 	return m.verifySingboxSelection(ctx, dir, journal.Current, true)
 }

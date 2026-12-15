@@ -188,12 +188,12 @@ func (w *telemetryWindow) add(value any) error {
 func (w *telemetryWindow) expire(now time.Time) {
 	cutoff := now.Add(-telemetryRetention)
 	if !w.pending.oldest.IsZero() && w.pending.oldest.Before(cutoff) {
-		w.droppedExpired += w.pending.discard(func(s telemetrySample) bool {
+		w.droppedExpired += w.pending.filter(func(s telemetrySample) (telemetrySample, bool) {
 			if !s.at.Before(cutoff) {
-				return false
+				return s, true
 			}
 			w.compact(s)
-			return true
+			return s, false
 		})
 	}
 	w.history.expire(now)
@@ -218,16 +218,83 @@ func (w *telemetryWindow) compact(s telemetrySample) {
 	}
 }
 
-func (w *telemetryWindow) discardUnsupported(features telemetryFeatures) {
-	unsupported := func(s telemetrySample) bool { return s.features&^features != 0 }
-	if w.pending.hasUnsupported(features) {
-		w.droppedUnsupported += w.pending.discard(unsupported)
+// Only adapt extensions with a defined fallback. Decode the original typed
+// observation so integer counters, sequence and sample time survive replay.
+func (s telemetrySample) downgrade(features telemetryFeatures) (telemetrySample, bool) {
+	missing := s.features &^ features
+	if missing == 0 {
+		return s, true
 	}
-	for kind, s := range w.latest {
-		if s != nil && unsupported(*s) {
-			w.latest[kind] = nil
+	var value any
+	switch s.kind {
+	case 0:
+		var fast v1.TelemetryFast
+		if missing != telemetrySlowUptime || json.Unmarshal(s.raw, &fast) != nil {
+			return s, false
+		}
+		fast.Errors = append(fast.Errors, "uptime_unavailable")
+		value = &fast
+	case 1:
+		var full v1.TelemetryFull
+		if missing&^(telemetryResources|telemetryTCPProbe|telemetryICMPProbe) != 0 || json.Unmarshal(s.raw, &full) != nil {
+			return s, false
+		}
+		if missing&telemetryResources != 0 {
+			full.Resources = nil
+		}
+		if missing&telemetryTCPProbe != 0 {
+			full.TcpProbes = nil
+		} else if probes := full.TcpProbes; probes != nil && missing&telemetryICMPProbe != 0 {
+			probes.Targets = slices.DeleteFunc(probes.Targets, func(p *v1.TelemetryTCPProbe) bool {
+				return strings.HasPrefix(p.Target, v1.ICMPPrefix)
+			})
+			if len(probes.Targets) == 0 {
+				full.TcpProbes = nil
+			}
+		}
+		if full.TcpProbes == nil {
+			s.features &^= telemetryTCPProbe | telemetryICMPProbe
+		}
+		value = &full
+	case 2:
+		var ip v1.TelemetryPublicIP
+		if missing != telemetrySlowUptime || json.Unmarshal(s.raw, &ip) != nil {
+			return s, false
+		}
+		ip.Uptime = nil
+		value = &ip
+	default:
+		return s, false
+	}
+	raw, err := json.Marshal(value)
+	if err != nil || len(raw)+1 > telemetrySampleBytes {
+		return s, false
+	}
+	s.raw = raw
+	s.features &^= missing
+	return s, true
+}
+
+func (w *telemetryWindow) discardUnsupported(features telemetryFeatures) {
+	for kind, cached := range w.latest {
+		if cached != nil && cached.features&^features != 0 {
+			if s, ok := cached.downgrade(features); ok {
+				*cached = s
+			} else {
+				w.latest[kind] = nil
+			}
 		}
 	}
+	if w.pending.hasUnsupported(features) {
+		w.droppedUnsupported += w.pending.filter(func(s telemetrySample) (telemetrySample, bool) {
+			if cached := w.latest[s.kind]; cached != nil && cached.sequence == s.sequence {
+				return *cached, true // Keep a single copy of the encoded snapshot.
+			}
+			return s.downgrade(features)
+		})
+	}
+	// Marking missing uptime can increase the encoded size of each fast sample.
+	w.trim()
 }
 
 func (f *telemetryFlight) add(s telemetrySample) {

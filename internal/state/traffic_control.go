@@ -10,6 +10,7 @@ import (
 )
 
 var ErrTrafficPeriod = errors.New("traffic period changed or unavailable")
+var ErrCalibrationLimit = errors.New("calibration limit reached for period")
 
 type trafficPeriod struct {
 	start, end time.Time
@@ -100,7 +101,7 @@ func (l *TrafficLedger) CalibrateWithReceipt(ctx context.Context, key string, c 
 		return &before, l.saveLocked(ctx, at, true)
 	}
 	if len(l.snapshot.Calibrations) >= 64 {
-		return nil, fmt.Errorf("calibration limit reached for period")
+		return nil, ErrCalibrationLimit
 	}
 	next := cloneTraffic(*l.snapshot)
 	if next.Calibrations == nil {

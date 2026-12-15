@@ -46,6 +46,16 @@ type grantLedger struct {
 	Grants   map[string]v1.EngineUserChange `json:"grants"`
 }
 
+func (l grantLedger) activeCount() int {
+	active := 0
+	for _, grant := range l.Grants {
+		if grant.Action == "ensure" {
+			active++
+		}
+	}
+	return active
+}
+
 // Hashes and versions in the executor journal are not enough to reconstruct
 // the active file after an ordinary service publication. Keep the authoritative
 // per-grant intents (including revocation fences) in the owned 0700 directory.
@@ -207,17 +217,9 @@ func (m *Managed) changeUser(ctx context.Context, dir string, state managedState
 		}
 	}
 	old, known := ledger.Grants[u.GrantID]
-	if m.engineProfile != "" && u.Action == "ensure" && old.Action != "ensure" {
-		active := 0
-		for _, grant := range ledger.Grants {
-			if grant.Action == "ensure" {
-				active++
-			}
-		}
-		if active >= lowResourceSharedUsers {
-			reportFailure(ctx, errEngineProfileBudget)
-			return nil, "engine_invalid_config"
-		}
+	if m.engineProfile != "" && u.Action == "ensure" && old.Action != "ensure" && ledger.activeCount() >= lowResourceSharedUsers {
+		reportFailure(ctx, errEngineProfileBudget)
+		return nil, "engine_invalid_config"
 	}
 	if known && (old.ServiceID != u.ServiceID || (u.Action != "inspect" && old.Version > u.Version)) {
 		return nil, unknown

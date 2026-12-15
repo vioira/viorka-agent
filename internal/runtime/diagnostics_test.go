@@ -39,6 +39,19 @@ func TestDownloadDiagnosticAndCheckpoint(t *testing.T) {
 	}
 }
 
+func TestInvalidDownloadStatusProducesValidJournalDiagnostic(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(600)
+	}))
+	defer server.Close()
+	ctx, diagnostics := TrackDiagnostics(t.Context(), nil)
+	_, err := Download(ctx, v1.EngineRelease{URL: server.URL}, t.TempDir())
+	d := diagnostics.Result("engine_download_failed")
+	if err == nil || d.Stage != "download" || d.HttpStatus != nil || !v1.ValidEngineDiagnostic(d) {
+		t.Fatalf("invalid download failure: %+v %v", d, err)
+	}
+}
+
 func TestCheckpointFailurePreventsNetworkEffects(t *testing.T) {
 	called := false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { called = true }))

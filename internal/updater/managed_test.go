@@ -58,6 +58,39 @@ func TestUpdateReceiptReplay(t *testing.T) {
 		}
 	}
 }
+
+func TestOfflineUpdateAfterManualSwitch(t *testing.T) {
+	for _, delivery := range []*v1.UpdateDelivery{nil, {}} {
+		dir := t.TempDir()
+		r := testReceipt()
+		r.Delivery, r.Attempt = delivery, 2
+		r.Deadline = time.Now().UTC().Add(-time.Minute)
+		if err := r.save(dir, "healthy"); err != nil {
+			t.Fatal(err)
+		}
+		d := v1.TaskDispatch{TaskID: r.Task, Operation: v1.AgentUpdateOperation, AgentUpdate: &r.Target, UpdateDelivery: delivery,
+			Attempt: &r.Attempt, ResourceKind: "node", ResourceID: r.Node, DeadlineAt: r.Deadline, IdempotencyKey: "key"}
+		for _, version := range []string{"2.0.0", "3.0.0", "1.0.0", "v2.0.0"} {
+			got, err := updateReply(dir, r.Node, version, d)
+			if err != nil || got.TaskID != r.Task || got.ResourceID != r.Node || got.Attempt != r.Attempt || got.AgentUpdate == nil || *got.AgentUpdate != r.Target {
+				t.Fatalf("running %s: %+v %v", version, got, err)
+			}
+			if strings.TrimPrefix(version, "v") == "2.0.0" {
+				if got.State != "succeeded" || got.ErrorCode != "" || got.UpdateDiagnostic != nil {
+					t.Fatal("matching version", got)
+				}
+			} else if got.State != "failed" || got.ErrorCode != "update_failed" ||
+				(delivery == nil) != (got.UpdateDiagnostic == nil) ||
+				got.UpdateDiagnostic != nil && (!got.UpdateDiagnostic.Valid() || got.UpdateDiagnostic.Reason != "version") {
+				t.Fatal("manual version change", got)
+			}
+		}
+		if saved, err := readReceipt(dir); err != nil || saved.Phase != "healthy" || saved.Target != r.Target {
+			t.Fatal("historical result changed", saved, err)
+		}
+	}
+}
+
 func TestSignedCandidate(t *testing.T) {
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {

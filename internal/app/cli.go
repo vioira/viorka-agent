@@ -10,7 +10,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"syscall"
 
 	"github.com/vioira/viorka-agent/internal/config"
@@ -163,6 +162,10 @@ func loadServiceConfig(path string) (config.Local, error) {
 }
 
 func connect(parent context.Context, args []string, out, errOut io.Writer, ready func() error) int {
+	return connectWithInput(parent, args, os.Stdin, out, errOut, ready)
+}
+
+func connectWithInput(parent context.Context, args []string, in io.Reader, out, errOut io.Writer, ready func() error) int {
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	flags.SetOutput(errOut)
 	path := flags.String("config", "", "local JSON config (default ~/.viorka-agent/agent.json)")
@@ -184,6 +187,20 @@ func connect(parent context.Context, args []string, out, errOut io.Writer, ready
 	if err != nil {
 		fmt.Fprintln(errOut, err)
 		return 2
+	}
+	// Never hold the state lock waiting for a pipe. Register and Reenroll
+	// load and validate the current identity after we acquire it below.
+	var token string
+	if args[0] == "register" {
+		if !*tokenStdin {
+			fmt.Fprintln(errOut, "register requires --token-stdin")
+			return 2
+		}
+		token, err = connection.ReadRegistrationToken(parent, in)
+		if err != nil {
+			fmt.Fprintln(errOut, err)
+			return 1
+		}
 	}
 	store, err := state.Open(cfg.StateDir)
 	if err != nil {
@@ -211,23 +228,10 @@ func connect(parent context.Context, args []string, out, errOut io.Writer, ready
 		}
 	}
 	if args[0] == "register" {
-		if !*tokenStdin {
-			fmt.Fprintln(errOut, "register requires --token-stdin")
-			return 2
-		}
-		var b []byte
-		b, err = io.ReadAll(io.LimitReader(os.Stdin, 130))
-		if err == nil {
-			token := strings.TrimSpace(string(b))
-			if len(token) != 64 {
-				err = fmt.Errorf("invalid enrollment token length")
-			} else {
-				if *replaceNode != "" {
-					err = client.Reenroll(ctx, token, *replaceNode, *origin)
-				} else {
-					err = client.Register(ctx, token, *name)
-				}
-			}
+		if *replaceNode != "" {
+			err = client.Reenroll(ctx, token, *replaceNode, *origin)
+		} else {
+			err = client.Register(ctx, token, *name)
 		}
 	} else {
 		err = client.RunWithReady(ctx, ready)

@@ -8,7 +8,10 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
+
+	"golang.org/x/net/idna"
 )
 
 type Local struct {
@@ -86,12 +89,8 @@ func (c Local) Validate() error {
 	if err := c.NetworkFilter.Validate(); err != nil {
 		return err
 	}
-	u, err := url.Parse(c.PanelURL)
-	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "" {
-		return fmt.Errorf("panel_url must be an HTTPS base origin without credentials, query, path or fragment")
-	}
-	if u.Scheme != "https" {
-		return fmt.Errorf("panel_url must use HTTPS")
+	if !ValidPanelOrigin(c.PanelURL) {
+		return fmt.Errorf("panel_url must be an HTTPS origin with a valid host and optional port 1–65535")
 	}
 	if strings.TrimSpace(c.NodeName) == "" || strings.TrimSpace(c.StateDir) == "" {
 		return fmt.Errorf("node_name and state_dir are required")
@@ -100,4 +99,32 @@ func (c Local) Validate() error {
 		return fmt.Errorf("unsupported log_level")
 	}
 	return nil
+}
+
+var panelDNSName = idna.New(idna.MapForLookup(), idna.BidiRule(), idna.VerifyDNSLength(true))
+
+// ValidPanelOrigin checks the exact prefix used to construct HTTPS and WSS
+// endpoints. URL fields alone lose an empty fragment or query delimiter.
+func ValidPanelOrigin(value string) bool {
+	if len(value) > 2048 {
+		return false
+	}
+	u, err := url.Parse(value)
+	if err != nil || u.Hostname() == "" || value != "https://"+u.Host || strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			return false
+		}
+	}
+	host := u.Hostname()
+	if strings.HasPrefix(u.Host, "[") {
+		ip, err := netip.ParseAddr(host)
+		return err == nil && ip.Is6() && ip.Zone() == ""
+	}
+	ascii, err := panelDNSName.ToASCII(host)
+	// IDNA can accept two trailing separators, including mapped Unicode dots.
+	return err == nil && !strings.HasSuffix(ascii, "..")
 }

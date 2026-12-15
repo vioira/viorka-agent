@@ -38,6 +38,7 @@ Panel 触发的托管自更新仅在同时满足以下前提时宣告并执行�
 - 从官方 GitHub Release 下载 64 字节 `.sig` 文件，验证 Ed25519 签名覆盖 `<version>\n<asset>\n<sha256>\n`。
 - 下载二进制（上限 128 MiB）核验 SHA-256、执行 `version` 与 `config-check` 通过后，由 `viorka-agent-supervisor` 备份 `viorka-agent.previous`、写入 `phase: "trial"` 至 `.agent-update.json` 并切换二进制。
 - 新进程须在 25 秒内就绪并在 `.agent-ready` 上持续稳定运行 **3 秒**，否则自动回滚旧二进制并再次验证；若宿主机在试运行期间异常重启，监管进程启动时会立即执行恢复回滚。
+- 补报更新结果时，Agent 核对当前运行版本。若试运行成功后管理员已切换到其他版本，Agent 保留原安装记录，向 Panel 返回带原目标的 `update_failed`。协商了更新诊断时，回执同时注明 `check_version` 和 `version`。
 
 ## 4. 安全卸载边界
 

@@ -83,13 +83,9 @@ func (m *Managed) observeManaged(ctx context.Context, name string, checkHealth b
 		return nil, "engine_io_failed"
 	}
 	expected := m.unit(name, dir)
-	var singbox *singboxUserJournal
-	if name == "sing-box" && singboxUserJournalExists(dir) {
-		journal, err := loadSingboxUserJournal(dir, state.EngineID)
-		if err != nil || journal.Pending != nil {
-			return nil, "engine_result_unknown"
-		}
-		singbox = &journal
+	singbox, err := m.installedSingboxJournal(dir, state.EngineID, command)
+	if err != nil || singbox != nil && singbox.Pending != nil {
+		return nil, "engine_result_unknown"
 	}
 	wrapped := name == "sing-box" && (state.Command.SingboxMetering || singbox != nil) && m.singboxUnitOwned(dir, unit)
 	if !wrapped && !bytes.Equal(unit, expected) {

@@ -85,8 +85,11 @@ func downloadLogged(ctx context.Context, r v1.EngineRelease, dir, proxy string, 
 	defer resp.Body.Close()
 	logger.Debug("Engine download response", "http_status", resp.StatusCode, "content_length", resp.ContentLength)
 	if resp.StatusCode != 200 || resp.ContentLength > maxArchive {
-		status := uint64(resp.StatusCode)
-		if resp.StatusCode != 200 {
+		if resp.StatusCode < 100 || resp.StatusCode > 599 {
+			// net/http can parse three-digit codes outside the diagnostic contract.
+			reportReason(ctx, "下载服务器返回无效状态码", nil)
+		} else if resp.StatusCode != 200 {
+			status := uint64(resp.StatusCode)
 			reportReason(ctx, "下载服务器返回错误状态", &status)
 		} else {
 			reportReason(ctx, "安装包超过允许的大小", nil)

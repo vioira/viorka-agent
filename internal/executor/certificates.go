@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"os"
 	"time"
 
 	managed "github.com/vioira/viorka-agent/internal/runtime"
@@ -31,8 +30,8 @@ func (e *Executor) ExecuteCertificate(ctx context.Context, d v1.TaskDispatch) (v
 		}
 		return reply, nil
 	}
-	journal := map[string]engineEntry{}
-	if err := e.store.Read("certificate-tasks.json", &journal); err != nil && !errors.Is(err, os.ErrNotExist) {
+	journal, err := readJournal(e.store, "certificate-tasks.json", validCertificateEntry)
+	if err != nil {
 		return v1.TaskReply{}, err
 	}
 	data, err := json.Marshal(d.CertificateSync)
@@ -44,6 +43,9 @@ func (e *Executor) ExecuteCertificate(ctx context.Context, d v1.TaskDispatch) (v
 	if old, ok := journal[d.IdempotencyKey]; ok {
 		if old.TaskID != d.TaskID || old.ResourceID != d.ResourceID || old.Operation != d.Operation || old.Hash != hash || !old.Deadline.Equal(d.DeadlineAt) {
 			return v1.TaskReply{}, errors.New("certificate idempotency conflict")
+		}
+		if result := old.Reply.CertificateSyncResult; result != nil && !matchesCertificateTargets(result, d.CertificateSync) {
+			return v1.TaskReply{}, errors.New("certificate-tasks.json: result does not match the recorded command")
 		}
 		reply = old.Reply
 		reply.Attempt = *d.Attempt
@@ -58,7 +60,7 @@ func (e *Executor) ExecuteCertificate(ctx context.Context, d v1.TaskDispatch) (v
 			delete(journal, key)
 		}
 	}
-	if len(journal) >= 1000 {
+	if len(journal) >= journalCapacity {
 		return v1.TaskReply{}, errors.New("certificate journal full")
 	}
 	reply.State = "running"
@@ -83,4 +85,19 @@ func (e *Executor) ExecuteCertificate(ctx context.Context, d v1.TaskDispatch) (v
 		return v1.TaskReply{}, err
 	}
 	return reply, nil
+}
+
+// SyncCertificate visits targets in command order and may stop at the first failure.
+func matchesCertificateTargets(result *v1.CertificateSyncResult, command *v1.CertificateSyncCommand) bool {
+	if result.StagedVersion != 0 && result.StagedVersion != command.Version || len(result.Engines) > len(command.Engines) ||
+		result.ErrorCode == "" && len(result.Engines) != len(command.Engines) {
+		return false
+	}
+	for i, engine := range result.Engines {
+		target := command.Engines[i]
+		if engine.EngineID != target.EngineID || engine.Name != target.Name || engine.Revision != target.ExpectedRevision {
+			return false
+		}
+	}
+	return true
 }

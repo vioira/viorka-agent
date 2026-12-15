@@ -103,12 +103,12 @@ func (q *telemetryDeque) pop() telemetrySample {
 	return s
 }
 
-func (q *telemetryDeque) discard(remove func(telemetrySample) bool) uint64 {
+// Reinsert retained samples to account for any changes to their bytes and features.
+func (q *telemetryDeque) filter(keep func(telemetrySample) (telemetrySample, bool)) uint64 {
 	n := q.size
 	q.oldest = time.Time{}
 	for range n {
-		s := q.pop()
-		if !remove(s) {
+		if s, ok := keep(q.pop()); ok {
 			q.push(s, len(q.buf))
 		}
 	}

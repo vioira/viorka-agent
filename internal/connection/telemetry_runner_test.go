@@ -157,6 +157,64 @@ func TestTelemetryRunnerOrdinaryWSSThenRealtime(t *testing.T) {
 	}
 }
 
+func TestReviewLeaseFailure(t *testing.T) {
+	settings := v1.DefaultTelemetrySettings()
+	s, at := scheduleFixture(t, settings)
+	entered, release := make(chan struct{}), make(chan struct{})
+	transmit := func(ctx context.Context, request telemetryTransmission) error {
+		if request.send.attempt.baseWSS || request.send.attempt.meterWSS {
+			t.Error("expected realtime transmission")
+		}
+		close(entered)
+		select {
+		case <-release:
+			return &telemetryUploadError{Code: "overloaded"}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	r := startTelemetryRunner(t.Context(), s, sessionCredential{}, &telemetrySettings{current: &settings}, transmit, func() time.Time { return at }, false)
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := r.stop(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
+	demand := func(id string, revision uint64, enabled bool) {
+		r.events <- telemetryEvent{kind: "demand", correlation: id, demand: leaseDemand(revision, enabled)}
+	}
+	receipt := func(id string, revision uint64) *v1.TelemetryDemandResult {
+		t.Helper()
+		select {
+		case c := <-r.controls:
+			if c.correlation != id || c.generation != "generation-1" || c.demand == nil || c.demand.SessionGeneration != c.generation ||
+				c.demand.DemandRevision != revision || c.demand.LeaseID != "lease-1" {
+				t.Fatalf("wrong demand correlation: %+v %+v", c, c.demand)
+			}
+			return c.demand
+		case <-time.After(2 * time.Second):
+			t.Fatalf("missing receipt for %s", id)
+			return nil
+		}
+	}
+	demand("enable", 1, true)
+	checkLeaseResult(t, receipt("enable", 1), "applied", "realtime", "")
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("realtime transmission did not start")
+	}
+	demand("renew", 2, true)
+	demand("disable", 3, false)
+	// A rejected command proves the scheduler has received the disable and
+	// must not replace its correlation while the frame remains in flight.
+	demand("stale", 1, true)
+	checkLeaseResult(t, receipt("stale", 1), "rejected", "http", "stale_demand")
+	close(release)
+	checkLeaseResult(t, receipt("disable", 3), "applied", "http", "")
+}
+
 func TestGrantMeterWakeCoalescesDuringCollection(t *testing.T) {
 	at := time.Now()
 	settings := v1.DefaultTelemetrySettings()

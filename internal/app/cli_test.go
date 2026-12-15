@@ -2,13 +2,17 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/vioira/viorka-agent/internal/state"
 )
@@ -167,6 +171,80 @@ func TestBatchRegisterRejectsIncompatibleFlags(t *testing.T) {
 		if code := Main(args, &out, &errOut); code != 2 || out.Len() != 0 {
 			t.Fatalf("%v: code=%d, output=%s", args, code, out.String())
 		}
+	}
+}
+
+func TestRegisterWaitingForToken(t *testing.T) {
+	for _, tc := range []struct {
+		action, want string
+	}{
+		{"cancel", "context canceled"},
+		{"timeout", "context deadline exceeded"},
+		{"concurrent registration", "already enrolled"},
+		{"different replacement target", "another node"},
+	} {
+		t.Run(tc.action, func(t *testing.T) {
+			dir := t.TempDir()
+			path, stateDir := filepath.Join(dir, "agent.json"), filepath.Join(dir, "state")
+			const origin = "https://panel.test"
+			cfg := fmt.Sprintf(`{"panel_url":%q,"node_name":"node","state_dir":%q,"probe_only":true}`, origin, stateDir)
+			if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {
+				t.Fatal(err)
+			}
+			args := []string{"register", "--config", path, "--token-stdin"}
+			if tc.action == "different replacement target" {
+				args = append(args, "--replace-node", "other")
+			}
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				in, pipe := io.Pipe()
+				defer pipe.Close()
+				var stderr bytes.Buffer
+				done := make(chan int, 1)
+				start := time.Now()
+				go func() { done <- connectWithInput(ctx, args, in, io.Discard, &stderr, nil) }()
+				synctest.Wait()
+				store, err := state.Open(stateDir)
+				if err != nil {
+					t.Fatalf("stdin wait held the state lock: %v", err)
+				}
+				switch tc.action {
+				case "cancel":
+					cancel()
+				case "timeout":
+					// Leave the pipe open until the read deadline.
+				default:
+					id, err := store.Identity(origin, true)
+					if err != nil {
+						t.Fatal(err)
+					}
+					id.NodeID = "registered-while-waiting"
+					if err := store.Write("identity.json", id); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := store.Close(); err != nil {
+					t.Fatal(err)
+				}
+				token := strings.Repeat("a", 64)
+				if tc.action != "cancel" && tc.action != "timeout" {
+					if _, err := io.WriteString(pipe, token+"\n"); err != nil {
+						t.Fatal(err)
+					}
+					pipe.Close()
+				}
+				if code := <-done; code != 1 || !strings.Contains(stderr.String(), tc.want) || strings.Contains(stderr.String(), token) {
+					t.Fatalf("unexpected registration result %d, expected %q without token", code, tc.want)
+				}
+				if tc.action == "cancel" && time.Since(start) > 2*time.Second {
+					t.Fatal("cancellation did not interrupt stdin")
+				}
+				if tc.action == "timeout" && time.Since(start) != 30*time.Second {
+					t.Fatal("unexpected registration input timeout")
+				}
+			})
+		})
 	}
 }
 

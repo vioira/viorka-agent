@@ -121,6 +121,28 @@ func TestTelemetryScheduleOrdinaryRealtimeRecovery(t *testing.T) {
 	}
 	checkLeaseResult(t, s.demand(leaseDemand(1, true), now.Add(time.Minute+time.Second)), "rejected", "http", "lease_expired")
 }
+func TestTelemetryScheduleRenewalDuringFailedSend(t *testing.T) {
+	s, at := scheduleFixture(t, v1.DefaultTelemetrySettings())
+	checkLeaseResult(t, s.demand(leaseDemand(1, true), at), "applied", "realtime", "")
+	s.advance(at)
+	drainSchedule(t, s)
+	live := s.take(at)
+	renewed := at.Add(time.Second)
+	if live == nil || live.attempt.baseWSS || s.demand(leaseDemand(2, true), renewed) != nil {
+		t.Fatal("renewal did not wait for the live frame")
+	}
+	result := s.finish(live, renewed, "overloaded")
+	checkLeaseResult(t, result, "applied", "degraded", "")
+	if result.DemandRevision != 2 || !s.lease.expires.Equal(renewed.Add(90*time.Second)) || s.cadence.realtime {
+		t.Fatal("renewal lost or server throttle bypassed")
+	}
+	retryAt := s.retry.refusedUntil
+	retry := s.take(retryAt)
+	if retry == nil || !retry.attempt.baseWSS || s.finish(retry, retryAt, "") != nil || !s.cadence.realtime {
+		t.Fatal("recovery failed to use the renewed lease")
+	}
+}
+
 func TestTelemetryScheduleSkipsAcknowledgedWSSTelemetry(t *testing.T) {
 	settings := v1.DefaultTelemetrySettings()
 	settings.CollectionSeconds = 60

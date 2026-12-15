@@ -50,7 +50,7 @@ func TestOriginMigrationRequiresSharedChallenge(t *testing.T) {
 	}
 }
 func TestMigrationOriginValidation(t *testing.T) {
-	for _, s := range []string{"http://localhost", "https://bad@host", "https://host/", "https://host?", "https://host#", "https://*.example.com", "https://:123"} {
+	for _, s := range []string{"http://localhost", "https://bad@host", "https://host/", "https://host?", "https://host#", "https://*.example.com", "https://:123", "https://host:0", "https://[::1]:65536"} {
 		if validMigrationOrigin(s) {
 			t.Errorf("accepted %q", s)
 		}

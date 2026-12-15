@@ -42,7 +42,12 @@ func TestInterruptedCertificateDispatchRequiresInspection(t *testing.T) {
 		t.Fatal(err)
 	}
 	interrupted := journal["key"]
+	if _, err = e.ExecuteCertificate(t.Context(), task); err != nil {
+		t.Fatal("valid terminal receipt rejected", err)
+	}
 	interrupted.Reply.State = "running"
+	interrupted.Reply.ErrorCode = ""
+	interrupted.Reply.CertificateSyncResult = nil
 	journal["key"] = interrupted
 	if err = store.Write("certificate-tasks.json", journal); err != nil {
 		t.Fatal(err)

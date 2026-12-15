@@ -44,11 +44,40 @@ func (m *Managed) checkSingleRunningEngine(ctx context.Context, selected string)
 func engineProfileFits(c v1.EngineCommand) bool {
 	active := 0
 	for _, service := range c.Services {
+		if service == nil {
+			return false
+		}
 		if service.Enabled {
 			active++
 		}
 	}
 	return active <= 8 && len(c.Outbounds) <= 4 && (c.Routing == nil || len(c.Routing.Rules) <= 16)
+}
+
+// A start request carries no services. Check the saved configuration and
+// grants before changing admission rules, boot policy or service state.
+func (m *Managed) checkStartProfile(dir string, state managedState, journal *singboxUserJournal) error {
+	c := state.Command
+	if journal != nil {
+		selected := journal.Current
+		if !singboxProfileFits(selected.Command, selected.grants()) {
+			return errEngineProfileBudget
+		}
+		return inspectSingboxSelection(dir, selected)
+	}
+	if c.Name == "xray" && c.UsesSharedUsers() {
+		ledger, err := loadGrants(dir)
+		if err != nil {
+			return err
+		}
+		if ledger.EngineID != state.EngineID {
+			return os.ErrInvalid
+		}
+		if ledger.activeCount() > lowResourceSharedUsers {
+			return errEngineProfileBudget
+		}
+	}
+	return m.verifyBaseConfig(dir, state)
 }
 
 func singboxProfileFits(c v1.EngineCommand, grants []singboxGrant) bool {

@@ -201,10 +201,16 @@ func (r receipt) reply(current string, attempt uint64) (v1.TaskReply, error) {
 	case "pending", "trial", "restoring":
 		return reply, nil
 	case "healthy":
+		// The trial succeeded, but a local switch may have superseded it
+		// before delivery. Preserve the receipt and attest only the running build.
 		if strings.TrimPrefix(current, "v") != strings.TrimPrefix(r.Target.Version, "v") {
-			return reply, errors.New("running version differs from receipt")
+			reply.State, reply.ErrorCode = "failed", "update_failed"
+			if r.Delivery != nil {
+				reply.UpdateDiagnostic = &v1.UpdateDiagnostic{Stage: "check_version", Reason: "version"}
+			}
+		} else {
+			reply.State = "succeeded"
 		}
-		reply.State = "succeeded"
 	case "update_failed", "update_rolled_back", "update_rollback_failed":
 		reply.State = "failed"
 		reply.ErrorCode = r.Phase

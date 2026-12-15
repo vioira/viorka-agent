@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strings"
 	"time"
 
 	"github.com/vioira/viorka-agent/internal/config"
@@ -66,7 +65,7 @@ type trial struct {
 	Running   bool   `json:"running"`
 }
 
-func parse(args []string, in io.Reader) (options, error) {
+func parse(ctx context.Context, args []string, in io.Reader) (options, error) {
 	if len(args) == 1 && args[0] == "--registration-status" {
 		return options{status: true}, nil
 	}
@@ -83,12 +82,12 @@ func parse(args []string, in io.Reader) (options, error) {
 		return opt, errors.New("invalid probe-install arguments")
 	}
 	if *stdin {
-		raw, err := io.ReadAll(io.LimitReader(in, 130))
+		token, err := connection.ReadRegistrationToken(ctx, in)
 		if err != nil {
 			return opt, err
 		}
-		opt.token = strings.TrimSpace(string(raw))
-		if len(raw) >= 130 || !regexp.MustCompile("^[0-9a-f]{64}$").MatchString(opt.token) {
+		opt.token = token
+		if !regexp.MustCompile("^[0-9a-f]{64}$").MatchString(opt.token) {
 			return opt, errors.New("invalid registration token")
 		}
 	}

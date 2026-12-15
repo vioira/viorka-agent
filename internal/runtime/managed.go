@@ -326,7 +326,7 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 		if c.Name != m.engineProfile && operation != v1.EngineRecoverOperation && operation != "engine.stop" && operation != "engine.uninstall" {
 			return fail("engine_unsupported")
 		}
-		if (operation == "engine.apply" || operation == "engine.start") && !engineProfileFits(c) {
+		if operation == "engine.apply" && !engineProfileFits(c) {
 			reportFailure(ctx, errEngineProfileBudget)
 			return fail("engine_invalid_config")
 		}
@@ -397,6 +397,9 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 		return fail("engine_external")
 	}
 	if old.Installed {
+		if old.Command.Name != c.Name {
+			return fail("engine_config_unavailable")
+		}
 		if !v1.EngineVersionSupported(c.Name, old.Command.Version) {
 			return fail("engine_unsupported")
 		}
@@ -569,13 +572,12 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 		}
 		return fail("engine_unsupported")
 	}
-	var managedSingbox *singboxUserJournal
-	if c.Name == "sing-box" && singboxUserJournalExists(dir) {
-		journal, err := loadSingboxUserJournal(dir, id)
-		if err != nil {
-			return fail("engine_config_unavailable")
-		}
-		if journal.Pending != nil {
+	managedSingbox, err := m.installedSingboxJournal(dir, id, old.Command)
+	if err != nil {
+		return fail("engine_config_unavailable")
+	}
+	if managedSingbox != nil {
+		if managedSingbox.Pending != nil {
 			// Stopping is safe when a transition has no verifiable outcome.
 			// Preserve the original revision fence for batch reconciliation.
 			if operation == "engine.stop" {
@@ -586,8 +588,7 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			}
 			return fail("engine_result_unknown")
 		}
-		managedSingbox = &journal
-		if operation == "engine.uninstall" && (len(journal.Current.grants()) != 0 || len(journal.Tails) != 0) {
+		if operation == "engine.uninstall" && (len(managedSingbox.Current.grants()) != 0 || len(managedSingbox.Tails) != 0) {
 			return fail("engine_invalid_config")
 		}
 	}
@@ -608,11 +609,11 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			return fail("engine_io_failed")
 		}
 		if managedSingbox != nil {
-			if dropSingboxMeter(ctx) != nil {
+			if m.dropUserMeter(ctx) != nil {
 				return fail("engine_result_unknown")
 			}
 			previous := managedSingbox.Current.Generation
-			managedSingbox.Current, managedSingbox.Last = singboxUserConfig{}, nil
+			managedSingbox.Current, managedSingbox.Last = singboxUserConfig{Users: managedSingbox.Current.Users}, nil
 			if managedSingbox.save(ctx, dir) != nil || selectSingboxLink(dir, "") != nil {
 				return fail("engine_io_failed")
 			}
@@ -775,11 +776,33 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			return fail("engine_result_unknown")
 		}
 	} else if operation == "engine.start" {
-		if c.Name == "realm" && (admissionPolicyExists(dir) || hasRelayFlowLimits(old.SessionLimits)) && m.saveAdmission(ctx, dir, id, current, old.SessionLimits) != nil {
-			return fail("engine_result_unknown")
+		if m.engineProfile != "" && !engineProfileFits(current) {
+			reportFailure(ctx, errEngineProfileBudget)
+			return fail("engine_invalid_config")
 		}
 		if enabled(current) == 0 {
 			return fail("engine_invalid_config")
+		}
+		if current.SingboxMetering && managedSingbox == nil {
+			return fail("engine_config_unavailable")
+		}
+		if m.engineProfile != "" {
+			if c.Name != "sing-box" {
+				unit, err := readManagedUnit(unitPath)
+				if err != nil || !m.localUninstallUnitMatches(c.Name, dir, unit) {
+					return fail("engine_external")
+				}
+			}
+			if err := m.checkStartProfile(dir, old, managedSingbox); err != nil {
+				reportFailure(ctx, err)
+				if errors.Is(err, errEngineProfileBudget) {
+					return fail("engine_invalid_config")
+				}
+				return fail("engine_config_unavailable")
+			}
+		}
+		if c.Name == "realm" && (admissionPolicyExists(dir) || hasRelayFlowLimits(old.SessionLimits)) && m.saveAdmission(ctx, dir, id, current, old.SessionLimits) != nil {
+			return fail("engine_result_unknown")
 		}
 		health := func() error { return m.healthyWithSessionLimits(ctx, current, old.SessionLimits) }
 		if managedSingbox != nil {
@@ -1026,6 +1049,10 @@ func (m *Managed) apply(ctx context.Context, id string, c v1.EngineCommand, old 
 		}
 		if err != nil || ledger.EngineID != id {
 			return fail("engine_io_failed")
+		}
+		if m.engineProfile != "" && ledger.activeCount() > lowResourceSharedUsers {
+			reportFailure(ctx, errEngineProfileBudget)
+			return fail("engine_invalid_config")
 		}
 	}
 	rollbackConfig, cleanup, code := m.prepareConfig(ctx, dir, c)

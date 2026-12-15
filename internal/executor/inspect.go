@@ -32,14 +32,12 @@ type Executor struct {
 }
 
 func New(s *state.Store, node string) (*Executor, error) {
-	e := &Executor{store: s, node: node, journal: map[string]entry{}}
-	err := s.Read("tasks.json", &e.journal)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	e := &Executor{store: s, node: node}
+	journal, err := readJournal(s, "tasks.json", e.validNodeEntry)
+	if err != nil {
 		return nil, err
 	}
-	if len(e.journal) > 1000 {
-		return nil, fmt.Errorf("journal capacity exceeded")
-	}
+	e.journal = journal
 	return e, nil
 }
 func (e *Executor) ValidateNodeTask(d v1.TaskDispatch) error {
@@ -82,7 +80,7 @@ func (e *Executor) ExecuteContext(ctx context.Context, d v1.TaskDispatch) (v1.Ta
 			delete(e.journal, key)
 		}
 	}
-	if len(e.journal) >= 1000 {
+	if len(e.journal) >= journalCapacity {
 		return v1.TaskReply{}, fmt.Errorf("journal full")
 	}
 	if d.Operation == "traffic.calibrate" {
@@ -94,7 +92,7 @@ func (e *Executor) ExecuteContext(ctx context.Context, d v1.TaskDispatch) (v1.Ta
 		r.ErrorCode = "deadline_exceeded"
 	} else {
 		host, err := os.Hostname()
-		if err != nil {
+		if err != nil || host == "" || len(host) > 255 {
 			r.State = "failed"
 			r.ErrorCode = "inspection_failed"
 		} else {
@@ -112,7 +110,8 @@ func (e *Executor) ExecuteContext(ctx context.Context, d v1.TaskDispatch) (v1.Ta
 
 func (e *Executor) calibrate(ctx context.Context, d v1.TaskDispatch) (v1.TaskReply, error) {
 	r := v1.TaskReply{TaskID: d.TaskID, Attempt: *d.Attempt, ResourceID: e.node, State: "running"}
-	e.journal[d.IdempotencyKey] = entry{TaskID: d.TaskID, Deadline: d.DeadlineAt, Reply: r, Calibration: d.TrafficCalibration}
+	intent := entry{TaskID: d.TaskID, Deadline: d.DeadlineAt, Reply: r, Calibration: d.TrafficCalibration}
+	e.journal[d.IdempotencyKey] = intent
 	if err := e.store.Write("tasks.json", e.journal); err != nil {
 		return v1.TaskReply{}, err
 	}
@@ -126,13 +125,18 @@ func (e *Executor) calibrate(ctx context.Context, d v1.TaskDispatch) (v1.TaskRep
 		ctx, cancel := context.WithDeadline(ctx, d.DeadlineAt)
 		defer cancel()
 		before, err := e.Calibrate(ctx, d.IdempotencyKey, *d.TrafficCalibration, time.Now())
-		if errors.Is(err, state.ErrTrafficPeriod) {
+		switch {
+		case errors.Is(err, state.ErrTrafficPeriod):
 			r.State = "failed"
 			r.ErrorCode = "traffic_period_changed"
-		} else if err != nil {
+		case errors.Is(err, state.ErrCalibrationLimit):
+			r.State = "failed"
+			r.ErrorCode = "traffic_unavailable"
+		case err != nil:
+			// An uncertain commit must be reconciled by key with the traffic ledger.
 			return v1.TaskReply{}, fmt.Errorf("calibrate traffic: %w", err)
-		} else {
-			if before == nil || before.Validate() != nil {
+		default:
+			if before == nil || before.Validate() != nil || !before.PeriodStart.Equal(d.TrafficCalibration.PeriodStart) {
 				return v1.TaskReply{}, fmt.Errorf("missing calibration receipt")
 			}
 			r.State = "succeeded"
@@ -142,6 +146,7 @@ func (e *Executor) calibrate(ctx context.Context, d v1.TaskDispatch) (v1.TaskRep
 	}
 	e.journal[d.IdempotencyKey] = entry{TaskID: d.TaskID, Deadline: d.DeadlineAt, Reply: r, Calibration: d.TrafficCalibration}
 	if err := e.store.Write("tasks.json", e.journal); err != nil {
+		e.journal[d.IdempotencyKey] = intent
 		return v1.TaskReply{}, err
 	}
 	return r, nil
