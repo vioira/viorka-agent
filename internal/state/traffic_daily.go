@@ -22,10 +22,40 @@ func cloneDaily(records []*v1.TelemetryDailyTraffic) []*v1.TelemetryDailyTraffic
 	return out
 }
 func dailyInterval(at time.Time, zone string) (time.Time, time.Time) {
-	loc, _ := time.LoadLocation(zone)
-	local := at.In(loc)
-	start := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, loc)
-	return start.UTC(), start.AddDate(0, 0, 1).UTC()
+	loc, err := time.LoadLocation(zone)
+	if err != nil {
+		return time.Time{}, time.Time{}
+	}
+	return localDailyInterval(at.In(loc))
+}
+
+func localDailyInterval(local time.Time) (time.Time, time.Time) {
+	// time.Date may normalize a missing midnight into the previous day
+	// or choose the second occurrence of a repeated midnight. Start with
+	// the offset at the observation and check the adjacent zone changes.
+	y, m, d := local.Date()
+	wall := time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+	midnight := func(t time.Time) time.Time {
+		_, offset := t.Zone()
+		return wall.Add(-time.Duration(offset) * time.Second)
+	}
+	start := midnight(local)
+	end := start.Add(24 * time.Hour)
+	prev, next := local.ZoneBounds()
+	if !prev.IsZero() && !prev.Before(start) {
+		before := prev.Add(-time.Nanosecond)
+		start = prev.UTC()
+		if before.YearDay() == local.YearDay() {
+			start = midnight(before)
+		}
+	}
+	if !next.IsZero() && !next.After(end) {
+		end = next.UTC()
+		if next.YearDay() == local.YearDay() {
+			end = midnight(next).Add(24 * time.Hour)
+		}
+	}
+	return start, end
 }
 func trafficDelta(previous *TrafficSnapshot, boot, filter string, interfaces []TrafficInterface) (uint64, uint64, uint64) {
 	if previous == nil {
@@ -78,8 +108,11 @@ func (l *TrafficLedger) observeDaily(next *TrafficSnapshot, previous *TrafficSna
 	if previous != nil {
 		from = previous.SampledAt.Truncate(time.Millisecond)
 	}
-	if len(records) == 0 || at.Sub(from) > 366*24*time.Hour {
+	if len(records) == 0 || at.Sub(from) > maxDailyRecords*24*time.Hour {
 		start, end := dailyInterval(at, l.settings.Timezone)
+		if start.After(at) || !end.After(at) || end.Sub(start) > 26*time.Hour {
+			return fmt.Errorf("invalid daily traffic interval")
+		}
 		if len(records) > 0 {
 			quality |= v1.DailyTrafficHistoryGap
 		}
@@ -96,16 +129,33 @@ func (l *TrafficLedger) observeDaily(next *TrafficSnapshot, previous *TrafficSna
 	records = slices.Clone(records)
 	open := *records[len(records)-1]
 	records[len(records)-1] = &open
-	crossed := !at.Before(records[len(records)-1].DayEnd)
-	if crossed {
+	var loc *time.Location
+	if !at.Before(open.DayEnd) {
+		var err error
+		loc, err = time.LoadLocation(l.settings.Timezone)
+		if err != nil {
+			return fmt.Errorf("daily traffic timezone: %w", err)
+		}
 		quality |= v1.DailyTrafficBoundaryEstimated
 	}
-	for {
+	// Bound work under the sampling lock even with an unexpected zone
+	// transition. Allow for partial days and a pinned prior timezone.
+	for steps := 0; ; steps++ {
+		if steps >= maxDailyRecords+3 {
+			return fmt.Errorf("daily traffic interval limit exceeded")
+		}
 		d := records[len(records)-1]
 		if !from.Before(d.DayEnd) {
-			_, end := dailyInterval(from, l.settings.Timezone)
-			records = append(records, &v1.TelemetryDailyTraffic{DayStart: from, DayEnd: end, RXBytes: "0", TXBytes: "0", SampledAt: from})
-			d = records[len(records)-1]
+			_, end := localDailyInterval(from.In(loc))
+			if !end.After(from) || end.Sub(from) > 26*time.Hour {
+				return fmt.Errorf("invalid daily traffic boundary")
+			}
+			d = &v1.TelemetryDailyTraffic{DayStart: from, DayEnd: end, RXBytes: "0", TXBytes: "0", SampledAt: from}
+			records = append(records, d)
+			if at.Equal(from) {
+				d.Revision = sampleRevision
+				break
+			}
 		}
 		until := at
 		if until.After(d.DayEnd) {
@@ -137,11 +187,7 @@ func (l *TrafficLedger) observeDaily(next *TrafficSnapshot, previous *TrafficSna
 		rx -= partRX
 		tx -= partTX
 		from = until
-		if !at.After(until) {
-			if at.Equal(d.DayEnd) {
-				_, end := dailyInterval(at, l.settings.Timezone)
-				records = append(records, &v1.TelemetryDailyTraffic{DayStart: at, DayEnd: end, RXBytes: "0", TXBytes: "0", SampledAt: at, Revision: sampleRevision})
-			}
+		if until.Before(d.DayEnd) {
 			break
 		}
 	}

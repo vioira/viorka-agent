@@ -200,6 +200,104 @@ func TestDailyTrafficTimezoneAndDST(t *testing.T) {
 	}
 }
 
+func TestDailyTrafficMidnightDST(t *testing.T) {
+	// Santiago skips 00:00 on September 6. Havana repeats 00:00 on
+	// November 1. Each midnight transition must yield one contiguous day.
+	for _, tc := range []struct {
+		zone, start string
+		hours       time.Duration
+	}{
+		{"America/Santiago", "2026-09-05T04:00:00Z", 24},
+		{"America/Santiago", "2026-09-06T04:00:00Z", 23},
+		{"America/Havana", "2020-11-01T04:00:00Z", 25},
+		{"Pacific/Apia", "2011-12-29T10:00:00Z", 24}, // December 30 skipped entirely
+	} {
+		start, err := time.Parse(time.RFC3339, tc.start)
+		if err != nil {
+			t.Fatal(err)
+		}
+		end := start.Add(tc.hours * time.Hour)
+		for _, at := range []time.Time{start, start.Add(time.Hour), end.Add(-time.Millisecond)} {
+			first, last := dailyInterval(at, tc.zone)
+			if !first.Equal(start) || !last.Equal(end) {
+				t.Fatalf("%s at %v: got [%v, %v), want [%v, %v)", tc.zone, at, first, last, start, end)
+			}
+		}
+	}
+}
+
+func TestDailyTrafficSantiagoRollover(t *testing.T) {
+	settings := v1.DefaultTrafficSettings()
+	settings.Timezone = "America/Santiago"
+	l := trafficTestLedger(t)
+	if err := l.Configure(settings); err != nil {
+		t.Fatal(err)
+	}
+	observe := func(at time.Time, rx, tx uint64) {
+		t.Helper()
+		if _, err := l.Observe(at, "11111111-1111-4111-8111-111111111111", strings.Repeat("a", 64), trafficTestInterface(rx, tx)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	boundary := time.Date(2026, 9, 6, 4, 0, 0, 0, time.UTC)
+	observe(boundary.Add(-time.Hour-time.Second), 0, 0)
+	observe(boundary.Add(-time.Hour), 1, 2)
+	snapshot, ok := l.Snapshot()
+	if !ok || len(snapshot.Daily) != 1 || !snapshot.Daily[0].DayEnd.Equal(boundary) {
+		t.Fatalf("premature day rollover: %v", snapshot.Daily)
+	}
+	observe(boundary, 10, 20)
+	snapshot, ok = l.Snapshot()
+	if !ok || len(snapshot.Daily) != 2 || snapshot.Daily[1].Validate() != nil || snapshot.Daily[1].RXBytes != "0" {
+		t.Fatalf("invalid day at exact boundary: %v", snapshot.Daily)
+	}
+	// Resume after the short Sunday, a full Monday and one hour on Tuesday.
+	// A non-divisible remainder belongs to the last interval.
+	l = trafficTestLedger(t)
+	if err := l.Configure(settings); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Restore(snapshot); err != nil {
+		t.Fatal(err)
+	}
+	observe(boundary.Add(48*time.Hour), 491, 982)
+	snapshot, ok = l.Snapshot()
+	if !ok || len(snapshot.Daily) != 4 {
+		t.Fatalf("missing days: %v", snapshot.Daily)
+	}
+	for i, want := range [][2]string{{"10", "20"}, {"230", "460"}, {"240", "481"}, {"11", "21"}} {
+		d := snapshot.Daily[i]
+		if d.Validate() != nil || d.RXBytes != want[0] || d.TXBytes != want[1] || d.Quality&v1.DailyTrafficBoundaryEstimated == 0 ||
+			i > 0 && !snapshot.Daily[i-1].DayEnd.Equal(d.DayStart) || i < len(snapshot.Daily)-1 && !d.SampledAt.Equal(d.DayEnd) {
+			t.Fatalf("day %d: %+v, want %v", i, d, want)
+		}
+	}
+}
+
+func TestDailyTrafficHistoryLimit(t *testing.T) {
+	l := trafficTestLedger(t)
+	at := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
+	observe := func(rx uint64, want int) {
+		t.Helper()
+		if _, err := l.Observe(at, "11111111-1111-4111-8111-111111111111", strings.Repeat("a", 64), trafficTestInterface(rx, 0)); err != nil {
+			t.Fatal(err)
+		}
+		snapshot, ok := l.Snapshot()
+		if !ok || len(snapshot.Daily) != want {
+			t.Fatalf("got %d days, want %d", len(snapshot.Daily), want)
+		}
+		open := snapshot.Daily[want-1]
+		if open.Validate() != nil || !open.SampledAt.Equal(at) || rx > 0 && open.Quality&v1.DailyTrafficHistoryGap == 0 {
+			t.Fatalf("invalid open day: %+v", open)
+		}
+	}
+	observe(0, 1)
+	at = at.Add(maxDailyRecords * 24 * time.Hour)
+	observe(1000, maxDailyRecords)
+	at = at.Add(maxDailyRecords*24*time.Hour + time.Second)
+	observe(2000, 1)
+}
+
 func TestDailyReportsLatestObservationAcrossWriteFailureAndRestart(t *testing.T) {
 	store, err := Open(filepath.Join(t.TempDir(), "state"))
 	if err != nil {
