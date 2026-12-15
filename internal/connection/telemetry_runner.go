@@ -88,7 +88,12 @@ func (r *telemetryRunner) run(ctx context.Context, s *telemetrySchedule, credent
 				if senderCtx.Err() != nil {
 					return
 				}
-				attempt, stop := context.WithTimeout(senderCtx, 15*time.Second)
+				// Queueing and previous ACKs count against the same round deadline.
+				started := request.send.attempt.Started
+				if round := request.send.round; round != nil {
+					started = round.started
+				}
+				attempt, stop := context.WithTimeout(senderCtx, started.Add(telemetryRoundTimeout).Sub(now()))
 				err := transmit(attempt, request)
 				stop()
 				select {

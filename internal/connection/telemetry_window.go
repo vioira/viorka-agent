@@ -18,7 +18,8 @@ const (
 	telemetryWindowReserve = 8192
 	telemetryBufferBytes   = 512 << 10
 	telemetryBufferSamples = 512
-	telemetryBatchBytes    = 64 << 10
+	telemetryBatchBytes    = v1.TelemetryMaxFrameBytes
+	telemetrySampleBytes   = telemetryBatchBytes - telemetryWindowReserve
 	telemetryRetention     = 5 * time.Minute
 )
 
@@ -42,6 +43,7 @@ type telemetryWindow struct {
 	historyEnabled, preferHistory bool
 
 	droppedLimit, droppedExpired, droppedOversized, droppedUnsupported, retried, acknowledged uint64
+	acknowledgedBytes, acknowledgedBatches                                                    uint64
 }
 type telemetryFlight struct {
 	samples []telemetrySample
@@ -161,7 +163,7 @@ func (w *telemetryWindow) add(value any) error {
 	if err != nil {
 		return err
 	}
-	if len(raw)+1 > telemetryBatchBytes-telemetryWindowReserve {
+	if len(raw)+1 > telemetrySampleBytes {
 		w.droppedOversized++
 		return fmt.Errorf("telemetry sample exceeds batch")
 	}
@@ -260,13 +262,24 @@ func (w *telemetryWindow) takeWithHistory(now time.Time) *telemetryFlight {
 		w.preferHistory = true
 		return f
 	}
-	if w.historyReady(now) {
-		w.inflight = w.history.take(now)
+	return w.takeHistory(now)
+}
+
+func (w *telemetryWindow) takeHistory(now time.Time) *telemetryFlight {
+	if w.inflight != nil || !w.historyReady(now) {
+		return nil
 	}
+	w.inflight = w.history.take(now)
 	return w.inflight
 }
 
 func (w *telemetryWindow) take() *telemetryFlight {
+	return w.takeThrough(w.sequence)
+}
+
+// Freeze the eligible FIFO prefix by identity. A pending count would also
+// admit newer arrivals if old samples expired or were evicted during an ACK.
+func (w *telemetryWindow) takeThrough(through [3]uint64) *telemetryFlight {
 	if w.inflight != nil {
 		return nil
 	}
@@ -274,7 +287,7 @@ func (w *telemetryWindow) take() *telemetryFlight {
 	var counts [3]int
 	for w.pending.len() > 0 {
 		s := w.pending.at(0)
-		if f.bytes+len(s.raw)+1 > telemetryBatchBytes-telemetryWindowReserve || counts[s.kind] == [3]int{300, 8, 2}[s.kind] {
+		if s.sequence > through[s.kind] || f.bytes+len(s.raw)+1 > telemetrySampleBytes || counts[s.kind] == [3]int{300, 8, 2}[s.kind] {
 			break
 		}
 		f.add(w.pending.pop())
@@ -288,7 +301,7 @@ func (w *telemetryWindow) take() *telemetryFlight {
 		// Only attach a cached group when none of that group's unsent observations
 		// remain. Otherwise a higher watermark would make subsequent replay disappear.
 		for kind, s := range w.latest {
-			if s != nil && counts[kind] == 0 && w.pending.counts[kind] == 0 && f.bytes+len(s.raw)+1 <= telemetryBatchBytes-telemetryWindowReserve {
+			if s != nil && counts[kind] == 0 && w.pending.counts[kind] == 0 && f.bytes+len(s.raw)+1 <= telemetrySampleBytes {
 				f.add(*s)
 				s.sent = true
 			}
@@ -310,6 +323,12 @@ func (w *telemetryWindow) complete(f *telemetryFlight, success bool) bool {
 	ack := f.acknowledged
 	if success {
 		ack = len(f.samples)
+		w.acknowledgedBatches++
+		w.acknowledgedBytes += uint64(f.bytes)
+	} else {
+		for _, sample := range f.samples[:ack] {
+			w.acknowledgedBytes += uint64(len(sample.raw) + 1)
+		}
 	}
 	w.acknowledged += uint64(ack)
 	if f.historical() {

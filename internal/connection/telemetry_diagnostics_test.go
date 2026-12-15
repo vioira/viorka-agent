@@ -79,3 +79,23 @@ func TestTelemetryOperationalLogBoundAndRedaction(t *testing.T) {
 		t.Fatal("recovery not visible")
 	}
 }
+
+func TestTelemetryCapacityWarning(t *testing.T) {
+	cfg := v1.DefaultTelemetrySettings()
+	cfg.CollectionSeconds, cfg.HttpReportSeconds = 1, 180
+	s, at := scheduleFixture(t, cfg)
+	s.window.maxBytes = 256 << 10
+	s.window.latest[0] = &telemetrySample{raw: make([]byte, 2047)}
+	var output bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	var d telemetryLogState
+	d.record(t.Context(), logger, s, at)
+	d.record(t.Context(), logger, s, at.Add(time.Minute))
+	var record map[string]any
+	if err := json.Unmarshal(output.Bytes(), &record); err != nil {
+		t.Fatal("expected exactly one warning for persistent pressure", err)
+	}
+	if record["estimated_report_bytes"] != float64(180*2048) || record["report_budget_bytes"] != float64(256<<10) {
+		t.Fatal("invalid capacity estimate", record)
+	}
+}

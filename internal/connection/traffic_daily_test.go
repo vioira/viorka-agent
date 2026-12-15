@@ -103,3 +103,54 @@ func TestWebSocketSendsLatestDailyWithoutPersistence(t *testing.T) {
 		t.Fatalf("latest WSS daily traffic: received=%v err=%v", received, err)
 	}
 }
+
+func TestTelemetryRoundPinsDeliveryAndSendsDailyOnce(t *testing.T) {
+	s, at := fullRoundFixture(t, 9)
+	b := windowFixture(t)
+	ledger, err := state.NewTrafficLedger("https://panel.test", b.NodeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		_, err := ledger.Observe(at.Add(time.Duration(i)*time.Second), b.RunID, strings.Repeat("a", 64),
+			[]state.TrafficInterface{{Name: "eth0", Ifindex: 1, RX: uint64(i)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	client := &Client{dailyLedger: ledger}
+	client.dailyTrafficSupported.Store(true)
+	var firstID string
+	ports, frames := 0, 0
+	transmit := client.telemetryTransport(b.NodeID, b.RunID, func() telemetryFrameDelivery {
+		ports++
+		return func(_ context.Context, raw []byte, id string, count uint64, daily []*v1.TelemetryDailyTraffic) error {
+			env, err := v1.Parse(raw, b.NodeID)
+			if err != nil {
+				return err
+			}
+			batch, err := v1.DecodeTelemetryBatch(env.Payload, b.NodeID, at.Add(time.Second), 60, false)
+			if err != nil {
+				return err
+			}
+			if env.MessageID != id || batch.BatchID != id || id == firstID || uint64(len(batch.Full)) != count {
+				t.Fatal("invalid frame identity or count")
+			}
+			if len(daily) != 1-frames || len(batch.DailyTraffic) != len(daily) {
+				t.Fatal("daily records must accompany only the first batch")
+			}
+			firstID = id
+			frames++
+			return nil
+		}
+	})
+	for send := s.take(at); send != nil; send = s.take(at) {
+		if err := transmit(t.Context(), telemetryTransmission{send: send}); err != nil {
+			t.Fatal(err)
+		}
+		s.finish(send, at, "")
+	}
+	if ports != 1 || frames != 2 || s.window.acknowledged != 9 {
+		t.Fatalf("ports=%d frames=%d acknowledged=%d", ports, frames, s.window.acknowledged)
+	}
+}

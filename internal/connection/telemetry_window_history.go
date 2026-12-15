@@ -230,7 +230,7 @@ func (h *telemetryHistoryCache) take(now time.Time) *telemetryFlight {
 			delete(h.buckets, start)
 			continue
 		}
-		if f.bytes+len(raw)+1 > telemetryBatchBytes-telemetryWindowReserve {
+		if f.bytes+len(raw)+1 > telemetrySampleBytes {
 			break
 		}
 		h.lastFinalized = max(h.lastFinalized, start)

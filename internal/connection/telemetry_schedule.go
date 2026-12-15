@@ -8,9 +8,57 @@ import (
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
+const (
+	telemetryRoundTimeout    = 15 * time.Second
+	telemetryFramesPerMinute = 90 // reserve 30 management messages for control
+	// At the shortest R, leave room for two history batches and up to
+	// 30 independently paced meter pages in the same minute.
+	telemetryMaxRoundBatches = (telemetryFramesPerMinute-30)/2 - 1
+)
+
+// When bytes force a split, each adjacent pair of batches exceeds one
+// batch's capacity. Allow two batches per full payload plus one tail, with
+// a floor for count-limited groups and a hard cap for control responsiveness.
+func telemetryRoundLimit(queuedBytes int) int {
+	return min(telemetryMaxRoundBatches, max(8, 2*(queuedBytes/telemetrySampleBytes)+1))
+}
+
+// One ordinary reporting deadline can drain several small flights, but only
+// one is detached from the queue at a time. History has one final, separate slot.
+type telemetryRound struct {
+	through           [3]uint64
+	started           time.Time
+	rawBatches, limit int
+	delivery          telemetryFrameDelivery // only accessed by the sending worker
+}
+
+func (r *telemetryRound) rawPending(w *telemetryWindow) bool {
+	if w.pending.len() == 0 {
+		return false
+	}
+	head := w.pending.at(0)
+	return head.sequence <= r.through[head.kind]
+}
+
+func (r *telemetryRound) canContinue(w *telemetryWindow, now time.Time) bool {
+	return now.Before(r.started.Add(telemetryRoundTimeout)) &&
+		(r.rawBatches < r.limit && r.rawPending(w) || w.historyReady(r.started))
+}
+
+func (r *telemetryRound) take(w *telemetryWindow) *telemetryFlight {
+	if r.rawBatches < r.limit {
+		if f := w.takeThrough(r.through); f != nil {
+			r.rawBatches++
+			return f
+		}
+	}
+	return w.takeHistory(r.started)
+}
+
 type telemetrySend struct {
 	attempt telemetryAttempt
 	flight  *telemetryFlight
+	round   *telemetryRound
 }
 
 // telemetrySchedule is the single owner of cadence, pending samples, leases,
@@ -26,6 +74,10 @@ type telemetrySchedule struct {
 	features                           func() telemetryFeatures
 	setPeerDiagnostics                 func(bool)
 	active                             *telemetrySend
+	round                              *telemetryRound
+	limitedRounds                      uint64
+	frameSlots                         [telemetryFramesPerMinute]time.Time
+	nextSlot                           int
 	ip, save                           time.Time
 	meterNext                          time.Time
 	fullPending                        bool
@@ -65,6 +117,7 @@ func (s *telemetrySchedule) mode(now time.Time) {
 		s.baseWanted = true
 	}
 	if !was && realtime {
+		s.round = nil
 		s.baseWanted = false
 		s.liveWanted = false
 	}
@@ -170,45 +223,66 @@ func (s *telemetrySchedule) collected(result telemetryWorkResult) error {
 // operation scheduled on this W deadline, so it can send the new observation.
 // Ordinary uploads never wait for a slow full/IP worker or force fast collection.
 func (s *telemetrySchedule) take(now time.Time) *telemetrySend {
-	if s.active != nil || !s.lease.connected {
+	if s.active != nil || !s.lease.connected || s.lease.pending {
 		return nil
 	}
 	base := !s.cadence.realtime
-	normal := base && (s.baseWanted || s.resumeBase) && !s.lease.pending || !base && s.liveWanted && !s.workers.busy[0]
-	meter := !s.lease.pending && s.window.pending.meterPages != 0
-	if !normal && !meter {
+	normal := base && (s.baseWanted || s.resumeBase) || !base && s.liveWanted && !s.workers.busy[0]
+	meter := s.window.pending.meterPages != 0
+	if (!normal && !meter && s.round == nil) || now.Before(s.frameSlots[s.nextSlot]) {
 		return nil
 	}
 	s.window.expire(now)
 	if s.features != nil {
 		s.window.discardUnsupported(s.features())
 	}
+	if s.round != nil && (!base || !s.round.canContinue(&s.window, now)) {
+		s.round = nil
+	}
 	if s.window.pending.len() == 0 && (!s.window.restoreLatest || s.window.latest == [3]*telemetrySample{}) && !s.window.historyReady(now) {
 		return nil
 	}
 	var attempt telemetryAttempt
 	var ok bool
-	if normal {
+	continuing := s.round != nil
+	if continuing {
+		attempt, ok = s.retry.continueBase(now)
+	} else if normal {
 		attempt, ok = s.retry.begin(now, base)
 	}
-	if !ok && meter && s.window.pending.meterPages != 0 {
+	if !ok && !continuing && s.window.pending.meterPages != 0 {
 		attempt, ok = s.retry.beginMeter(now)
 	}
 	if !ok {
 		return nil
 	}
 	var flight *telemetryFlight
-	if attempt.meterWSS {
+	switch {
+	case attempt.meterWSS:
 		flight = s.window.take()
-	} else {
+	case !base:
+		// Realtime keeps its independent W cadence and history fairness.
 		flight = s.window.takeWithHistory(now)
+	default:
+		if s.round == nil {
+			s.round = &telemetryRound{
+				through: s.window.sequence, started: now,
+				limit: telemetryRoundLimit(s.window.pending.bytes),
+			}
+		}
+		flight = s.round.take(&s.window)
 	}
 	if flight == nil {
+		s.round = nil
 		s.retry.active = nil
 		return nil
 	}
-	s.active = &telemetrySend{attempt, flight}
-	if attempt.meterWSS {
+	// Each window fits one frame including its reserved metadata. Share the
+	// rolling budget across ordinary, realtime, history and metering traffic.
+	s.frameSlots[s.nextSlot] = now.Add(time.Minute)
+	s.nextSlot = (s.nextSlot + 1) % len(s.frameSlots)
+	s.active = &telemetrySend{attempt: attempt, flight: flight, round: s.round}
+	if attempt.meterWSS || continuing {
 		return s.active
 	}
 	if base {
@@ -223,10 +297,16 @@ func (s *telemetrySchedule) finish(send *telemetrySend, now time.Time, code stri
 	if send == nil || send != s.active {
 		return nil
 	}
+	history := send.flight.historical()
 	s.window.complete(send.flight, code == "")
 	s.window.expire(now)
 	s.active = nil
 	owned := s.retry.finish(send.attempt, now, code)
+	if !owned || code != "" || history || s.lease.pending {
+		s.round = nil
+	} else if s.round != nil && s.round.rawBatches == s.round.limit && s.round.rawPending(&s.window) {
+		s.limitedRounds++
+	}
 	if owned && code != "" && !send.attempt.baseWSS && !send.attempt.meterWSS {
 		// A new demand revision is needed after failed realtime. Duplicate enable
 		// cannot resurrect the invalidated lease. The unconfirmed suffix stays queued.
@@ -249,6 +329,7 @@ func (s *telemetrySchedule) finish(send *telemetrySend, now time.Time, code stri
 // Disconnect revokes the realtime lease and pauses transmission. Collection
 // and bounded buffering continue until the next authenticated connection.
 func (s *telemetrySchedule) disconnect(now time.Time) {
+	s.round = nil
 	s.lease.disconnect()
 	s.mode(now)
 }
@@ -260,6 +341,7 @@ func (s *telemetrySchedule) settings(next v1.TelemetrySettings, now time.Time) e
 		return err
 	}
 	if next.HttpReportSeconds != old.HttpReportSeconds && !s.cadence.realtime && !s.resumeBase {
+		s.round = nil
 		s.baseWanted = false
 	}
 	if next.WssReportSeconds != old.WssReportSeconds && s.cadence.realtime {
@@ -293,6 +375,9 @@ func (s *telemetrySchedule) nextWake(now time.Time) time.Time {
 		add(s.lease.expires)
 	}
 	if s.active == nil && !s.retry.blocked && !s.retry.unsupported && !s.lease.pending && s.lease.connected {
+		if at := s.frameSlots[s.nextSlot]; at.After(now) && (s.round != nil || s.liveWanted || s.baseWanted || s.resumeBase || s.window.pending.meterPages != 0) {
+			add(at)
+		}
 		if s.window.pending.meterPages != 0 {
 			if at := s.retry.earliestMeter(); at.After(now) {
 				add(at)
@@ -327,6 +412,7 @@ func (s *telemetrySchedule) reconnected(generation uint64, serverGeneration stri
 	}
 	s.retry.negotiated(generation)
 	if reconnected {
+		s.round = nil
 		s.retry.reconnect()
 	}
 	s.mode(now)

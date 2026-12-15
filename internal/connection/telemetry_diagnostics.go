@@ -11,12 +11,14 @@ import (
 // Owned by the scheduler. No credentials, identifiers, raw sample content or
 // arbitrary error strings are copied into operational logs.
 type telemetryLogState struct {
-	next           time.Time
-	collected      [5]time.Time
-	failed         [5]bool
-	send, accepted time.Time
-	sendFailed     bool
-	lastError      string
+	next            time.Time
+	collected       [5]time.Time
+	failed          [5]bool
+	send, accepted  time.Time
+	sendFailed      bool
+	capacityWarning bool
+	limitedRounds   uint64
+	lastError       string
 }
 
 func (d *telemetryLogState) collection(result telemetryWorkResult, err error, now time.Time) {
@@ -31,6 +33,22 @@ func (d *telemetryLogState) collection(result telemetryWorkResult, err error, no
 		failed = failed || (sample != nil && len(sample.Errors) > 0)
 	}
 	d.failed[result.kind] = failed
+}
+
+// Estimate one ordinary interval from the latest encoded host observations.
+// Cold-start, IP, metering and retry traffic may need additional headroom.
+func (s *telemetrySchedule) ordinarySize() (estimated, budget int) {
+	limit, _ := s.window.limits()
+	budget = min(limit, telemetryMaxRoundBatches*telemetrySampleBytes)
+	cfg := s.cadence.settings
+	if fast := s.window.latest[0]; fast != nil {
+		points := (cfg.HttpReportSeconds + cfg.CollectionSeconds - 1) / cfg.CollectionSeconds
+		estimated = int(points) * (len(fast.raw) + 1)
+	}
+	if full := s.window.latest[1]; full != nil {
+		estimated += len(full.raw) + 1
+	}
+	return estimated, budget
 }
 
 func (d *telemetryLogState) record(ctx context.Context, logger *slog.Logger, s *telemetrySchedule, now time.Time) {
@@ -68,7 +86,19 @@ func (d *telemetryLogState) record(ctx context.Context, logger *slog.Logger, s *
 		oldest = max(oldest, now.Sub(s.window.pending.at(i).at).Seconds())
 	}
 	cfg := s.cadence.settings
+	estimated, budget := s.ordinarySize()
+	overBudget := s.limitedRounds != d.limitedRounds || (!s.cadence.realtime && estimated > budget)
+	if overBudget && !d.capacityWarning {
+		logger.WarnContext(ctx, "普通上报容量不足，请检查上报间隔与采集间隔",
+			"estimated_report_bytes", estimated, "report_budget_bytes", budget, "batch_limited_rounds", s.limitedRounds)
+	}
+	d.limitedRounds = s.limitedRounds
+	d.capacityWarning = overBudget
 	logger.LogAttrs(ctx, slog.LevelInfo, "Telemetry status",
+		slog.Uint64("batch_limited_rounds", s.limitedRounds),
+		slog.Int("estimated_report_bytes", estimated), slog.Int("report_budget_bytes", budget),
+		slog.Float64("frame_wait_seconds", remaining(s.frameSlots[s.nextSlot])),
+		slog.Uint64("acknowledged_batches", s.window.acknowledgedBatches), slog.Uint64("acknowledged_sample_bytes", s.window.acknowledgedBytes),
 		slog.String("mode", mode), slog.Uint64("collection_seconds", cfg.CollectionSeconds),
 		slog.Uint64("http_report_seconds", cfg.HttpReportSeconds), slog.Uint64("wss_report_seconds", cfg.WssReportSeconds),
 		slog.Bool("demand_enabled", s.lease.current.Enabled), slog.Bool("management_connected", s.lease.connected),

@@ -62,30 +62,34 @@ func (r *telemetryRetry) earliestMeter() time.Time {
 	return latestTime(r.lastMeter.Add(2*time.Second), r.baseCooldown, r.earliest(false))
 }
 func (r *telemetryRetry) begin(now time.Time, base bool) (telemetryAttempt, bool) {
-	return r.beginAttempt(now, base, false)
+	attempt, ok := r.beginAttempt(now, r.earliest(base), base, false)
+	if ok && base {
+		r.lastBase = now
+	}
+	return attempt, ok
+}
+
+// R spaces ordinary rounds. A continuation after an ACK still observes
+// server throttles, but neither waits for nor shifts the next R deadline.
+func (r *telemetryRetry) continueBase(now time.Time) (telemetryAttempt, bool) {
+	return r.beginAttempt(now, latestTime(r.baseCooldown, r.refusedUntil), true, false)
 }
 
 func (r *telemetryRetry) beginMeter(now time.Time) (telemetryAttempt, bool) {
-	return r.beginAttempt(now, false, true)
+	attempt, ok := r.beginAttempt(now, r.earliestMeter(), false, true)
+	if ok {
+		r.lastMeter = now
+	}
+	return attempt, ok
 }
 
-func (r *telemetryRetry) beginAttempt(now time.Time, base, meterWSS bool) (telemetryAttempt, bool) {
-	earliest := r.earliest(base)
-	if meterWSS {
-		earliest = r.earliestMeter()
-	}
+func (r *telemetryRetry) beginAttempt(now, earliest time.Time, base, meterWSS bool) (telemetryAttempt, bool) {
 	if now.IsZero() || r.blocked || r.unsupported || r.active != nil || (!base && !meterWSS && r.degraded) || now.Before(earliest) {
 		return telemetryAttempt{}, false
 	}
 	r.serial++
 	attempt := telemetryAttempt{ID: r.serial, Generation: r.generation, Started: now, baseWSS: base, meterWSS: meterWSS}
 	r.active = &attempt
-	if base {
-		r.lastBase = now
-	}
-	if meterWSS {
-		r.lastMeter = now
-	}
 	return attempt, true
 }
 

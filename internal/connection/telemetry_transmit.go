@@ -62,9 +62,16 @@ type telemetryFrameDelivery func(context.Context, []byte, string, uint64, []*v1.
 func (c *Client) telemetryTransport(node, run string, delivery func() telemetryFrameDelivery) telemetryTransmit {
 	return func(ctx context.Context, request telemetryTransmission) error {
 		flight := request.send.flight
+		round := request.send.round
 		var deliver telemetryFrameDelivery
-		if delivery != nil {
+		if round != nil && round.delivery != nil {
+			// Never move an acknowledged round's tail onto a new WSS port.
+			deliver = round.delivery
+		} else if delivery != nil {
 			deliver = delivery()
+			if round != nil {
+				round.delivery = deliver
+			}
 		}
 		if deliver == nil {
 			return &telemetryUploadError{Code: "network_error"}
@@ -77,7 +84,7 @@ func (c *Client) telemetryTransport(node, run string, delivery func() telemetryF
 				return &telemetryUploadError{Code: "network_error"}
 			}
 		}
-		if !flight.historical() && c.dailyTrafficSupported.Load() && c.dailyLedger != nil {
+		if !flight.historical() && (round == nil || round.rawBatches == 1) && c.dailyTrafficSupported.Load() && c.dailyLedger != nil {
 			pending := c.dailyLedger.PendingDaily
 			if c.dailyReconcileSupported.Load() {
 				pending = c.dailyLedger.PendingDailyReport
