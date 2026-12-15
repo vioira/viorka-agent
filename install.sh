@@ -16,7 +16,7 @@ main() {
         fi
         if [ -t 2 ]; then red_err=$(printf '\033[31m'); reset_err=$(printf '\033[0m'); fi
     fi
-    step=0 total=0 stage= openrc_backup= uninstall_staging=
+    step=0 total=0 stage= service_backup= service_touched=0 uninstall_staging=
     heading() { printf '\n%s==> %s%s\n\n' "$bold" "$1" "$reset"; }
     begin_step() {
         step=$((step + 1))
@@ -399,49 +399,60 @@ RC
             "$1" config-check --config "$2" || fail '配置校验失败，请根据上方诊断检查配置后重试。' "$?"
         fi
     }
-    backup_openrc_template() {
-        if [ "${existing_update_service:-0}" = 1 ]; then
-            render_update_service previous | cmp -s - "$service_file" || fail 'OpenRC 服务模板在安装期间发生变化。'
+    backup_service() {
+        template=current
+        if [ "$migrate_logging_service" = 1 ]; then template=previous; fi
+        service_backup=$(mktemp -d ./.service-rollback-XXXXXX) || fail '无法备份 Agent 服务。'
+        [ ! -L "$service_file" ] && cp -p "$service_file" "$service_backup/unit" || fail '无法备份 Agent 服务模板。'
+        if [ "$existing_update_service" = 1 ]; then
+            render_update_service "$template" | cmp -s - "$service_backup/unit" || fail 'Agent 服务模板在安装期间发生变化。'
         else
-            render_service previous | cmp -s - "$service_file" || fail 'OpenRC 服务模板在安装期间发生变化。'
+            render_service "$template" | cmp -s - "$service_backup/unit" || fail 'Agent 服务模板在安装期间发生变化。'
         fi
-        backup=$(mktemp -d ./.openrc-rollback-XXXXXX) || fail '无法备份 OpenRC 服务模板。'
-        if ! cp -p "$service_file" "$backup/unit"; then
-            rm -rf "$backup"
-            fail '无法备份 OpenRC 服务模板。'
-        fi
+        # The supervisor may be older than the main binary after a Panel update.
+        # Both files are replaced by rename, so links keep their original contents.
         for artifact in viorka-agent-supervisor .agent-service-sha256; do
             if [ -e "$artifact" ] || [ -L "$artifact" ]; then
-                if [ ! -f "$artifact" ] || [ -L "$artifact" ] || ! cp -p "$artifact" "$backup/$artifact"; then
-                    rm -rf "$backup"
-                    fail '无法安全备份 OpenRC 更新监管文件。'
+                [ -f "$artifact" ] && [ ! -L "$artifact" ] && [ "$(stat -c %u "$artifact")" = 0 ] ||
+                    fail '更新监管文件类型或归属不安全。'
+                mode=$(stat -c %a "$artifact")
+                case "$mode" in *[2367][0-7]|*[0-7][2367]) fail '更新监管文件权限不安全。' ;; esac
+                if ! ln "$artifact" "$service_backup/$artifact" 2>/dev/null; then
+                    artifact_size=$(wc -c < "$artifact")
+                    check_space "$((required + (artifact_size + 1023) / 1024))"
+                    cp -p "$artifact" "$service_backup/$artifact" || fail '无法备份更新监管文件。'
                 fi
             fi
         done
-        openrc_backup=$backup
     }
-    finish_openrc_template() {
-        [ -n "${openrc_backup:-}" ] || return 0
-        if [ "$1" -ne 0 ]; then
-            tmp_service=$(mktemp "$service_file.XXXXXX") || return 1
-            if ! cp -p "$openrc_backup/unit" "$tmp_service" || ! mv -f "$tmp_service" "$service_file"; then
-                rm -f "$tmp_service"
-                return 1
-            fi
+    finish_service() {
+        [ -n "$service_backup" ] || return 0
+        if [ "$1" -ne 0 ] && [ "$service_touched" = 1 ]; then
+            [ -f "$service_file" ] && [ ! -L "$service_file" ] || return 1
             for artifact in viorka-agent-supervisor .agent-service-sha256; do
-                if [ -f "$openrc_backup/$artifact" ]; then
-                    mv -f "$openrc_backup/$artifact" "$artifact" || return 1
+                [ ! -L "$artifact" ] && [ ! -d "$artifact" ] || return 1
+                if [ -f "$service_backup/$artifact" ]; then
+                    [ "$service_backup/$artifact" -ef "$artifact" ] || mv -f "$service_backup/$artifact" "$artifact" || return 1
                 else
                     rm -f "$artifact" || return 1
                 fi
             done
+            if ! cmp -s "$service_backup/unit" "$service_file"; then
+                render_install_service | cmp -s - "$service_file" || return 1
+                tmp_service=$(mktemp "$service_file.XXXXXX") || return 1
+                if ! cp -p "$service_backup/unit" "$tmp_service" || ! mv -f "$tmp_service" "$service_file"; then
+                    rm -f "$tmp_service"
+                    return 1
+                fi
+                if [ "$service_manager" = systemd ]; then timeout 30 systemctl daemon-reload || return 1; fi
+            fi
         fi
-        rm -rf "$openrc_backup"
+        rm -rf "$service_backup"
     }
     release_lock() {
         code=$?
         if [ "$code" -ne 0 ]; then failed_step; fi
-        finish_openrc_template "$code" || printf '回滚未完成：请检查 %s 中的 OpenRC 服务备份。\n' "$openrc_backup" >&2
+        finish_service "$code" || printf '回滚未完成：请检查 %s 中的 Agent 服务备份。\n' "$service_backup" >&2
         if [ -n "${uninstall_staging:-}" ]; then rm -rf "$uninstall_staging"; fi
         rmdir .install-lock
         exit "$code"
@@ -742,18 +753,22 @@ run
         download_limit=134217728
         if [ "$available" -lt 132096 ]; then download_limit=$(((available - 1024) * 1024)); fi
     }
-    check_activation_space() {
+    prepare_activation() {
         update_service=0
+        required=1024
         case "$service_manager:$arch" in
             systemd:amd64|systemd:arm64|openrc:amd64|openrc:arm64)
                 if [ "$(bounded 10 "$1" update-supervisor --supported 2>/dev/null || :)" = agent.update.v1 ]; then
                     update_service=1
                     supervisor_size=$(wc -c < "$1")
-                    check_space "$((1024 + (supervisor_size + 1023) / 1024))"
-                    return
+                    required=$((1024 + (supervisor_size + 1023) / 1024))
                 fi ;;
         esac
-        check_space 1024
+        if [ "${existing_service:-0}" = 1 ] && { [ "$update_service" = 1 ] ||
+            [ "$existing_update_service" = 1 ] || [ "$migrate_logging_service" = 1 ]; }; then
+            backup_service
+        fi
+        check_space "$required"
     }
     fetch_agent_asset() {
         asset="viorka-agent-${native_os:-linux}-$arch"
@@ -1195,7 +1210,13 @@ run
             end_step
             return
         fi
-        if [ "${migrate_logging_service:-0}" = 1 ]; then backup_openrc_template; fi
+        if [ -n "$service_backup" ]; then
+            if [ -L "$service_file" ] || ! cmp -s "$service_backup/unit" "$service_file"; then
+                recover_service=0
+                fail 'Agent 服务模板在安装期间发生变化。'
+            fi
+            service_touched=1
+        fi
         if [ "$update_service" = 1 ]; then
             helper_tmp=$(mktemp ./supervisor-XXXXXX)
             cp ./viorka-agent "$helper_tmp" && chmod 700 "$helper_tmp" && mv -f "$helper_tmp" ./viorka-agent-supervisor || fail '写入更新监管程序失败。'
@@ -1394,7 +1415,7 @@ run
         heading 执行步骤
         begin_step "校验 Agent 配置"
         check_install_config ./viorka-agent agent.json
-        check_activation_space ./viorka-agent
+        prepare_activation ./viorka-agent
         end_step
         install_service
         heading "后台服务配置完成"
@@ -1507,18 +1528,19 @@ run
         if [ -n "$tty_state" ]; then stty "$tty_state" <&3 || :; fi
         unset enrollment_token
         if [ "$swapped" -eq 1 ] && [ "$committed" -eq 0 ] && [ -f viorka-agent.previous ]; then
-            if mv -f viorka-agent.previous viorka-agent; then
+            if mv -f viorka-agent.previous viorka-agent &&
+                { [ -z "$current_version" ] || [ "$(read_agent_version ./viorka-agent 2>/dev/null)" = "$current_version" ]; }; then
                 printf '回滚：已恢复旧 Agent 二进制%s。\n' "${current_version:+（${current_display%% *}）}" >&2
             else
                 recover_service=0
-                printf '%s回滚未完成：旧 Agent 二进制恢复失败，请检查 viorka-agent.previous 和目录权限。%s\n' "$red_err" "$reset_err" >&2
+                printf '%s回滚未完成：旧 Agent 二进制恢复或版本核对失败，请检查安装目录。%s\n' "$red_err" "$reset_err" >&2
             fi
         fi
         template_status=$code
         if [ "$committed" -eq 1 ]; then template_status=0; fi
-        if ! finish_openrc_template "$template_status"; then
+        if ! finish_service "$template_status"; then
             recover_service=0
-            printf '回滚未完成：请检查 %s 中的 OpenRC 服务备份。\n' "$openrc_backup" >&2
+            printf '回滚未完成：请检查 %s 中的 Agent 服务备份。\n' "$service_backup" >&2
         fi
         if [ "$recover_service" -eq 1 ] && [ "$committed" -eq 0 ] && [ -z "$retired" ]; then
             if restart_service >&2; then
@@ -1706,7 +1728,7 @@ run
             cp viorka-agent "$staging/previous" || fail '无法备份现有 Agent，请检查可用空间。'
         fi
     fi
-    check_activation_space "$candidate"
+    prepare_activation "$candidate"
     end_step
     if [ "$reinstall" -eq 1 ]; then
         begin_step "隔离并备份旧节点配置和状态"

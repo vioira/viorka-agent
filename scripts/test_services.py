@@ -174,16 +174,20 @@ fi
                         self.assertEqual(service.read_text(), obsolete)
                         self.assertEqual(calls.read_bytes(), prior_calls)
                     service.write_text(current)
+                supervisor = install / 'viorka-agent-supervisor'
+                digest = install / '.agent-service-sha256'
                 if signed:
-                    supervisor = install / 'viorka-agent-supervisor'
                     self.assertEqual(supervisor.read_bytes(), agent.read_bytes())
                     self.assertEqual(supervisor.stat().st_mode & 0o777, 0o700)
-                    self.assertEqual((install / '.agent-service-sha256').read_text().strip(),
+                    self.assertEqual(digest.read_text().strip(),
                                      hashlib.sha256(service.read_bytes()).hexdigest())
                     self.assertIn('update-supervisor', service.read_text())
                     self.assertIn(str(supervisor), service.read_text())
                     self.assertNotIn(' config-check --config ', service.read_text())
-                    return
+                    # A previous Panel update can leave the supervisor on an older build.
+                    supervisor.write_bytes(agent.read_bytes() + b'# prior supervisor\n')
+                    if manager == 'openrc':
+                        executable('ln', 'exit 1\n')  # Exercise copy fallback on filesystems without links.
                 if manager == 'openrc':
                     subprocess.run(['sh', '-n', str(service)], check=True)
                 else:
@@ -195,6 +199,8 @@ import hashlib, os, pathlib, sys
 args=sys.argv[1:]
 if os.environ['FAILURE']=='download': sys.exit(22)
 data=b'#!/bin/sh\\n# new release\\nif [ "$1 $2" = "version --openrc-syslog" ]; then echo openrc.syslog.v1; exit 0; fi\\n[ "$1" != version ] || echo "viorka-agent 0.1.0 (linux/amd64)"\\nexit 0\\n'
+if os.environ['SIGNED']=='1':
+    data=data.replace(b'\\nexit 0', b'\\n[ "$1 $2" != "update-supervisor --supported" ] || echo agent.update.v1\\nexit 0')
 if args[-1].endswith('.sha256'): data=(hashlib.sha256(data).hexdigest()+'\\n').encode()
 pathlib.Path(args[args.index('--output')+1]).write_bytes(data)
 ''')
@@ -202,14 +208,21 @@ pathlib.Path(args[args.index('--output')+1]).write_bytes(data)
                 initial_service = service.read_bytes()
                 initial_config = (install / 'agent.json').read_bytes()
                 command = ['sh', str(local), 'install', '--version=v0.1.0']
-                for upgrade_failure in ('download', 'upgrade', 'rollback', '', 'rollback', ''):
+                attempts = [(failure, signed) for failure in ('download', 'upgrade', 'rollback', '', 'rollback', '')]
+                if log_mode == 'missing':
+                    attempts.insert(2, ('upgrade', not signed))  # Switch the service entry point.
+                artifacts = (supervisor, digest)
+                for upgrade_failure, candidate_signed in attempts:
+                    Path(env['MARKER']).unlink(missing_ok=True)
+                    before = {p: (p.read_bytes(), p.stat().st_mode) for p in artifacts if p.exists()}
                     old_binary = agent.read_bytes()
                     current_version = '0.1.0' if b'new release' in old_binary else '0.0.9'
                     same_version = current_version == '0.1.0'
                     if same_version:
                         previous_binary = (install / 'viorka-agent.previous').read_bytes()
                     prior_calls = calls.read_text()
-                    result = subprocess.run(command, env=dict(env, FAILURE=upgrade_failure), capture_output=True, timeout=15)
+                    result = subprocess.run(command, env=dict(env, FAILURE=upgrade_failure, SIGNED=str(int(candidate_signed))),
+                                            capture_output=True, timeout=15)
                     self.assertEqual(result.returncode == 0, not upgrade_failure, result.stderr.decode())
                     self.assertIn(f'当前版本（磁盘）  v{current_version} (linux/amd64)'.encode(), result.stdout)
                     self.assertIn('目标版本          v0.1.0 (linux/amd64)'.encode(), result.stdout)
@@ -219,6 +232,7 @@ pathlib.Path(args[args.index('--output')+1]).write_bytes(data)
                     self.assertEqual((install / 'agent.json').read_bytes(), initial_config)
                     self.assertEqual((install / 'state/identity.json').read_text(), identity)
                     self.assertFalse(list(install.glob('.install-*')))
+                    self.assertFalse(list(install.glob('.service-rollback-*')))
                     if same_version:
                         self.assertIn('跳过下载'.encode(), result.stdout)
                         self.assertEqual((install / 'viorka-agent.previous').read_bytes(), previous_binary)
@@ -227,16 +241,26 @@ pathlib.Path(args[args.index('--output')+1]).write_bytes(data)
                         self.assertIn('失败'.encode(), result.stderr)
                         self.assertNotIn(b'\x1b', result.stderr)
                         self.assertEqual(agent.read_bytes(), old_binary)
+                        self.assertEqual({p: (p.read_bytes(), p.stat().st_mode) for p in artifacts if p.exists()}, before)
                         if upgrade_failure in ('upgrade', 'rollback'):
                             self.assertEqual('已恢复旧 Agent 二进制'.encode() in result.stderr, not same_version)
                             restart = 'restart viorka-agent.service' if manager == 'systemd' else 'viorka-agent restart'
                             self.assertEqual(calls.read_text().count(restart) - prior_calls.count(restart), 2)
+                            if upgrade_failure == 'upgrade':
+                                self.assertIn('已重新启动 Agent 服务，状态检查通过'.encode(), result.stderr)
+                            if signed != candidate_signed and manager == 'systemd':
+                                events = calls.read_text()[len(prior_calls):].splitlines()
+                                self.assertEqual([e for e in events if e in ('daemon-reload', restart)],
+                                                 ['daemon-reload', restart, 'daemon-reload', restart])
                             if upgrade_failure == 'rollback':
                                 self.assertIn('旧 Agent 服务恢复失败'.encode(), result.stderr)
                     self.assertNotIn('sing-box', calls.read_text())
                     self.assertNotIn('xray', calls.read_text())
                     if not upgrade_failure:
                         self.assertIn(b'new release', agent.read_bytes())
+                        if signed:
+                            self.assertEqual(supervisor.read_bytes(), agent.read_bytes())
+                            self.assertEqual(digest.read_text().strip(), hashlib.sha256(service.read_bytes()).hexdigest())
                         title = '已是目标版本 (v0.1.0)' if same_version else '更新完成 (v0.0.9 -> v0.1.0)'
                         self.assertIn(title.encode(), result.stdout)
                         self.assert_commands(result.stdout.replace(os.fsencode(root), b''), manager, log_mode, brief=True)
