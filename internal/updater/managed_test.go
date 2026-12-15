@@ -3,6 +3,7 @@
 package updater
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -10,6 +11,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -206,6 +208,95 @@ func TestProxyFailureReceipt(t *testing.T) {
 	d.UpdateDelivery = &v1.UpdateDelivery{}
 	if _, err = updateReply(dir, r.Node, "1.0.0", d); err == nil {
 		t.Fatal("changed proxy accepted on replay")
+	}
+}
+
+func TestDownloadFailureReceiptStatus(t *testing.T) {
+	dir := t.TempDir()
+	r := testReceipt()
+	for _, stage := range []string{"download_signature", "download_binary"} {
+		for _, code := range []int{0, 99, 100, 502, 599, 600, 999} {
+			client := &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: code, Body: http.NoBody}, nil
+			})}
+			err := download(t.Context(), client, "https://example.com/asset", 64, io.Discard)
+			if err == nil {
+				t.Fatalf("accepted response %d", code)
+			}
+			r.Diagnostic = downloadFailure(stage, err)
+			if err := r.save(dir, "update_failed"); err != nil {
+				t.Fatalf("%s %d: %v", stage, code, err)
+			}
+			got, err := readReceipt(dir)
+			d := got.Diagnostic
+			if err != nil || got.Phase != "update_failed" || d == nil || d.Stage != stage || !d.Valid() {
+				t.Fatalf("%s %d: %+v, %v", stage, code, got, err)
+			}
+			if code >= 100 && code <= 599 {
+				if d.Reason != "http" || d.HttpStatus == nil || *d.HttpStatus != uint64(code) {
+					t.Fatalf("lost HTTP %d: %+v", code, d)
+				}
+			} else if d.Reason != "network" || d.HttpStatus != nil {
+				t.Fatalf("invalid response %d: %+v", code, d)
+			}
+		}
+	}
+}
+
+func TestLegacyDownloadFailureReceipt(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, journalName)
+	r := testReceipt()
+	r.Attempt, r.Delivery, r.Phase = 1, &v1.UpdateDelivery{}, "update_failed"
+	code := uint64(600)
+	r.Diagnostic = &v1.UpdateDiagnostic{Stage: "download_binary", Reason: "http", HttpStatus: &code}
+	b, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	d := v1.TaskDispatch{TaskID: r.Task, Operation: v1.AgentUpdateOperation, AgentUpdate: &r.Target, UpdateDelivery: r.Delivery, Attempt: &r.Attempt, ResourceID: r.Node, ResourceKind: "node", DeadlineAt: r.Deadline, IdempotencyKey: "upgrade"}
+	got, err := updateReply(dir, r.Node, "1.0.0", d)
+	if err != nil || got.State != "failed" || got.ErrorCode != r.Phase || got.AgentUpdate == nil || *got.AgentUpdate != r.Target ||
+		got.UpdateDiagnostic == nil || got.UpdateDiagnostic.Reason != "network" || !got.UpdateDiagnostic.Valid() {
+		t.Fatal(got, err)
+	}
+	if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, b) {
+		t.Fatal("legacy receipt replaced", err)
+	}
+}
+
+func TestRejectInvalidUpdateReceipt(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, journalName)
+	code := uint64(600)
+	for _, phase := range []string{"pending", "trial", "restoring", "healthy", "update_failed", "unknown"} {
+		r := testReceipt()
+		r.Phase = phase
+		if phase != "unknown" {
+			r.Diagnostic = &v1.UpdateDiagnostic{Stage: "download_signature", Reason: "http", HttpStatus: &code}
+		}
+		if err := r.save(dir, phase); err == nil {
+			t.Fatalf("wrote invalid receipt in %s", phase)
+		}
+		if phase == "update_failed" {
+			r.Target.SHA256 = ""
+		}
+		b, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, b, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readReceipt(dir); err == nil {
+			t.Fatalf("accepted corrupt journal in %s", phase)
+		}
+		if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, b) {
+			t.Fatal("corrupt receipt replaced", err)
+		}
 	}
 }
 

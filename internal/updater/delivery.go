@@ -46,7 +46,7 @@ func downloadFailure(stage string, err error) *v1.UpdateDiagnostic {
 	var cert *tls.CertificateVerificationError
 	var disk *os.PathError
 	switch {
-	case errors.As(err, &httpErr):
+	case errors.As(err, &httpErr) && httpErr >= 100 && httpErr <= 599:
 		d.Reason = "http"
 		code := uint64(httpErr)
 		d.HttpStatus = &code

@@ -44,8 +44,26 @@ type receipt struct {
 	Phase      string               `json:"phase"`
 }
 
+func (r receipt) validate() error {
+	switch r.Phase {
+	case "pending", "trial", "restoring", "healthy", "update_failed", "update_rolled_back", "update_rollback_failed":
+	default:
+		return errors.New("invalid update phase")
+	}
+	// Receipts from before delivery support did not store an attempt.
+	if !r.Target.Valid() || r.Task == "" || len(r.Task) > 128 || r.Node == "" || r.Deadline.IsZero() ||
+		r.Delivery != nil && (r.Attempt == 0 || !v1.ValidUpdateProxy(r.Delivery.Proxy)) ||
+		r.Diagnostic != nil && !r.Diagnostic.Valid() {
+		return errors.New("invalid update journal")
+	}
+	return nil
+}
+
 func (r receipt) save(dir, phase string) error {
 	r.Phase = phase
+	if err := r.validate(); err != nil {
+		return err
+	}
 	return state.WriteFile(dir, journalName, r)
 }
 func readReceipt(dir string) (r receipt, err error) {
@@ -56,11 +74,17 @@ func readReceipt(dir string) (r receipt, err error) {
 	if err != nil {
 		return r, err
 	}
-	err = json.Unmarshal(b, &r)
-	if err == nil && (!r.Target.Valid() || r.Task == "" || r.Node == "" || r.Delivery != nil && !v1.ValidUpdateProxy(r.Delivery.Proxy) || r.Diagnostic != nil && !r.Diagnostic.Valid()) {
-		err = errors.New("invalid update journal")
+	if err := json.Unmarshal(b, &r); err != nil {
+		return r, err
 	}
-	return r, err
+	// Older supervisors recorded any three-digit response. Recover only
+	// this terminal download failure in memory and retain the original file.
+	if d := r.Diagnostic; r.Phase == "update_failed" && d != nil && d.Reason == "http" &&
+		(d.Stage == "download_signature" || d.Stage == "download_binary") &&
+		d.HttpStatus != nil && *d.HttpStatus <= 999 && !d.Valid() {
+		r.Diagnostic = downloadFailure(d.Stage, assetHTTPError(*d.HttpStatus))
+	}
+	return r, r.validate()
 }
 func publicKey() (ed25519.PublicKey, error) {
 	b, err := base64.StdEncoding.DecodeString(releasePublicKey)
