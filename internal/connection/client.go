@@ -478,7 +478,7 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		capabilities = append(capabilities, v1.TrafficCapability, v1.DailyTrafficCapability, v1.DailyTrafficReconcileCapability)
 	}
 	if c.telemetryEnabled {
-		capabilities = append(capabilities, v1.TelemetryCapability, v1.TelemetryActivationCapability, v1.TelemetryWebSocketCapability, v1.TelemetryHistoryCapability, v1.SlowUptimeCapability, v1.TCPProbeCapability, v1.TCPProbeSettingsCapability, v1.ExpandedTCPProbeCapability, v1.TCPProbeConcurrencyCapability, v1.ICMPProbeCapability)
+		capabilities = append(capabilities, v1.TelemetryCapability, v1.TelemetryActivationCapability, v1.TelemetryWebSocketCapability, v1.TelemetryHistoryCapability, v1.SlowUptimeCapability, v1.TCPProbeCapability, v1.TCPProbeSettingsCapability, v1.ExpandedTCPProbeCapability, v1.TCPProbeConcurrencyCapability, v1.TCPProbeStatusCapability, v1.ICMPProbeCapability)
 	}
 	if err = send(v1.Message("system.hello", id.NodeID, ID(), v1.Hello{AgentVersion: version.Version, ProtocolVersions: []string{v1.Version}, Capabilities: capabilities, OS: runtime.GOOS, Arch: platform.Arch()})); err != nil {
 		return err

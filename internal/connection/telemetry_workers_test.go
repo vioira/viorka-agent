@@ -356,3 +356,43 @@ func TestTCPWorkerIndependentCadenceAndShutdown(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestNegotiatedProbeStatus(t *testing.T) {
+	local := &config.TCPProbe{Targets: []string{"private.example:443"}, TimeoutMS: 1000}
+	for _, tc := range []struct {
+		cfg    config.Local
+		global bool
+		source string
+		count  uint64
+	}{
+		{config.Local{}, true, "global", 2},
+		{config.Local{ProbeOnly: true}, true, "global", 2},
+		{config.Local{Engine: "realm"}, true, "local", 0},
+		{config.Local{Engine: "xray", TCPProbe: local}, true, "local", 1},
+		{config.Local{Engine: "sing-box", TCPProbe: local}, false, "node", 2},
+	} {
+		p := &v1.TelemetryTCPProbeSettings{Targets: []string{"foo.example:80", "bar.example:80"}, UseGlobal: tc.global, Concurrency: 7, LowResourceConcurrency: 3}
+		s := telemetryClientSession{client: &Client{cfg: tc.cfg}}
+		for _, negotiated := range []bool{false, true} {
+			s.reportProbeStatus = negotiated
+			r := v1.TelemetrySettingsResult{State: "applied", Revision: 2, AppliedRevision: 2}
+			err := s.control(telemetryControl{settings: &r, probe: p}, func(e v1.Envelope) error {
+				var result v1.TelemetrySettingsResult
+				if v1.ValidateTelemetryJSON(e.Payload, "TelemetrySettingsResult", false) != nil || v1.DecodeTelemetry(e.Payload, &result, false) != nil || result.Validate() != nil || bytes.Contains(e.Payload, []byte("example")) {
+					t.Fatalf("invalid status: %s", e.Payload)
+				}
+				actual := result.ProbeStatus
+				if negotiated != (actual != nil) || actual != nil && (actual.Source != tc.source || actual.Count != tc.count) {
+					t.Fatalf("unexpected probe status: %s", e.Payload)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.cfg.LowResource() && tc.cfg.ProbeSettings(p).Concurrency != 3 {
+				t.Fatal("lost low-resource limit")
+			}
+		}
+	}
+}

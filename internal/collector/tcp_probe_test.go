@@ -116,6 +116,35 @@ func TestTCPProbeConnectionAndWindow(t *testing.T) {
 		t.Fatal("expired snapshot reported")
 	}
 }
+func TestTCPProbeSnapshotAtFullSampleTime(t *testing.T) {
+	p := probeForTest()
+	at := time.Now()
+	clock := at
+	p.now = func() time.Time { return clock }
+	p.dial = func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("refused")
+	}
+	first, err := p.Sample(t.Context(), at)
+	if err != nil || first == nil {
+		t.Fatal(first, err)
+	}
+	// The full sample was scheduled before the next round completed, but
+	// its worker only gets to read the snapshot just after publication.
+	fullAt := at.Add(TCPProbeInterval)
+	clock = fullAt.Add(time.Millisecond)
+	next, err := p.Sample(t.Context(), fullAt)
+	if err != nil || next == nil || !next.SampledAt.After(fullAt) {
+		t.Fatal(next, err)
+	}
+	if p.Snapshot(fullAt) != first || p.Snapshot(clock) != next || p.Snapshot(at.Add(-time.Second)) != nil {
+		t.Fatal("full sample must use the latest round completed at its sampling time")
+	}
+	p.Configure(&config.TCPProbe{Targets: []string{"second.example:443"}, TimeoutMS: 1000})
+	if p.Snapshot(fullAt) != nil || p.Snapshot(clock) != nil {
+		t.Fatal("retained a previous configuration's probe round")
+	}
+}
+
 func TestTCPProbeMedianCapacityAndTargetChange(t *testing.T) {
 	p := probeForTest()
 	at := time.Now()
@@ -144,7 +173,7 @@ func TestTCPProbeMedianCapacityAndTargetChange(t *testing.T) {
 			t.Fatal("even median")
 		}
 	}
-	batch := p.snapshot.Load()
+	batch := p.Snapshot(clock)
 	if batch.Targets[0].Ping != 30 || batch.Targets[0].Loss != 16 || calls != 6 {
 		t.Fatal("spike/integer loss", batch.Targets[0], calls)
 	}

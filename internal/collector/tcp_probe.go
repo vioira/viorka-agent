@@ -29,6 +29,13 @@ type tcpObservation struct {
 }
 type rollingProbeHistory struct{ observations []tcpObservation }
 
+// The full worker samples at a scheduled time. A concurrent probe may
+// finish between scheduling and reading the snapshot. Retain one previous
+// immutable round from the same configuration for that boundary only.
+type probeSnapshots struct {
+	latest, previous *v1.TelemetryTCPProbeBatch
+}
+
 type TCPProbes struct {
 	logger    *slog.Logger
 	mu        sync.Mutex
@@ -39,7 +46,7 @@ type TCPProbes struct {
 	settings  config.TCPProbe
 	histories map[string]*rollingProbeHistory
 	next      time.Time
-	snapshot  atomic.Pointer[v1.TelemetryTCPProbeBatch]
+	snapshot  atomic.Pointer[probeSnapshots]
 	changed   chan struct{}
 	lookup    func(context.Context, string) ([]net.IPAddr, error)
 	dial      func(context.Context, string, string) (net.Conn, error)
@@ -114,7 +121,14 @@ func (p *TCPProbes) Configure(settings *config.TCPProbe) {
 
 // Snapshot never changes the original batch time or performs network I/O.
 func (p *TCPProbes) Snapshot(at time.Time) *v1.TelemetryTCPProbeBatch {
-	snapshot := p.snapshot.Load()
+	rounds := p.snapshot.Load()
+	if rounds == nil {
+		return nil
+	}
+	snapshot := rounds.latest
+	if snapshot.SampledAt.After(at) {
+		snapshot = rounds.previous
+	}
 	if snapshot == nil || snapshot.SampledAt.After(at) || at.Sub(snapshot.SampledAt) >= TCPProbeWindow {
 		return nil
 	}
@@ -247,8 +261,14 @@ func (p *TCPProbes) Sample(ctx context.Context, at time.Time) (*v1.TelemetryTCPP
 	}
 	if len(batch.Targets) == 0 {
 		batch = nil
+		p.snapshot.Store(nil)
+	} else {
+		rounds := &probeSnapshots{latest: batch}
+		if prior := p.snapshot.Load(); prior != nil && prior.latest.SampledAt.Before(batch.SampledAt) {
+			rounds.previous = prior.latest
+		}
+		p.snapshot.Store(rounds)
 	}
-	p.snapshot.Store(batch)
 	return batch, errors.Join(errors.Join(localErrors...), roundErr)
 }
 func (p *TCPProbes) measure(parent context.Context, target string, timeoutMS uint64, dedicated *network.ProbeBudget) (ms float64, ok bool, localErr error) {

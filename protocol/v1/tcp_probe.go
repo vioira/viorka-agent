@@ -11,6 +11,7 @@ import (
 )
 
 const MaxTCPProbeTargets = 30
+const TCPProbeStatusCapability = "node.tcp_probe.status.v1"
 const ExpandedTCPProbeCapability = "node.tcp_probe.expanded.v1"
 const TCPProbeConcurrencyCapability = "node.tcp_probe.concurrency.v1"
 const (

@@ -26,6 +26,7 @@ type telemetryClientSession struct {
 	applied              bool
 	allowServiceActivity bool
 	allowUserTraffic     bool
+	reportProbeStatus    bool
 }
 
 func (t *telemetryClientSession) enqueue(event telemetryEvent) error {
@@ -61,7 +62,13 @@ func (t *telemetryClientSession) control(control telemetryControl, send func(v1.
 	}
 	var message v1.Envelope
 	if control.settings != nil {
-		message = v1.Message("node.settings.v3_result", t.identity.NodeID, ID(), control.settings)
+		result := *control.settings
+		// Bind the result to this session and the exact settings handed to
+		// the scheduler, even when a newer revision is already in flight.
+		if t.reportProbeStatus && result.State == "applied" {
+			result.ProbeStatus = t.client.cfg.ProbeStatus(control.probe)
+		}
+		message = v1.Message("node.settings.v3_result", t.identity.NodeID, ID(), result)
 	} else if control.demand != nil {
 		message = v1.Message("node.metrics.demand_result", t.identity.NodeID, ID(), control.demand)
 	} else {
@@ -135,6 +142,10 @@ func (t *telemetryClientSession) handle(e v1.Envelope, send func(v1.Envelope) er
 		if !validProbeNegotiation(ready.Settings, ready.IcmpProbe && ready.TcpProbe) || ready.IcmpProbe && !ready.TcpProbe {
 			return true, fmt.Errorf("ICMP probes not negotiated")
 		}
+		if ready.ProbeStatus && (!ready.TcpProbe || ready.Settings.TcpProbe == nil) {
+			return true, fmt.Errorf("probe status requires managed probe settings")
+		}
+		t.reportProbeStatus = ready.ProbeStatus
 		t.client.icmpProbeSupported.Store(ready.IcmpProbe)
 		t.client.tcpProbeSupported.Store(ready.TcpProbe)
 		t.generation = ready.SessionGeneration
@@ -224,7 +235,7 @@ func (t *telemetryClientSession) start(ready v1.TelemetryReady, send func(v1.Env
 	settings.configureProbe = sources.configureProbe
 	result := settings.apply(*ready.Settings)
 	if result.State != "applied" {
-		return t.control(telemetryControl{generation: t.generation, correlation: t.readyID, settings: &result}, send)
+		return t.control(telemetryControl{generation: t.generation, correlation: t.readyID, settings: &result, probe: ready.Settings.TcpProbe}, send)
 	}
 	c.dailyLedger = sources.dailyLedger
 	c.trafficCalibrate = sources.calibrate
@@ -239,7 +250,7 @@ func (t *telemetryClientSession) start(ready v1.TelemetryReady, send func(v1.Env
 	if err != nil {
 		return err
 	}
-	if err = t.control(telemetryControl{generation: t.generation, correlation: t.readyID, settings: &result}, send); err != nil {
+	if err = t.control(telemetryControl{generation: t.generation, correlation: t.readyID, settings: &result, probe: ready.Settings.TcpProbe}, send); err != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		return errors.Join(err, schedule.workers.stop(ctx))

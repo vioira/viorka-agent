@@ -172,6 +172,9 @@
         },
         "certificate_management": {
           "type": "boolean"
+        },
+        "diagnostics": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -196,10 +199,227 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 2048
+        },
+        "diagnostics": {
+          "$ref": "#/$defs/TelemetryDiagnostics"
         }
       },
       "required": [
         "observed_config_revision"
+      ]
+    },
+    "TelemetryDiagnostics": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "ordinary",
+            "realtime",
+            "degraded",
+            "blocked",
+            "unsupported"
+          ]
+        },
+        "fast_error": {
+          "type": "boolean"
+        },
+        "full_error": {
+          "type": "boolean"
+        },
+        "ip_error": {
+          "type": "boolean"
+        },
+        "probe_error": {
+          "type": "boolean"
+        },
+        "traffic_save_error": {
+          "type": "boolean"
+        },
+        "pending_samples": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "pending_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "oldest_pending_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "inflight_samples": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "dropped_limit": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "dropped_expired": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "dropped_oversized": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "dropped_unsupported": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "retry_samples": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "acknowledged_samples": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "limited_rounds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "buffer_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "buffer_samples": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "buffer_limit_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "buffer_limit_samples": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "estimated_report_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "report_budget_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "refusals": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "base_wait_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "fast_at": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 253402300799,
+          "description": "Unix time in seconds."
+        },
+        "full_at": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 253402300799,
+          "description": "Unix time in seconds."
+        },
+        "ip_at": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 253402300799,
+          "description": "Unix time in seconds."
+        },
+        "probe_at": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 253402300799,
+          "description": "Unix time in seconds."
+        },
+        "traffic_save_at": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 253402300799,
+          "description": "Unix time in seconds."
+        },
+        "send_at": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 253402300799,
+          "description": "Unix time in seconds."
+        },
+        "accepted_at": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 253402300799,
+          "description": "Unix time in seconds."
+        },
+        "send_error": {
+          "type": "string",
+          "enum": [
+            "invalid_batch",
+            "overloaded",
+            "rate_limited",
+            "session_expired",
+            "session_invalid",
+            "identity_revoked",
+            "node_disabled",
+            "unsupported_protocol",
+            "stale_session",
+            "stale_demand",
+            "lease_expired",
+            "tls_error",
+            "network_error",
+            "invalid_response"
+          ]
+        }
+      },
+      "required": [
+        "mode",
+        "fast_error",
+        "full_error",
+        "ip_error",
+        "probe_error",
+        "traffic_save_error",
+        "pending_samples",
+        "pending_bytes",
+        "oldest_pending_seconds",
+        "inflight_samples",
+        "dropped_limit",
+        "dropped_expired",
+        "dropped_oversized",
+        "dropped_unsupported",
+        "retry_samples",
+        "acknowledged_samples",
+        "limited_rounds",
+        "buffer_bytes",
+        "buffer_samples",
+        "buffer_limit_bytes",
+        "buffer_limit_samples",
+        "estimated_report_bytes",
+        "report_budget_bytes",
+        "refusals",
+        "base_wait_seconds"
       ]
     },
     "TaskDispatch": {
@@ -975,6 +1195,22 @@
         "connection_mode"
       ]
     },
+    "TelemetryProbeStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {
+          "type": "string",
+          "enum": ["global", "node", "local"]
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 30
+        }
+      },
+      "required": ["source", "count"]
+    },
     "TelemetrySettingsResult": {
       "type": "object",
       "additionalProperties": false,
@@ -983,6 +1219,9 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 9223372036854775807
+        },
+        "probe_status": {
+          "$ref": "#/$defs/TelemetryProbeStatus"
         },
         "applied_revision": {
           "type": "integer",
@@ -1028,6 +1267,7 @@
             }
           },
           "else": {
+            "not": { "required": ["probe_status"] },
             "required": [
               "error_code"
             ]
@@ -1844,6 +2084,10 @@
         },
         "settings": {
           "$ref": "#/$defs/TelemetrySettings"
+        },
+        "probe_status": {
+          "type": "boolean",
+          "description": "Request the effective target source and count on applied settings with node.tcp_probe.status.v1."
         },
         "tcp_probe": {
           "type": "boolean",

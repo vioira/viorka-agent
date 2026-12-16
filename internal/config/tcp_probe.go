@@ -17,6 +17,21 @@ type TCPProbe struct {
 
 func (c Local) LowResource() bool { return c.ProbeOnly || c.Engine != "" }
 
+func (c Local) probeSource(panel *v1.TelemetryTCPProbeSettings) string {
+	if panel == nil || c.Engine != "" && panel.UseGlobal {
+		return "local"
+	}
+	if panel.UseGlobal {
+		return "global"
+	}
+	return "node"
+}
+
+// ProbeStatus describes the applied policy without disclosing local addresses.
+func (c Local) ProbeStatus(panel *v1.TelemetryTCPProbeSettings) *v1.TelemetryProbeStatus {
+	return &v1.TelemetryProbeStatus{Source: c.probeSource(panel), Count: uint64(len(c.ProbeSettings(panel).Targets))}
+}
+
 // ProbeSettings resolves one profile's managed concurrency independently of
 // target inheritance. Engine profiles keep their local targets in global mode.
 func (c Local) ProbeSettings(panel *v1.TelemetryTCPProbeSettings) TCPProbe {
@@ -24,7 +39,7 @@ func (c Local) ProbeSettings(panel *v1.TelemetryTCPProbeSettings) TCPProbe {
 	if c.TCPProbe != nil {
 		settings = *c.TCPProbe
 	}
-	if panel != nil && (c.Engine == "" || !panel.UseGlobal) {
+	if c.probeSource(panel) != "local" {
 		settings.Targets = panel.Targets
 	}
 	if c.LowResource() {

@@ -120,6 +120,8 @@ Panel 指定的精确网卡白名单临时覆盖本地过滤规则。清空名�
 
 ### 2.4 本地 TCP 探测（`tcp_probe`）
 
+协商 `node.tcp_probe.status.v1` 且 Panel 在 `node.telemetry.ready` 启用 `probe_status` 后，Agent 在配置应用回执中报告实际来源（`global`、`node` 或 `local`）和目标数量。回执不含本地地址列表。数量为 0 表示没有目标，实际探测结果请查看后续采样。旧 Panel 未启用时保持原有回执格式。
+
 并发上限由 Panel 管理。协商 `node.tcp_probe.concurrency.v1` 后，普通节点使用 `concurrency`，纯探针或显式配置 `engine` 的节点使用 `low_resource_concurrency`。未下发相应字段时分别使用 8 和 2。本地配置文件无需新增字段。并发上限对 TCP 和 ICMP 都生效。
 
 Panel 协商 `node.tcp_probe.settings.v2` 后，可通过 `TelemetrySettings.tcp_probe` 覆盖目标列表。该字段省略时使用本地目标。超时始终由本地配置决定，省略本地 `tcp_probe` 时使用 1000 毫秒。即使配置了目标，Agent 也只在 `node.telemetry.ready` 确认 `tcp_probe: true` 后执行探测。
@@ -152,6 +154,8 @@ Panel 协商 `node.tcp_probe.settings.v2` 后，可通过 `TelemetrySettings.tcp
 - 两份遥测设置快照各自上限为 64 KiB，`traffic.dat` 上限为 256 KiB。身份与任务 Journal 等通用状态文件上限为 4 MiB。文件损坏或不满足访问限制时保留原文件。
 
 ## 4. Panel 公开地址迁移（`panel.origin.v1`）
+
+注册和迁移使用 HTTPS Origin，端口范围为 1 至 65535。建议直接使用 Panel 激活后的小写 ASCII 域名，省略末尾点和默认端口，IPv6 地址须加方括号。兼容单个末尾点和 IDNA 域名，拒绝用户信息、路径、空端口、查询和片段（包括空的 `?` 或 `#`）。Agent 校验地址时保留签名绑定的原始字符串。
 
 `agent.json` 中的 `panel_url` 是初始信任地址。与支持 `panel.origin.v1` 的 Panel 配合时：
 

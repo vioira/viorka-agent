@@ -6,12 +6,10 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
-	"net/url"
 	"os"
-	"strconv"
 	"strings"
 
-	"golang.org/x/net/idna"
+	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
 type Local struct {
@@ -101,30 +99,9 @@ func (c Local) Validate() error {
 	return nil
 }
 
-var panelDNSName = idna.New(idna.MapForLookup(), idna.BidiRule(), idna.VerifyDNSLength(true))
-
-// ValidPanelOrigin checks the exact prefix used to construct HTTPS and WSS
-// endpoints. URL fields alone lose an empty fragment or query delimiter.
+// ValidPanelOrigin checks the exact transport origin without rewriting
+// identity or signed challenge bytes.
 func ValidPanelOrigin(value string) bool {
-	if len(value) > 2048 {
-		return false
-	}
-	u, err := url.Parse(value)
-	if err != nil || u.Hostname() == "" || value != "https://"+u.Host || strings.HasSuffix(u.Host, ":") {
-		return false
-	}
-	if port := u.Port(); port != "" {
-		n, err := strconv.ParseUint(port, 10, 16)
-		if err != nil || n == 0 {
-			return false
-		}
-	}
-	host := u.Hostname()
-	if strings.HasPrefix(u.Host, "[") {
-		ip, err := netip.ParseAddr(host)
-		return err == nil && ip.Is6() && ip.Zone() == ""
-	}
-	ascii, err := panelDNSName.ToASCII(host)
-	// IDNA can accept two trailing separators, including mapped Unicode dots.
-	return err == nil && !strings.HasSuffix(ascii, "..")
+	_, ok := v1.PanelOrigin(value)
+	return ok
 }

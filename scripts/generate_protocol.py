@@ -25,7 +25,7 @@ for title,v in [('Envelope',s),*s['$defs'].items()]:
    else:t='*'+t
   text+=name(k)+' '+t+' `json:"'+k+(',omitempty' if optional else '')+'"'+tags+'`\n'
  text+='}\n'
-telemetry_defs={k:v for k,v in s['$defs'].items() if k.startswith('Telemetry')}
+telemetry_defs={k:v for k,v in s['$defs'].items() if k.startswith('Telemetry') or k == 'Heartbeat'}
 if telemetry_defs:
  def check_telemetry_rule(rule):
   supported={'type','$ref','properties','required','additionalProperties','items','minItems','maxItems','uniqueItems','minLength','maxLength','pattern','format','minimum','maximum','enum','const','allOf','anyOf','if','then','else','not','default','description'}

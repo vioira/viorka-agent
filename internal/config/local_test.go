@@ -159,3 +159,19 @@ func TestTelemetryBufferLocalLimits(t *testing.T) {
 		}
 	}
 }
+
+func TestPanelOriginContract(t *testing.T) {
+	raw, err := os.ReadFile("panel-origins.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases [][2]string
+	if err := json.Unmarshal(raw, &cases); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range cases {
+		if ValidPanelOrigin(tc[0]) != (tc[1] != "") || tc[1] != "" && !ValidPanelOrigin(tc[1]) {
+			t.Errorf("origin %q, expected canonical %q", tc[0], tc[1])
+		}
+	}
+}

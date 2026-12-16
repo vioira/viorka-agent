@@ -24,6 +24,7 @@ type telemetryControl struct {
 	correlation string
 	demand      *v1.TelemetryDemandResult
 	settings    *v1.TelemetrySettingsResult
+	probe       *v1.TelemetryTCPProbeSettings
 }
 type telemetryTransmission struct {
 	send       *telemetrySend
@@ -256,7 +257,7 @@ func (r *telemetryRunner) run(ctx context.Context, s *telemetrySchedule, credent
 						return
 					}
 				}
-				if !control(telemetryControl{correlation: event.correlation, settings: &result}) {
+				if !control(telemetryControl{correlation: event.correlation, settings: &result, probe: event.settings.TcpProbe}) {
 					return
 				}
 			case "disconnected":
@@ -277,7 +278,7 @@ func (r *telemetryRunner) run(ctx context.Context, s *telemetrySchedule, credent
 						}
 					}
 				}
-				if !control(telemetryControl{generation: event.serverGeneration, correlation: event.correlation, settings: &result}) {
+				if !control(telemetryControl{generation: event.serverGeneration, correlation: event.correlation, settings: &result, probe: event.settings.TcpProbe}) {
 					return
 				}
 			case "activated":

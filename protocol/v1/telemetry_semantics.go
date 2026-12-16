@@ -222,6 +222,9 @@ func validFull(f *TelemetryFull) bool {
 	return true
 }
 func (r TelemetrySettingsResult) Validate() error {
+	if p := r.ProbeStatus; p != nil && (r.State != "applied" || p.Count > MaxTCPProbeTargets || p.Source != "node" && p.Source != "global" && p.Source != "local") {
+		return ErrTelemetryPayload
+	}
 	if r.Revision == 0 || r.Revision > math.MaxInt64 || r.AppliedRevision > math.MaxInt64 {
 		return ErrTelemetryPayload
 	}
