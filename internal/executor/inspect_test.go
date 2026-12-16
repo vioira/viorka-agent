@@ -146,7 +146,7 @@ func TestReviewCalibrationLimit(t *testing.T) {
 		ResourceID: "node", Attempt: &attempt, DeadlineAt: now.Add(time.Minute), TrafficCalibration: &target}
 	for ; attempt <= 2; attempt++ {
 		reply, err := e.Execute(d)
-		if err != nil || reply.State != "failed" || reply.ErrorCode != "traffic_unavailable" || reply.Attempt != attempt ||
+		if err != nil || reply.State != "failed" || reply.ErrorCode != "traffic_calibration_limit" || reply.Attempt != attempt ||
 			reply.TrafficCalibration != nil || reply.TrafficBefore != nil {
 			t.Fatalf("attempt %d: %+v %v", attempt, reply, err)
 		}
@@ -191,6 +191,13 @@ func TestCalibrationUncertainWriteRequiresReconciliation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	e.Calibrate = func(context.Context, string, v1.TrafficCalibration, time.Time) (*v1.TrafficCalibration, error) {
+		return nil, state.ErrTrafficLedgerUnavailable
+	}
+	attempt++
+	if reply, err := e.Execute(d); !errors.Is(err, state.ErrTrafficLedgerUnavailable) || reply.State != "" {
+		t.Fatalf("an unreadable ledger settled a previously uncertain write: %+v %v", reply, err)
+	}
 	e.Calibrate = func(_ context.Context, key string, got v1.TrafficCalibration, _ time.Time) (*v1.TrafficCalibration, error) {
 		if key != d.IdempotencyKey || got != target {
 			t.Fatal("changed calibration identity")
@@ -200,5 +207,40 @@ func TestCalibrationUncertainWriteRequiresReconciliation(t *testing.T) {
 	attempt++
 	if reply, err := e.Execute(d); err != nil || reply.State != "succeeded" || reply.TrafficBefore != before {
 		t.Fatal(reply, err)
+	}
+}
+
+func TestCalibrationRefusalReasons(t *testing.T) {
+	store, err := state.Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ledger, err := state.OpenTrafficLedger(store, "https://panel.test", "node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	attempt := uint64(1)
+	for i, code := range []string{"traffic_ledger_unavailable", "traffic_cycle_changed"} {
+		if i == 1 {
+			if _, err := ledger.Observe(now, "11111111-1111-4111-8111-111111111111", strings.Repeat("a", 64), []state.TrafficInterface{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		d := v1.TaskDispatch{TaskID: code, Operation: "traffic.calibrate", IdempotencyKey: code, ResourceKind: "node", ResourceID: "node", Attempt: &attempt, DeadlineAt: now.Add(time.Minute), TrafficCalibration: &v1.TrafficCalibration{PeriodStart: now.AddDate(0, -2, 0), RXBytes: "1", TXBytes: "2"}}
+		for attempt = 1; attempt <= 2; attempt++ {
+			e, err := New(store, "node")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if attempt == 1 {
+				e.Calibrate = ledger.CalibrateWithReceipt
+			}
+			reply, err := e.Execute(d)
+			if err != nil || reply.State != "failed" || reply.ErrorCode != code {
+				t.Fatalf("expected %s, got %+v %v", code, reply, err)
+			}
+		}
 	}
 }

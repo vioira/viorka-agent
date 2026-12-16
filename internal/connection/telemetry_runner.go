@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
@@ -45,6 +46,7 @@ type telemetryDiagnostics struct {
 	Errors    [5]error
 }
 type telemetryRunner struct {
+	health      atomic.Pointer[heartbeatDiagnostics]
 	diagnostics chan telemetryDiagnostics
 	meterWake   chan struct{}
 	events      chan telemetryEvent
@@ -186,6 +188,7 @@ func (r *telemetryRunner) run(ctx context.Context, s *telemetrySchedule, credent
 			}
 		}
 		operational.record(ctx, logger, s, at)
+		r.health.Store(operational.snapshot(s))
 		next := s.nextWake(at)
 		delay := next.Sub(at)
 		if delay < 0 {

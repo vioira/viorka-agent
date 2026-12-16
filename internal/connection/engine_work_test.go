@@ -140,6 +140,11 @@ func TestEngineTaskReattachesWithoutDelayingReconnect(t *testing.T) {
 }
 
 func TestCalibrationWaitKeepsControlResponsive(t *testing.T) {
+	t.Run("legacy", func(t *testing.T) { testCalibrationWait(t, false, "traffic_unavailable") })
+	t.Run("negotiated", func(t *testing.T) { testCalibrationWait(t, true, "traffic_calibration_limit") })
+}
+
+func testCalibrationWait(t *testing.T, detailed bool, limitCode string) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	store, err := state.Open(filepath.Join(t.TempDir(), "state"))
@@ -177,7 +182,7 @@ func TestCalibrationWaitKeepsControlResponsive(t *testing.T) {
 			if e, err := read(); err != nil || e.Type != "system.hello" {
 				return fmt.Errorf("read hello %s: %v", e.Type, err)
 			}
-			if err := send(v1.Message("system.hello_ack", "node", ID(), v1.HelloAck{ProtocolVersion: v1.Version, HeartbeatSeconds: 30, RealityProbe: true})); err != nil {
+			if err := send(v1.Message("system.hello_ack", "node", ID(), v1.HelloAck{ProtocolVersion: v1.Version, HeartbeatSeconds: 30, RealityProbe: true, CalibrationErrors: detailed})); err != nil {
 				return err
 			}
 			attempt := uint64(1)
@@ -228,7 +233,7 @@ func TestCalibrationWaitKeepsControlResponsive(t *testing.T) {
 				if err := send(frame); err != nil {
 					return err
 				}
-				if err := check("failed", "traffic_unavailable"); err != nil {
+				if err := check("failed", limitCode); err != nil {
 					return err
 				}
 			}

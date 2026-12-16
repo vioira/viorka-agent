@@ -43,7 +43,7 @@ type telemetryWindow struct {
 	historyEnabled, preferHistory bool
 
 	droppedLimit, droppedExpired, droppedOversized, droppedUnsupported, retried, acknowledged uint64
-	acknowledgedBytes, acknowledgedBatches                                                    uint64
+	acknowledgedBytes, acknowledgedBatches, retryBatches                                      uint64
 }
 type telemetryFlight struct {
 	samples []telemetrySample
@@ -352,16 +352,21 @@ func (w *telemetryWindow) takeThrough(through [3]uint64) *telemetryFlight {
 	}
 	f := &telemetryFlight{}
 	var counts [3]int
+	var retry bool
 	for w.pending.len() > 0 {
 		s := w.pending.at(0)
 		if s.sequence > through[s.kind] || f.bytes+len(s.raw)+1 > telemetrySampleBytes || counts[s.kind] == [3]int{300, 8, 2}[s.kind] {
 			break
 		}
+		retry = retry || s.sent
 		f.add(w.pending.pop())
 		if cached := w.latest[s.kind]; cached != nil && cached.sequence == s.sequence {
 			cached.sent = true
 		}
 		counts[s.kind]++
+	}
+	if retry {
+		w.retryBatches++
 	}
 	if w.restoreLatest {
 		w.restoreLatest = false

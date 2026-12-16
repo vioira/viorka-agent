@@ -70,7 +70,7 @@ func (e *Executor) ExecuteContext(ctx context.Context, d v1.TaskDispatch) (v1.Ta
 		}
 		r := old.Reply
 		if r.State == "running" {
-			return e.calibrate(ctx, d)
+			return e.calibrate(ctx, d, true)
 		}
 		r.Attempt = *d.Attempt
 		return r, nil
@@ -84,7 +84,7 @@ func (e *Executor) ExecuteContext(ctx context.Context, d v1.TaskDispatch) (v1.Ta
 		return v1.TaskReply{}, fmt.Errorf("journal full")
 	}
 	if d.Operation == "traffic.calibrate" {
-		return e.calibrate(ctx, d)
+		return e.calibrate(ctx, d, false)
 	}
 	r := v1.TaskReply{TaskID: d.TaskID, Attempt: *d.Attempt, ResourceID: e.node, State: "succeeded"}
 	if time.Now().After(d.DeadlineAt) {
@@ -108,7 +108,7 @@ func (e *Executor) ExecuteContext(ctx context.Context, d v1.TaskDispatch) (v1.Ta
 	return r, nil
 }
 
-func (e *Executor) calibrate(ctx context.Context, d v1.TaskDispatch) (v1.TaskReply, error) {
+func (e *Executor) calibrate(ctx context.Context, d v1.TaskDispatch, replay bool) (v1.TaskReply, error) {
 	r := v1.TaskReply{TaskID: d.TaskID, Attempt: *d.Attempt, ResourceID: e.node, State: "running"}
 	intent := entry{TaskID: d.TaskID, Deadline: d.DeadlineAt, Reply: r, Calibration: d.TrafficCalibration}
 	e.journal[d.IdempotencyKey] = intent
@@ -119,8 +119,11 @@ func (e *Executor) calibrate(ctx context.Context, d v1.TaskDispatch) (v1.TaskRep
 		r.State = "failed"
 		r.ErrorCode = "deadline_exceeded"
 	} else if e.Calibrate == nil {
+		if replay {
+			return v1.TaskReply{}, state.ErrTrafficLedgerUnavailable
+		}
 		r.State = "failed"
-		r.ErrorCode = "traffic_unavailable"
+		r.ErrorCode = "traffic_ledger_unavailable"
 	} else {
 		ctx, cancel := context.WithDeadline(ctx, d.DeadlineAt)
 		defer cancel()
@@ -128,10 +131,15 @@ func (e *Executor) calibrate(ctx context.Context, d v1.TaskDispatch) (v1.TaskRep
 		switch {
 		case errors.Is(err, state.ErrTrafficPeriod):
 			r.State = "failed"
-			r.ErrorCode = "traffic_period_changed"
+			r.ErrorCode = "traffic_cycle_changed"
+		case errors.Is(err, state.ErrTrafficLedgerUnavailable) && !replay:
+			// An initial refusal is definitive. A running intent may already
+			// have committed, so an unreadable ledger cannot settle a replay.
+			r.State = "failed"
+			r.ErrorCode = "traffic_ledger_unavailable"
 		case errors.Is(err, state.ErrCalibrationLimit):
 			r.State = "failed"
-			r.ErrorCode = "traffic_unavailable"
+			r.ErrorCode = "traffic_calibration_limit"
 		case err != nil:
 			// An uncertain commit must be reconciled by key with the traffic ledger.
 			return v1.TaskReply{}, fmt.Errorf("calibrate traffic: %w", err)

@@ -9,7 +9,8 @@ import (
 	"time"
 )
 
-var ErrTrafficPeriod = errors.New("traffic period changed or unavailable")
+var ErrTrafficPeriod = errors.New("traffic period changed")
+var ErrTrafficLedgerUnavailable = errors.New("traffic ledger unavailable")
 var ErrCalibrationLimit = errors.New("calibration limit reached for period")
 
 type trafficPeriod struct {
@@ -85,12 +86,15 @@ func (l *TrafficLedger) CalibrateWithReceipt(ctx context.Context, key string, c 
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.blocked != nil {
-		return nil, l.blocked
+		return nil, fmt.Errorf("%w: %w", ErrTrafficLedgerUnavailable, l.blocked)
 	}
 	if l.writeBlocked != nil {
-		return nil, l.writeBlocked
+		return nil, fmt.Errorf("%w: %w", ErrTrafficLedgerUnavailable, l.writeBlocked)
 	}
-	if l.snapshot == nil || !l.snapshot.MonthStart.Equal(c.PeriodStart) || !l.period(at).start.Equal(c.PeriodStart) {
+	if l.snapshot == nil {
+		return nil, ErrTrafficLedgerUnavailable
+	}
+	if !l.snapshot.MonthStart.Equal(c.PeriodStart) || !l.period(at).start.Equal(c.PeriodStart) {
 		return nil, ErrTrafficPeriod
 	}
 	if old, ok := l.snapshot.Calibrations[key]; ok {

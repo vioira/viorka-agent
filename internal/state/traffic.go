@@ -51,6 +51,7 @@ type TrafficLedger struct {
 	write         func(string, any) error
 	etag          string
 	nextSave      time.Time
+	lastSaved     time.Time // most recent verified checkpoint, independent of dirty observations
 	probeOnly     bool
 	dirty         bool
 	panel, node   string

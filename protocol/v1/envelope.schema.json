@@ -175,6 +175,9 @@
         },
         "diagnostics": {
           "type": "boolean"
+        },
+        "calibration_errors": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -273,6 +276,11 @@
           "maximum": 9007199254740991
         },
         "dropped_unsupported": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "retry_batches": {
           "type": "integer",
           "minimum": 0,
           "maximum": 9007199254740991
@@ -409,6 +417,7 @@
         "dropped_expired",
         "dropped_oversized",
         "dropped_unsupported",
+        "retry_batches",
         "retry_samples",
         "acknowledged_samples",
         "limited_rounds",

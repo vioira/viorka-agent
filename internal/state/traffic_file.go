@@ -84,6 +84,7 @@ func OpenTrafficLedger(store *Store, panel, node string) (*TrafficLedger, error)
 		return ledger, err
 	}
 	ledger.etag = etag
+	ledger.lastSaved = snapshot.SavedAt
 	return ledger, nil
 }
 
@@ -125,6 +126,14 @@ func nextProbeCheckpoint(at time.Time, s *TrafficSnapshot) time.Time {
 		deadline = end
 	}
 	return deadline
+}
+
+// CheckpointStatus never assumes a periodic worker run wrote the file.
+// A dirty snapshot can be newer than the verified checkpoint.
+func (l *TrafficLedger) CheckpointStatus() (savedAt time.Time, failed bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.lastSaved, l.blocked != nil || l.writeBlocked != nil || l.persistFailed
 }
 
 // Save serializes writers within the caller's deadline. Filesystem sync itself
@@ -171,6 +180,7 @@ func (l *TrafficLedger) saveLocked(ctx context.Context, at time.Time, force bool
 	err := work.saveSnapshot(ctx, at)
 	l.mu.Lock()
 	if err == nil {
+		l.lastSaved = work.snapshot.SavedAt
 		if l.probeOnly {
 			work.nextSave = nextProbeCheckpoint(at, work.snapshot)
 		}

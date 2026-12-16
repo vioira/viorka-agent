@@ -62,6 +62,15 @@ func TestTelemetryWindowOwnershipAndLimit(t *testing.T) {
 	if w.pending.at(0).sequence != unconfirmed {
 		t.Fatal("retry not oldest first")
 	}
+	if w.retryBatches != 0 || w.retried == 0 {
+		t.Fatal("requeueing a suffix is not yet a retry")
+	}
+	if retry := w.take(); retry == nil || w.retryBatches != 1 || !w.release(retry) {
+		t.Fatal("expected one retry batch for the entire unconfirmed suffix")
+	}
+	if next := w.take(); next != nil && w.retryBatches != 1 {
+		t.Fatal("new samples counted as retries")
+	}
 }
 func TestTelemetryWindowFramesRoundTrip(t *testing.T) {
 	b := windowFixture(t)

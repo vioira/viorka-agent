@@ -41,10 +41,27 @@ func TestProbeCheckpointAtCycleBoundaryRetriesAfterOneMinute(t *testing.T) {
 		if _, err = l.Observe(at, "11111111-1111-4111-8111-111111111111", strings.Repeat("a", 64), trafficTestInterface(uint64(minute), 0)); err != nil {
 			t.Fatal(err)
 		}
+		if saved, failed := l.CheckpointStatus(); minute == 0 && (!saved.IsZero() || failed) {
+			t.Fatal("observation is not a checkpoint", saved, failed)
+		}
 		err = l.Save(t.Context(), at, false)
+		want := start
+		if minute == 3 {
+			want = at
+		}
+		if saved, failed := l.CheckpointStatus(); !saved.Equal(want) || failed != (minute == 2) {
+			t.Fatalf("minute %d: checkpoint %v, failed %v", minute, saved, failed)
+		}
 		if minute == 2 && !errors.Is(err, diskErr) || minute != 2 && err != nil {
 			t.Fatalf("minute %d, writes %d, error %v", minute, calls, err)
 		}
+	}
+	restored, err := OpenTrafficLedger(store, "https://panel.test", "node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved, failed := restored.CheckpointStatus(); !saved.Equal(start.Add(3*time.Minute)) || failed {
+		t.Fatal("missing restored checkpoint", saved, failed)
 	}
 	s, _, err := store.readTrafficFile()
 	if err != nil || calls != 3 || s.RX != 1 || s.Daily[0].RXBytes != "3" {

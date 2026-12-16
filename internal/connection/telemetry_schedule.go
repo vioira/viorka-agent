@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/vioira/viorka-agent/internal/state"
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
@@ -66,6 +67,7 @@ type telemetrySend struct {
 // and send ownership. The management writer executes the returned send. Sampling
 // and WSS receipts do not block this scheduler.
 type telemetrySchedule struct {
+	ledger                             *state.TrafficLedger
 	trafficError                       error
 	cadence                            *telemetryCadence
 	retry                              *telemetryRetry
@@ -97,7 +99,7 @@ func newTelemetrySchedule(ctx context.Context, settings v1.TelemetrySettings, ge
 		return nil, err
 	}
 	return &telemetrySchedule{
-		trafficError: sources.trafficError, cadence: cadence, retry: retry, setPeerDiagnostics: sources.setPeerDiagnostics,
+		ledger: sources.dailyLedger, trafficError: sources.trafficError, cadence: cadence, retry: retry, setPeerDiagnostics: sources.setPeerDiagnostics,
 		lease: newTelemetryLease(serverGeneration), workers: startTelemetryWorkers(ctx, sources),
 		ip: now, save: now.Add(time.Minute), awaitingNetworkBaseline: true,
 	}, nil

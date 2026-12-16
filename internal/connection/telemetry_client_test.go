@@ -109,11 +109,11 @@ func testTelemetryClientReconnect(t *testing.T, probeOnly bool) {
 				return err
 			}
 			var payload v1.Hello
-			if v1.Decode(hello.Payload, &payload) != nil || !slices.Contains(payload.Capabilities, v1.TelemetryCapability) ||
+			if v1.Decode(hello.Payload, &payload) != nil || !slices.Contains(payload.Capabilities, v1.DiagnosticsCapability) || !slices.Contains(payload.Capabilities, v1.TelemetryCapability) ||
 				!slices.Contains(payload.Capabilities, v1.TelemetryActivationCapability) {
 				return fmt.Errorf("v3 capability missing")
 			}
-			allowed := []string{"node.inspect", "node.inventory.v1", "node.cpu_cores.v1", v1.OriginMigrationCapability, v1.RealityProbeCapability, v1.TelemetryCapability, v1.TelemetryActivationCapability,
+			allowed := []string{"node.inspect", "node.inventory.v1", "node.cpu_cores.v1", v1.OriginMigrationCapability, v1.RealityProbeCapability, v1.CalibrationErrorsCapability, v1.DiagnosticsCapability, v1.TelemetryCapability, v1.TelemetryActivationCapability,
 				v1.TrafficCapability, v1.DailyTrafficCapability, v1.DailyTrafficReconcileCapability, v1.SlowUptimeCapability, v1.TCPProbeCapability, v1.TCPProbeSettingsCapability, v1.TCPProbeStatusCapability, v1.ExpandedTCPProbeCapability, v1.TCPProbeConcurrencyCapability, v1.ICMPProbeCapability,
 				v1.SessionRenewalCapability, v1.TelemetryWebSocketCapability, v1.TelemetryHistoryCapability}
 			if runtime.GOOS == "linux" {

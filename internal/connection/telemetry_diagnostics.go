@@ -56,17 +56,7 @@ func (d *telemetryLogState) record(ctx context.Context, logger *slog.Logger, s *
 		return
 	}
 	d.next = now.Add(time.Minute)
-	mode := "ordinary"
-	switch {
-	case s.retry.blocked:
-		mode = "blocked"
-	case s.retry.unsupported:
-		mode = "unsupported"
-	case s.retry.degraded:
-		mode = "degraded"
-	case s.cadence.realtime:
-		mode = "realtime"
-	}
+	mode := s.diagnosticMode()
 	remaining := func(until time.Time) float64 {
 		if until.After(now) {
 			return until.Sub(now).Seconds()
@@ -117,4 +107,79 @@ func (d *telemetryLogState) record(ctx context.Context, logger *slog.Logger, s *
 		slog.Int("buffer_bytes", bufferBytes), slog.Int("buffer_samples", bufferSamples), slog.Float64("oldest_pending_seconds", oldest), slog.Uint64("refusals", s.retry.refusals),
 		slog.Float64("base_wait_seconds", remaining(s.retry.earliest(true))),
 		slog.Float64("realtime_wait_seconds", remaining(s.retry.earliest(false))))
+}
+
+func (s *telemetrySchedule) diagnosticMode() string {
+	mode := "ordinary"
+	switch {
+	case s.retry.blocked:
+		mode = "blocked"
+	case s.retry.unsupported:
+		mode = "unsupported"
+	case s.retry.degraded:
+		mode = "degraded"
+	case s.cadence.realtime:
+		mode = "realtime"
+	}
+	return mode
+}
+
+// Published by the scheduler. The management writer never waits on collection,
+// the telemetry sender, or receipt backoff, and never reads mutable queue data.
+type heartbeatDiagnostics struct {
+	value            v1.TelemetryDiagnostics
+	oldest, nextBase time.Time
+}
+
+func (d *telemetryLogState) snapshot(s *telemetrySchedule) *heartbeatDiagnostics {
+	stamp := func(t time.Time) *uint64 {
+		if t.Unix() <= 0 {
+			return nil
+		}
+		value := uint64(t.Unix())
+		return &value
+	}
+	bytes, count := s.window.usage()
+	maxBytes, maxCount := s.window.limits()
+	estimated, budget := s.ordinarySize()
+	var saved time.Time
+	var failed bool
+	if s.ledger != nil {
+		saved, failed = s.ledger.CheckpointStatus()
+	}
+	sample := &heartbeatDiagnostics{nextBase: s.retry.earliest(true), value: v1.TelemetryDiagnostics{
+		Mode: s.diagnosticMode(), FastAt: stamp(d.collected[0]), FullAt: stamp(d.collected[1]),
+		IpAt: stamp(d.collected[2]), TrafficSaveAt: stamp(saved), ProbeAt: stamp(d.collected[4]),
+		FastError: d.failed[0], FullError: d.failed[1], IpError: d.failed[2], TrafficSaveError: failed || d.failed[3], ProbeError: d.failed[4],
+		SendAt: stamp(d.send), AcceptedAt: stamp(d.accepted), SendError: d.lastError,
+		PendingSamples: uint64(s.window.pending.len()), PendingBytes: uint64(s.window.pending.bytes),
+		DroppedLimit: s.window.droppedLimit, DroppedExpired: s.window.droppedExpired, DroppedOversized: s.window.droppedOversized,
+		DroppedUnsupported: s.window.droppedUnsupported, RetryBatches: s.window.retryBatches, RetrySamples: s.window.retried, AcknowledgedSamples: s.window.acknowledged,
+		BufferBytes: uint64(bytes), BufferSamples: uint64(count), BufferLimitBytes: uint64(maxBytes), BufferLimitSamples: uint64(maxCount),
+		EstimatedReportBytes: uint64(estimated), ReportBudgetBytes: uint64(budget), LimitedRounds: s.limitedRounds, Refusals: s.retry.refusals,
+	}}
+	if s.active != nil {
+		sample.value.InflightSamples = uint64(len(s.active.flight.samples))
+	}
+	for i := range s.window.pending.len() {
+		at := s.window.pending.at(i).at
+		if sample.oldest.IsZero() || at.Before(sample.oldest) {
+			sample.oldest = at
+		}
+	}
+	return sample
+}
+
+func (d *heartbeatDiagnostics) report(now time.Time) *v1.TelemetryDiagnostics {
+	if d == nil {
+		return nil
+	}
+	value := d.value
+	if !d.oldest.IsZero() && now.After(d.oldest) {
+		value.OldestPendingSeconds = uint64(now.Sub(d.oldest) / time.Second)
+	}
+	if d.nextBase.After(now) {
+		value.BaseWaitSeconds = uint64((d.nextBase.Sub(now) + time.Second - 1) / time.Second)
+	}
+	return &value
 }

@@ -264,10 +264,12 @@ func (c *Client) RunWithReady(ctx context.Context, ready func() error) (runErr e
 	if err = updater.Ready(); err != nil {
 		return err
 	}
+	// A trial worker must not accept tasks and persist new journal results
+	// while its supervisor can still roll back to the previous binary.
+	if err := updater.WaitForActivation(ctx); err != nil {
+		return err
+	}
 	if !c.cfg.ProbeOnly && (c.cfg.Engine == "" || c.cfg.Engine == "sing-box") {
-		if err := updater.WaitForActivation(ctx); err != nil {
-			return err
-		}
 		bounded, cancel := context.WithTimeout(ctx, 10*time.Second)
 		err := managed.NewManaged(c.log()).SyncSingboxBootstrap(bounded)
 		cancel()
@@ -410,7 +412,7 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		}
 		return nil
 	}
-	capabilities := []string{"node.inspect", "node.inventory.v1", v1.OriginMigrationCapability, v1.SessionRenewalCapability}
+	capabilities := []string{"node.inspect", "node.inventory.v1", v1.OriginMigrationCapability, v1.SessionRenewalCapability, v1.CalibrationErrorsCapability}
 	managedEnabled := !c.cfg.ProbeOnly && c.supportsEngines != nil && c.supportsEngines()
 	if managedEnabled {
 		capabilities = append(capabilities, v1.RealityProbeCapability)
@@ -478,7 +480,7 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		capabilities = append(capabilities, v1.TrafficCapability, v1.DailyTrafficCapability, v1.DailyTrafficReconcileCapability)
 	}
 	if c.telemetryEnabled {
-		capabilities = append(capabilities, v1.TelemetryCapability, v1.TelemetryActivationCapability, v1.TelemetryWebSocketCapability, v1.TelemetryHistoryCapability, v1.SlowUptimeCapability, v1.TCPProbeCapability, v1.TCPProbeSettingsCapability, v1.ExpandedTCPProbeCapability, v1.TCPProbeConcurrencyCapability, v1.TCPProbeStatusCapability, v1.ICMPProbeCapability)
+		capabilities = append(capabilities, v1.DiagnosticsCapability, v1.TelemetryCapability, v1.TelemetryActivationCapability, v1.TelemetryWebSocketCapability, v1.TelemetryHistoryCapability, v1.SlowUptimeCapability, v1.TCPProbeCapability, v1.TCPProbeSettingsCapability, v1.ExpandedTCPProbeCapability, v1.TCPProbeConcurrencyCapability, v1.TCPProbeStatusCapability, v1.ICMPProbeCapability)
 	}
 	if err = send(v1.Message("system.hello", id.NodeID, ID(), v1.Hello{AgentVersion: version.Version, ProtocolVersions: []string{v1.Version}, Capabilities: capabilities, OS: runtime.GOOS, Arch: platform.Arch()})); err != nil {
 		return err
@@ -499,6 +501,9 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 	var ack v1.HelloAck
 	if envelope.Type != "system.hello_ack" || v1.Decode(envelope.Payload, &ack) != nil || ack.ProtocolVersion != v1.Version || ack.HeartbeatSeconds < 5 || ack.HeartbeatSeconds > 60 {
 		return connectionError("handshake", "unsupported_hello", nil)
+	}
+	if ack.Diagnostics && !c.telemetryEnabled {
+		return connectionError("handshake", "unexpected_diagnostics_capability", nil)
 	}
 	certificates := ack.CertificateManagement && quicEnabled
 	if ack.RealityProbe && !managedEnabled {
@@ -690,6 +695,9 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		}
 		h := v1.Heartbeat{}
 		attachCPUs(&h)
+		if ack.Diagnostics && c.telemetry != nil && telemetry.applied && !telemetry.awaitingActivation {
+			h.Diagnostics = c.telemetry.health.Load().report(time.Now())
+		}
 		if ack.OriginMigration {
 			h.AppliedOrigin = c.credentialOrigin(credential)
 		}
@@ -879,6 +887,16 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 			}
 			completed.reply.Attempt = observedAttempt
 			observedAttempt = 0
+			// Keep the precise journal receipt across reconnects. Older Panels
+			// accept only the two original calibration refusal codes.
+			if dispatch.Operation == "traffic.calibrate" && !ack.CalibrationErrors {
+				switch completed.reply.ErrorCode {
+				case "traffic_cycle_changed":
+					completed.reply.ErrorCode = "traffic_period_changed"
+				case "traffic_calibration_limit", "traffic_ledger_unavailable":
+					completed.reply.ErrorCode = "traffic_unavailable"
+				}
+			}
 			msg := v1.Message("task.result", id.NodeID, ID(), completed.reply)
 			msg.CorrelationID = completed.reply.TaskID
 			if err = send(msg); err != nil {

@@ -70,7 +70,8 @@ func (e *Executor) validNodeEntry(item entry) bool {
 		return false
 	}
 	return r.State == "running" && r.ErrorCode == "" ||
-		r.State == "failed" && (r.ErrorCode == "traffic_period_changed" || r.ErrorCode == "traffic_unavailable" || r.ErrorCode == "deadline_exceeded")
+		r.State == "failed" && (r.ErrorCode == "traffic_period_changed" || r.ErrorCode == "traffic_unavailable" || r.ErrorCode == "deadline_exceeded" ||
+			r.ErrorCode == "traffic_ledger_unavailable" || r.ErrorCode == "traffic_cycle_changed" || r.ErrorCode == "traffic_calibration_limit")
 }
 
 func (item engineEntry) validIntent() bool {

@@ -10,8 +10,9 @@ import (
 
 // TelemetryCapability is a contract identifier, not an advertisement of support.
 // Neither peer advertises it until storage, transport and scheduling are ready.
-const DiagnosticsCapability = "node.diagnostics.v1"
 const TelemetryCapability = "node.telemetry.v3"
+const DiagnosticsCapability = "node.diagnostics.v1"
+const CalibrationErrorsCapability = "node.traffic.calibration.errors.v1"
 const TelemetryActivationCapability = "node.telemetry.activation.v1"
 const TelemetryWebSocketCapability = "node.telemetry.wss.v1"
 const ResourceCapability = "node.resources.v1"

@@ -99,3 +99,27 @@ func TestTelemetryCapacityWarning(t *testing.T) {
 		t.Fatal("invalid capacity estimate", record)
 	}
 }
+
+func TestHeartbeatDiagnosticsDuringBackoff(t *testing.T) {
+	s, at := scheduleFixture(t, v1.DefaultTelemetrySettings())
+	s.retry.degraded = true
+	s.retry.refusals = 3
+	s.retry.refusedUntil = at.Add(2 * time.Minute)
+	s.window.pending.push(telemetrySample{at: at.Add(-time.Second), raw: []byte("secret-sample")}, telemetryBufferSamples)
+	d := telemetryLogState{lastError: "overloaded"}
+	d.collection(telemetryWorkResult{kind: 3}, errors.New("secret-ledger"), at)
+	snapshot := d.snapshot(s)
+	s.window.pending.pop()
+	d.collection(telemetryWorkResult{kind: 3}, nil, at.Add(time.Minute))
+	report := snapshot.report(at.Add(30 * time.Second))
+	if report.Mode != "degraded" || report.Refusals != 3 || report.BaseWaitSeconds != 90 || report.PendingSamples != 1 || report.OldestPendingSeconds != 31 || !report.TrafficSaveError || report.TrafficSaveAt != nil || report.FastAt != nil {
+		t.Fatalf("inconsistent report: %+v", report)
+	}
+	data, err := json.Marshal(v1.Heartbeat{Diagnostics: report})
+	if err != nil || len(data) > 2048 || bytes.Contains(data, []byte("secret")) || v1.ValidateTelemetryJSON(data, "Heartbeat", false) != nil {
+		t.Fatalf("invalid diagnostics %v %s", err, data)
+	}
+	if d.snapshot(s).report(at).TrafficSaveError {
+		t.Fatal("recovery missing")
+	}
+}
