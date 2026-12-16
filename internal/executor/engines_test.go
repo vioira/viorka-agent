@@ -48,6 +48,11 @@ func TestEngineJournalDoesNotReplayInterruptedEffects(t *testing.T) {
 			t.Fatalf("missing %q: %s", want, logs.String())
 		}
 	}
+	changedKey := d
+	changedKey.IdempotencyKey = "another"
+	if _, err = e.ExecuteEngine(t.Context(), changedKey); err == nil {
+		t.Fatal("an interrupted task was accepted with a new idempotency key")
+	}
 	d.Engine.Revision++
 	if _, err = e.ExecuteEngine(context.Background(), d); err == nil {
 		t.Fatal("changed dispatch accepted")

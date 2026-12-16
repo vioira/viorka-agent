@@ -124,9 +124,23 @@ func TestTrafficCalibrationDurableIdempotencyAndCycleChange(t *testing.T) {
 		t.Fatal("active cycle reset", p)
 	}
 	next := time.Date(2026, 12, 1, 0, 0, 1, 0, time.UTC)
+	// Even if the wall clock has crossed the boundary, a retained receipt
+	// proves the earlier commit. Equivalent offsets must match after restart.
+	replay := c
+	replay.PeriodStart = c.PeriodStart.In(time.FixedZone("UTC+8", 8*3600))
+	receipt, err := restored.CalibrationReceipt(t.Context(), "once", replay, next)
+	if err != nil || receipt == nil || receipt.RXBytes != "0" || receipt.TXBytes != "0" {
+		t.Fatal("lost retained receipt", receipt, err)
+	}
+	if _, err := restored.CalibrationReceipt(t.Context(), "once", conflict, next); err == nil {
+		t.Fatal("changed target matched receipt")
+	}
 	v, err := restored.Observe(next, boot, filter, trafficTestInterface(500, 900))
 	if err != nil || *v.RXBytes != 0 || v.PeriodEnd.Day() != 15 {
 		t.Fatal(v, err)
+	}
+	if _, err := restored.CalibrationReceipt(t.Context(), "once", replay, next); !errors.Is(err, ErrTrafficLedgerUnavailable) {
+		t.Fatal("manufactured receipt in new cycle", err)
 	}
 	if restored.Calibrate(context.Background(), "old", c, next) == nil {
 		t.Fatal("expired calibration accepted")

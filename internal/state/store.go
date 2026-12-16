@@ -109,6 +109,29 @@ func (s *Store) Write(name string, v any) error {
 	return WriteFile(s.dir, name, v)
 }
 
+// ReadUpdateFile is for the service launcher, which does not own the
+// Agent state lock. The installer owns the directory. Apply the same file
+// checks as the state store, while tolerating fields from newer supervisors.
+func ReadUpdateFile(dir, name string, out any) error {
+	if name != ".agent-update.json" && name != ".agent-update-history.json" {
+		return errors.New("invalid update file name")
+	}
+	const limit = 1 << 20
+	f, err := openPrivate(filepath.Join(dir, name), false, limit)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return err
+	}
+	if len(b) > limit {
+		return errors.New("update file too large")
+	}
+	return json.Unmarshal(b, out)
+}
+
 // WriteFile publishes JSON atomically in a caller-owned private directory.
 func WriteFile(dirPath, name string, v any) error {
 	if !validName(name) || name == "agent.lock" {

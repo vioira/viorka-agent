@@ -7,7 +7,6 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -34,6 +33,7 @@ const journalName = ".agent-update.json"
 var releasePublicKey string
 
 type receipt struct {
+	KeySHA256  string               `json:"key_sha256,omitempty"`
 	Attempt    uint64               `json:"attempt,omitempty"`
 	Delivery   *v1.UpdateDelivery   `json:"delivery,omitempty"`
 	Diagnostic *v1.UpdateDiagnostic `json:"diagnostic,omitempty"`
@@ -51,7 +51,8 @@ func (r receipt) validate() error {
 		return errors.New("invalid update phase")
 	}
 	// Receipts from before delivery support did not store an attempt.
-	if !r.Target.Valid() || r.Task == "" || len(r.Task) > 128 || r.Node == "" || r.Deadline.IsZero() ||
+	if !r.Target.Valid() || r.Task == "" || len(r.Task) > 128 || r.Node == "" || len(r.Node) > 128 || r.Deadline.IsZero() ||
+		r.KeySHA256 != "" && (r.Attempt == 0 || !v1.ValidEngineReleaseDigest(r.KeySHA256)) ||
 		r.Delivery != nil && (r.Attempt == 0 || !v1.ValidUpdateProxy(r.Delivery.Proxy)) ||
 		r.Diagnostic != nil && !r.Diagnostic.Valid() {
 		return errors.New("invalid update journal")
@@ -67,14 +68,11 @@ func (r receipt) save(dir, phase string) error {
 	return state.WriteFile(dir, journalName, r)
 }
 func readReceipt(dir string) (r receipt, err error) {
-	b, err := os.ReadFile(filepath.Join(dir, journalName))
+	err = state.ReadUpdateFile(dir, journalName, &r)
 	if errors.Is(err, os.ErrNotExist) {
 		return r, nil
 	}
 	if err != nil {
-		return r, err
-	}
-	if err := json.Unmarshal(b, &r); err != nil {
 		return r, err
 	}
 	// Older supervisors recorded any three-digit response. Recover only
@@ -123,18 +121,20 @@ func CanUpdate(ctx context.Context) bool {
 	defer cancel()
 	return serviceMatches(bounded)
 }
-func Ready() error {
+
+// Ready reports the local PID before waiting for a supervisor decision.
+// A trial or restoration may only publish state after its own commit.
+func Ready(ctx context.Context) error {
 	if !Managed() {
+		// A candidate with missing signing metadata or an unrecognized
+		// launcher must not fall through to ordinary management mode.
+		if os.Getenv("VIORKA_SUPERVISED") == "1" {
+			return errors.New("unverified supervised Agent")
+		}
 		return nil
 	}
-	return state.WriteFile(installDir, ".agent-ready", os.Getpid())
-}
-
-// WaitForActivation follows Ready: a trial worker must report readiness to
-// its supervisor before it can wait to publish persistent engine helpers.
-func WaitForActivation(ctx context.Context) error {
-	if !Managed() || DirectService() {
-		return nil
+	if DirectService() {
+		return state.WriteFile(installDir, ".agent-ready", os.Getpid())
 	}
 	bounded, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
@@ -142,15 +142,48 @@ func WaitForActivation(ctx context.Context) error {
 }
 
 func waitForActivation(ctx context.Context, dir string) error {
+	expected, err := readReceipt(dir)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Older supervisors only set VIORKA_SUPERVISED. New launchers also
+	// identify the phase so a missing receipt cannot bypass the barrier.
+	if phase := os.Getenv("VIORKA_UPDATE_PHASE"); phase != "" && expected.Phase != phase {
+		return errors.New("missing or superseded update phase")
+	}
+	if err := state.WriteFile(dir, ".agent-ready", os.Getpid()); err != nil {
+		return err
+	}
+	if expected.Phase != "trial" && expected.Phase != "restoring" {
+		return nil
+	}
+	want := "healthy"
+	if expected.Phase == "restoring" {
+		want = "update_rolled_back"
+	}
+	tick := time.NewTicker(250 * time.Millisecond)
+	defer tick.Stop()
 	for {
-		r, err := readReceipt(dir)
-		if err != nil || r.Phase != "trial" && r.Phase != "restoring" {
-			return err
-		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(250 * time.Millisecond):
+		case <-tick.C:
+			r, err := readReceipt(dir)
+			if err != nil {
+				return err
+			}
+			if !expected.sameIntent(r) || r.Attempt != expected.Attempt || r.KeySHA256 != expected.KeySHA256 {
+				return errors.New("update changed during activation")
+			}
+			if r.Phase == want {
+				return ctx.Err()
+			}
+			if r.Phase != expected.Phase {
+				return errors.New("update activation not committed")
+			}
 		}
 	}
 }
@@ -163,7 +196,11 @@ func UpdateReply(node string, d v1.TaskDispatch) (v1.TaskReply, error) {
 }
 func updateReply(dir, node, current string, d v1.TaskDispatch) (v1.TaskReply, error) {
 	var reply v1.TaskReply
-	if d.UpdateDelivery != nil && !v1.ValidUpdateProxy(d.UpdateDelivery.Proxy) || d.Operation != v1.AgentUpdateOperation || d.Engine != nil || d.TrafficCalibration != nil || d.ConfigSHA256 != "" || d.ResourceID != node || d.ResourceKind != "node" || d.Attempt == nil || *d.Attempt == 0 || d.TaskID == "" || len(d.TaskID) > 128 || d.IdempotencyKey == "" || len(d.IdempotencyKey) > 128 || d.AgentUpdate == nil || !d.AgentUpdate.Valid() || d.DeadlineAt.IsZero() || time.Until(d.DeadlineAt) > 11*time.Minute {
+	if node == "" || len(node) > 128 || d.Operation != v1.AgentUpdateOperation || d.ResourceID != node || d.ResourceKind != "node" ||
+		d.CertificateSync != nil || d.CertificateInspect != nil || d.Engine != nil || d.TrafficCalibration != nil || d.ConfigSHA256 != "" ||
+		d.Attempt == nil || *d.Attempt == 0 || d.TaskID == "" || len(d.TaskID) > 128 || d.IdempotencyKey == "" || len(d.IdempotencyKey) > 128 ||
+		d.UpdateDelivery != nil && !v1.ValidUpdateProxy(d.UpdateDelivery.Proxy) || d.AgentUpdate == nil || !d.AgentUpdate.Valid() ||
+		d.DeadlineAt.IsZero() || time.Until(d.DeadlineAt) > 11*time.Minute {
 		return reply, errors.New("invalid update dispatch")
 	}
 	reply = v1.TaskReply{TaskID: d.TaskID, Attempt: *d.Attempt, ResourceID: node, State: "accepted"}
@@ -171,28 +208,57 @@ func updateReply(dir, node, current string, d v1.TaskDispatch) (v1.TaskReply, er
 	if err != nil {
 		return reply, err
 	}
-	if r.Task == d.TaskID {
-		if (r.Attempt != 0 && r.Attempt != *d.Attempt) || !sameDelivery(r.Delivery, d.UpdateDelivery) || r.Node != node || r.Target != *d.AgentUpdate || !r.Deadline.Equal(d.DeadlineAt) {
+	key := sha256.Sum256([]byte(d.IdempotencyKey))
+	request := receipt{Attempt: *d.Attempt, KeySHA256: hex.EncodeToString(key[:]), Delivery: d.UpdateDelivery,
+		Task: d.TaskID, Node: node, Target: *d.AgentUpdate, Deadline: d.DeadlineAt, Phase: "pending"}
+	history, err := readUpdateHistory(dir, &r)
+	if err != nil {
+		return reply, err
+	}
+	for task, old := range history {
+		if old.Node == node && old.KeySHA256 == request.KeySHA256 && task != request.Task {
+			return reply, errors.New("update key reused with different task")
+		}
+	}
+	if old, ok := history[d.TaskID]; ok {
+		if !old.sameIntent(request) {
 			return reply, errors.New("update identity mismatch")
 		}
-		return r.reply(current, *d.Attempt)
+		if old.active() && r.Task != d.TaskID {
+			return reply, errors.New("missing active update receipt")
+		}
+		if old.KeySHA256 == "" {
+			// Bind the first matching replay of a pre-key receipt without
+			// rewriting the supervisor's state machine.
+			old.KeySHA256, old.Attempt = request.KeySHA256, request.Attempt
+			history[old.Task] = old
+			if err := history.save(dir); err != nil {
+				return reply, err
+			}
+		}
+		return old.reply(current, *d.Attempt)
 	}
-	if r.Phase == "pending" || r.Phase == "trial" || r.Phase == "restoring" {
+	if r.active() {
 		return reply, errors.New("another update is active")
 	}
-	if time.Now().After(d.DeadlineAt) || !d.AgentUpdate.NewerThan(current) {
-		reply.State = "failed"
-		reply.ErrorCode = "update_failed"
-		if time.Now().After(d.DeadlineAt) {
-			reply.ErrorCode = "deadline_exceeded"
-		} else if d.UpdateDelivery != nil {
-			reply.UpdateDiagnostic = &v1.UpdateDiagnostic{Stage: "prepare", Reason: "version"}
-		}
-		reply.AgentUpdate = d.AgentUpdate
+	if !time.Now().Before(d.DeadlineAt) {
+		reply.State, reply.ErrorCode, reply.AgentUpdate = "failed", "deadline_exceeded", d.AgentUpdate
 		return reply, nil
 	}
-	r = receipt{Attempt: *d.Attempt, Delivery: d.UpdateDelivery, Task: d.TaskID, Node: node, Target: *d.AgentUpdate, Deadline: d.DeadlineAt}
-	return reply, r.save(dir, "pending")
+	if !d.AgentUpdate.NewerThan(current) {
+		request.Phase = "update_failed"
+		if d.UpdateDelivery != nil {
+			request.Diagnostic = &v1.UpdateDiagnostic{Stage: "prepare", Reason: "version"}
+		}
+	}
+	history[request.Task] = request
+	if err := history.save(dir); err != nil {
+		return reply, err
+	}
+	if !request.active() {
+		return request.reply(current, *d.Attempt)
+	}
+	return reply, request.save(dir, "pending")
 }
 
 func (r receipt) reply(current string, attempt uint64) (v1.TaskReply, error) {
@@ -233,14 +299,27 @@ func sameDelivery(a, b *v1.UpdateDelivery) bool {
 // CompletedUpdate only reads the journal. A disappearing receipt must never
 // turn a completion check into a new installation.
 func CompletedUpdate(node, task string) (*v1.TaskReply, error) {
-	r, err := readReceipt(installDir)
+	return completedUpdate(installDir, node, task, agentversion.Version)
+}
+
+func completedUpdate(dir, node, task, version string) (*v1.TaskReply, error) {
+	r, err := readReceipt(dir)
 	if err != nil {
 		return nil, err
 	}
-	if r.Task != task || r.Node != node || r.Attempt == 0 || r.Delivery == nil {
+	if r.Task != task {
+		// A more recent manual update may have superseded the requested
+		// transaction while the Panel was waiting for a late receipt.
+		history, err := readUpdateHistory(dir, &r)
+		if err != nil {
+			return nil, err
+		}
+		r = history[task]
+	}
+	if r.Task != task || r.Node != node || r.Attempt == 0 || r.Delivery == nil || r.active() {
 		return nil, nil
 	}
-	reply, err := r.reply(agentversion.Version, r.Attempt)
+	reply, err := r.reply(version, r.Attempt)
 	if err != nil || reply.State == "accepted" {
 		return nil, err
 	}
@@ -337,6 +416,12 @@ func prepareAsset(ctx context.Context, dir string, r receipt, client *http.Clien
 	}
 	b, err := exec.CommandContext(ctx, f.Name(), "version").Output()
 	if err != nil || strings.TrimSpace(string(b)) != "viorka-agent "+strings.TrimPrefix(r.Target.Version, "v")+" (linux/"+runtime.GOARCH+")" {
+		return failedAt("check_version", "invalid")
+	}
+	// A signed asset must also contain the supervisor support and public
+	// key needed to identify itself as a managed worker on its next start.
+	b, err = exec.CommandContext(ctx, f.Name(), "update-supervisor", "--supported").Output()
+	if err != nil || strings.TrimSpace(string(b)) != v1.AgentUpdateCapability {
 		return failedAt("check_version", "invalid")
 	}
 	if err = exec.CommandContext(ctx, f.Name(), "config-check", "--config", filepath.Join(dir, "agent.json")).Run(); err != nil {

@@ -331,7 +331,7 @@ sh install.sh install --version=v1.2.3 --foreground
 
 发行工作流使用 GitHub Actions 的 `release` Environment。请在该环境中配置 Secret `AGENT_UPDATE_SIGNING_KEY`（独立保管的 Ed25519 PKCS#8 PEM 私钥）和变量 `AGENT_UPDATE_PUBLIC_KEY`（对应公钥的 DER SubjectPublicKeyInfo，以标准 Base64 单行编码）。工作流仅在 amd64 和 arm64 构建中嵌入公钥，签名前核对公私钥是否匹配。每个二进制旁新增 64 字节原始签名 `.sig`，签名输入依次为版本标签、资产名和小写 SHA-256，每项以 LF 结束。保留已有的 `.sha256` 产物。发布负责人配置正式密钥后才可发布；更换信任根需先安排已安装节点的引导升级。
 
-准备阶段验证签名、内容摘要、版本、架构及现有配置。监管进程保存 `viorka-agent.previous` 并持久写入试运行状态后切换二进制。新进程须读取注册身份、完成本地初始化并持续运行三秒。启动失败或试运行中断时恢复旧文件并再次检查旧进程。Panel 暂时失联时，本地健康判定继续进行；恢复管理连接后补报结果。管理连接会短暂中断，更新流程只操作 Agent。状态记录位于安装目录的 `.agent-update.json`。
+准备阶段验证签名、内容摘要、版本、架构及现有配置。监管进程保存 `viorka-agent.previous` 并持久写入试运行状态后切换二进制。新进程须读取注册身份、完成本地初始化并持续运行三秒。启动失败或试运行中断时恢复旧文件并再次检查旧进程。Panel 暂时失联时，本地健康判定继续进行；恢复管理连接后补报结果。管理连接会短暂中断，更新流程只操作 Agent。当前升级状态保存在安装目录的 `.agent-update.json`，旧任务回执与幂等键摘要保存在 `.agent-update-history.json`。
 
 如报告回滚失败或超过结果核对期限，请在节点查看 Agent 管理服务日志、磁盘上的 `viorka-agent version` 和本地更新记录。确认无更新进程后，用官方安装器覆盖安装已知正常的明确版本，复用原有配置及身份。安装器占用的目录锁与更新器创建的符号链接锁均位于 `.install-lock`；试运行或恢复期间应先让监管进程完成核对。
 

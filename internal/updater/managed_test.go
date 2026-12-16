@@ -105,14 +105,21 @@ func TestSignedCandidate(t *testing.T) {
 	releasePublicKey = base64.StdEncoding.EncodeToString(der)
 	r := testReceipt()
 	asset := "viorka-agent-linux-" + runtime.GOARCH
-	binary := "#!/bin/sh\ncase \"$1\" in version) echo 'viorka-agent 2.0.0 (linux/" + runtime.GOARCH + ")';; config-check) exit 0;; *) exit 1;; esac\n"
+	binary := "#!/bin/sh\ncase \"$1\" in version) echo 'viorka-agent 2.0.0 (linux/" + runtime.GOARCH + ")';; update-supervisor) echo agent.update.v1;; config-check) exit 0;; *) exit 1;; esac\n"
 	digest := sha256.Sum256([]byte(binary))
 	r.Target.SHA256 = hex.EncodeToString(digest[:])
 	signature := string(ed25519.Sign(priv, []byte(r.Target.Version+"\n"+asset+"\n"+r.Target.SHA256+"\n")))
-	for _, scenario := range []string{"ok", "via proxy", "proxy unavailable", "bad signature", "bad binary"} {
+	for _, scenario := range []string{"ok", "via proxy", "proxy unavailable", "bad signature", "bad binary", "missing update support"} {
 		t.Run(scenario, func(t *testing.T) {
 			dir := t.TempDir()
 			candidate := r
+			body, sig := binary, signature
+			if scenario == "missing update support" {
+				body = strings.Replace(body, "echo agent.update.v1", "exit 1", 1)
+				sum := sha256.Sum256([]byte(body))
+				candidate.Target.SHA256 = hex.EncodeToString(sum[:])
+				sig = string(ed25519.Sign(priv, []byte(candidate.Target.Version+"\n"+asset+"\n"+candidate.Target.SHA256+"\n")))
+			}
 			if scenario == "via proxy" || scenario == "proxy unavailable" {
 				candidate.Delivery = &v1.UpdateDelivery{Proxy: "https://mirror.example.com/github"}
 			}
@@ -123,9 +130,9 @@ func TestSignedCandidate(t *testing.T) {
 				if scenario == "proxy unavailable" {
 					return &http.Response{StatusCode: 502, Body: io.NopCloser(strings.NewReader(""))}, nil
 				}
-				b := binary
+				b := body
 				if strings.HasSuffix(req.URL.Path, ".sig") {
-					b = signature
+					b = sig
 					if scenario == "bad signature" {
 						b = strings.Repeat("x", 64)
 					}
@@ -152,7 +159,7 @@ func TestSignedCandidate(t *testing.T) {
 	}
 }
 func TestActivationRecovery(t *testing.T) {
-	for _, scenario := range []string{"healthy", "startup failure", "interrupted trial", "rollback failure"} {
+	for _, scenario := range []string{"healthy", "startup failure", "interrupted trial", "interrupted restore", "rollback failure"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
@@ -161,9 +168,12 @@ func TestActivationRecovery(t *testing.T) {
 			r := testReceipt()
 			s := supervisor{dir: dir}
 			defer func() { s.worker.stop() }()
-			healthy := []byte("#!/bin/sh\necho $$ > .agent-ready\nexec sleep 60\n")
+			// Distinct binaries must each be started in the expected phase.
+			workerFor := func(phase string) []byte {
+				return []byte("#!/bin/sh\n[ \"$VIORKA_UPDATE_PHASE\" = " + phase + " ] || exit 2\necho $$ > .agent-ready\nexec sleep 60\n")
+			}
 			bad := []byte("#!/bin/sh\nexit 1\n")
-			current := healthy
+			current := workerFor("restoring")
 			if scenario == "rollback failure" {
 				current = bad
 			}
@@ -173,24 +183,38 @@ func TestActivationRecovery(t *testing.T) {
 			}
 			next := bad
 			if scenario == "healthy" {
-				next = healthy
+				next = workerFor("trial")
 			}
 			if err := os.WriteFile(filepath.Join(dir, ".agent-next"), next, 0700); err != nil {
 				t.Fatal(err)
 			}
 			var err error
-			if scenario == "interrupted trial" {
-				if err = os.Rename(active, active+".previous"); err != nil {
+			switch scenario {
+			case "interrupted trial", "interrupted restore":
+				phase := "trial"
+				if err := os.Link(active, active+".previous"); err != nil {
 					t.Fatal(err)
 				}
-				if err = os.Rename(filepath.Join(dir, ".agent-next"), active); err != nil {
+				if scenario == "interrupted trial" {
+					if err := os.Rename(filepath.Join(dir, ".agent-next"), active); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					// The old binary was linked back just before power loss.
+					// Recovery must verify it again, even outside the window.
+					phase = "restoring"
+					r.Deadline = time.Now().UTC().Add(-time.Minute)
+					r.Diagnostic = &v1.UpdateDiagnostic{Stage: "activate", Reason: "start"}
+				}
+				if err := r.save(dir, phase); err != nil {
 					t.Fatal(err)
 				}
-				if err = r.save(dir, "trial"); err != nil {
-					t.Fatal(err)
+				saved, readErr := readReceipt(dir)
+				if readErr != nil || saved.Phase != phase {
+					t.Fatal(saved, readErr)
 				}
-				err = s.recover(ctx, r)
-			} else {
+				err = s.recover(ctx, saved)
+			default:
 				err = s.activate(ctx, r)
 			}
 			if (err != nil) != (scenario == "rollback failure") {
@@ -209,9 +233,21 @@ func TestActivationRecovery(t *testing.T) {
 			if got.Phase != want {
 				t.Fatalf("phase %q, want %q", got.Phase, want)
 			}
-			b, err := os.ReadFile(active)
-			if err != nil || string(b) != string(current) {
+			if scenario == "interrupted restore" && (got.Diagnostic == nil || *got.Diagnostic != *r.Diagnostic) {
+				t.Fatal("lost the original reason for rollback", got)
+			}
+			expected := current
+			if scenario == "healthy" {
+				expected = next
+			}
+			if b, err := os.ReadFile(active); err != nil || !bytes.Equal(b, expected) {
 				t.Fatal("unexpected installed binary", err)
+			}
+			if b, err := os.ReadFile(active + ".previous"); err != nil || !bytes.Equal(b, current) {
+				t.Fatal("previous binary was overwritten", err)
+			}
+			if _, err := os.Lstat(active + ".link"); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("leftover recovery link", err)
 			}
 		})
 	}

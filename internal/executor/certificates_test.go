@@ -57,6 +57,11 @@ func TestInterruptedCertificateDispatchRequiresInspection(t *testing.T) {
 	if err != nil || r.State != "failed" || r.ErrorCode != "cert_result_unknown" || r.Attempt != 2 {
 		t.Fatalf("replayed interrupted sync: %+v %v", r, err)
 	}
+	changedKey := task
+	changedKey.IdempotencyKey = "another"
+	if _, err = e.ExecuteCertificate(t.Context(), changedKey); err == nil {
+		t.Fatal("an interrupted task was accepted with a new idempotency key")
+	}
 	task.CertificateSync.PrivkeyPem = "different-key"
 	if _, err = e.ExecuteCertificate(context.Background(), task); err == nil {
 		t.Fatal("accepted idempotency conflict")

@@ -76,6 +76,16 @@ func (l *TrafficLedger) Calibrate(ctx context.Context, key string, c v1.TrafficC
 	return err
 }
 func (l *TrafficLedger) CalibrateWithReceipt(ctx context.Context, key string, c v1.TrafficCalibration, at time.Time) (*v1.TrafficCalibration, error) {
+	return l.calibration(ctx, key, c, at, true)
+}
+
+// CalibrationReceipt reconciles a prior intent after its execution deadline.
+// Only an existing matching entry can be made durable. Never set the counters.
+func (l *TrafficLedger) CalibrationReceipt(ctx context.Context, key string, c v1.TrafficCalibration, at time.Time) (*v1.TrafficCalibration, error) {
+	return l.calibration(ctx, key, c, at, false)
+}
+
+func (l *TrafficLedger) calibration(ctx context.Context, key string, c v1.TrafficCalibration, at time.Time, apply bool) (*v1.TrafficCalibration, error) {
 	if c.Validate() != nil || key == "" || len(key) > 128 {
 		return nil, fmt.Errorf("invalid calibration")
 	}
@@ -94,15 +104,21 @@ func (l *TrafficLedger) CalibrateWithReceipt(ctx context.Context, key string, c 
 	if l.snapshot == nil {
 		return nil, ErrTrafficLedgerUnavailable
 	}
-	if !l.snapshot.MonthStart.Equal(c.PeriodStart) || !l.period(at).start.Equal(c.PeriodStart) {
-		return nil, ErrTrafficPeriod
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if old, ok := l.snapshot.Calibrations[key]; ok {
-		if old != c {
+		if !old.PeriodStart.Equal(c.PeriodStart) || old.RXBytes != c.RXBytes || old.TXBytes != c.TXBytes {
 			return nil, fmt.Errorf("calibration idempotency conflict")
 		}
 		before := l.snapshot.CalibrationBefore[key]
 		return &before, l.saveLocked(ctx, at, true)
+	}
+	if !apply {
+		return nil, ErrTrafficLedgerUnavailable
+	}
+	if !l.snapshot.MonthStart.Equal(c.PeriodStart) || !l.period(at).start.Equal(c.PeriodStart) {
+		return nil, ErrTrafficPeriod
 	}
 	if len(l.snapshot.Calibrations) >= 64 {
 		return nil, ErrCalibrationLimit

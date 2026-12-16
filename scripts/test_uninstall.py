@@ -31,6 +31,8 @@ class Uninstall(unittest.TestCase):
                 install / 'agent.json': b'preserve configuration',
                 install / 'state/identity.json': b'preserve identity',
                 install / 'state/journal.json': b'preserve journal',
+                install / 'state/tasks.json': b'preserve node task receipts',
+                install / 'state/calibration-errors.json': b'preserve calibration diagnostics',
                 install / 'proxy.conf': b'preserve proxy config',
             }
             for path, data in preserved.items():
@@ -142,6 +144,10 @@ fi
                         link = root / 'etc/runlevels' / level / 'viorka-agent'
                         link.parent.mkdir(parents=True)
                         link.symlink_to(service)
+            update_metadata = [install / '.agent-update.json', install / '.agent-update-history.json']
+            if scenario != 'orphan_engines':
+                for path in update_metadata:
+                    path.write_bytes(b'update transaction')
             initial_service = service.read_bytes() if service.exists() else None
             agent.write_text('#!/bin/sh\necho unexpected-agent-execution >> "$CALLS"\nexit 99\n')
             before = agent.read_bytes()
@@ -275,6 +281,8 @@ esac
                     repeat = run(*args)
                     self.assertEqual(repeat.returncode, 0, repeat.stderr.decode())
                     self.assertNotIn('uninstall-engine', calls.read_text())
+                for path in update_metadata:
+                    self.assertFalse(path.exists())
                 self.assertEqual(foreign.read_text(), 'third-party service')
                 self.assertFalse(agent.exists())
                 self.assertFalse(service.exists())
@@ -329,6 +337,8 @@ esac
             result = run(*args, failure=scenario)
             success = scenario in ('', 'foreground', 'stopped', 'disabled')
             self.assertEqual(result.returncode == 0, success, result.stdout.decode() + result.stderr.decode())
+            for path in update_metadata:
+                self.assertEqual(path.exists(), not success, path.name)
             for path, data in preserved.items():
                 self.assertEqual(path.read_bytes(), data)
             self.assertNotIn('unexpected-', calls.read_text())

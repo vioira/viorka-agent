@@ -261,12 +261,9 @@ func (c *Client) RunWithReady(ctx context.Context, ready func() error) (runErr e
 	if err != nil {
 		return err
 	}
-	if err = updater.Ready(); err != nil {
-		return err
-	}
-	// A trial worker must not accept tasks and persist new journal results
-	// while its supervisor can still roll back to the previous binary.
-	if err := updater.WaitForActivation(ctx); err != nil {
+	// Report local readiness, then wait for the supervisor's commit before
+	// publishing helpers, accepting tasks or writing new task results.
+	if err = updater.Ready(ctx); err != nil {
 		return err
 	}
 	if !c.cfg.ProbeOnly && (c.cfg.Engine == "" || c.cfg.Engine == "sing-box") {
@@ -750,6 +747,10 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 			case "node.inspect", "traffic.calibrate":
 				// The executor's journal has one owner, even across socket reconnects.
 				exec.Calibrate = c.trafficCalibrate
+				exec.CalibrationReceipt = nil
+				if c.dailyLedger != nil {
+					exec.CalibrationReceipt = c.dailyLedger.CalibrationReceipt
+				}
 				execute = exec.ExecuteContext
 			}
 			c.engineWork = startEngineWork(c.runCtx, d, execute)
@@ -890,12 +891,7 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 			// Keep the precise journal receipt across reconnects. Older Panels
 			// accept only the two original calibration refusal codes.
 			if dispatch.Operation == "traffic.calibrate" && !ack.CalibrationErrors {
-				switch completed.reply.ErrorCode {
-				case "traffic_cycle_changed":
-					completed.reply.ErrorCode = "traffic_period_changed"
-				case "traffic_calibration_limit", "traffic_ledger_unavailable":
-					completed.reply.ErrorCode = "traffic_unavailable"
-				}
+				completed.reply.ErrorCode = executor.LegacyCalibrationError(completed.reply.ErrorCode)
 			}
 			msg := v1.Message("task.result", id.NodeID, ID(), completed.reply)
 			msg.CorrelationID = completed.reply.TaskID

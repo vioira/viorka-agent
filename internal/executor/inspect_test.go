@@ -191,12 +191,14 @@ func TestCalibrationUncertainWriteRequiresReconciliation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.Calibrate = func(context.Context, string, v1.TrafficCalibration, time.Time) (*v1.TrafficCalibration, error) {
-		return nil, state.ErrTrafficLedgerUnavailable
-	}
-	attempt++
-	if reply, err := e.Execute(d); !errors.Is(err, state.ErrTrafficLedgerUnavailable) || reply.State != "" {
-		t.Fatalf("an unreadable ledger settled a previously uncertain write: %+v %v", reply, err)
+	for _, failure := range []error{state.ErrTrafficLedgerUnavailable, state.ErrTrafficPeriod, state.ErrCalibrationLimit} {
+		e.Calibrate = func(context.Context, string, v1.TrafficCalibration, time.Time) (*v1.TrafficCalibration, error) {
+			return nil, failure
+		}
+		attempt++
+		if reply, err := e.Execute(d); !errors.Is(err, failure) || reply.State != "" || e.journal[d.IdempotencyKey].Reply.State != "running" {
+			t.Fatalf("ledger error %v settled a previously uncertain write: %+v %v", failure, reply, err)
+		}
 	}
 	e.Calibrate = func(_ context.Context, key string, got v1.TrafficCalibration, _ time.Time) (*v1.TrafficCalibration, error) {
 		if key != d.IdempotencyKey || got != target {

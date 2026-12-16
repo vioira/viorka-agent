@@ -63,7 +63,7 @@ func (e *Executor) validNodeEntry(item entry) bool {
 		return false
 	}
 	if r.State == "succeeded" {
-		return r.ErrorCode == "" && r.TrafficCalibration != nil && *r.TrafficCalibration == *target &&
+		return r.ErrorCode == "" && sameCalibration(r.TrafficCalibration, target) &&
 			r.TrafficBefore != nil && r.TrafficBefore.Validate() == nil && r.TrafficBefore.PeriodStart.Equal(target.PeriodStart)
 	}
 	if r.TrafficCalibration != nil || r.TrafficBefore != nil {

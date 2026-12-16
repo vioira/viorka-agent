@@ -84,9 +84,9 @@ Windows 网卡在协议中使用 `if` 加接口索引，例如 `if12`，回环�
 - **断电风险**。合并写入可减少闪存写入次数，也会推迟已对账日记录的可见时间。如果设备突然断电且内核计数器重置，最后一次成功写盘后的流量可能缺失。
 - **计费周期与规则**：声明 `node.traffic.v1` 后，`TelemetrySettings.traffic` 可指定精确网卡白名单（不存在则拒绝应用）、重置日期（1–31，短月取末日）与时区；周期规则变更在当前周期结束后生效，不重置当前累计。更换网卡白名单仅重建速率基线，保留本周期累计。
 - **流量校准（`traffic.calibrate`）**。Agent 先将执行意图写入 `tasks.json`，再将目标值和幂等记录原子写入 `traffic.dat`。单周期最多校准 64 次，超出后新任务以 `traffic_calibration_limit` 失败。账期变化返回 `traffic_cycle_changed`，首次执行前账本不可用返回 `traffic_ledger_unavailable`。重投复用已保存的终态。写盘结果不明时，重投按原幂等键核对账本。流量额度与计费方式仅用于展示，Agent 不执行限速或断网。
-  - 新错误码经 `node.traffic.calibration.errors.v1` 与 `hello_ack.calibration_errors` 协商。未协商时仅在线路上返回旧版通用错误码。
-  - 只有协商 `node.traffic.calibration.errors.v1` 且 Panel 确认 `hello_ack.calibration_errors` 时才发送细分错误码。否则按原协议返回 `traffic_period_changed` 或 `traffic_unavailable`。受监督升级的试运行进程等待主管确认激活后才连接 Panel。
-  - 新版可读取旧版 `tasks.json`，已写入细分错误码的任务记录无法被只识别旧码的 Agent 读取。降级前请核对版本兼容性，保留任务日志和流量账本。
+  - 只有协商 `node.traffic.calibration.errors.v1` 且 Panel 确认 `hello_ack.calibration_errors` 时才发送细分错误码。其他会话收到 `traffic_period_changed` 或 `traffic_unavailable`。
+  - `tasks.json` 保留旧版字段和通用错误码。细分原因存入 `calibration-errors.json`，以幂等键及完整主回执的摘要匹配。升级时自动转换曾直接写入主日志的细分错误码。补充文件缺失、损坏或不匹配时，重投仍返回已保存的通用失败结果。主日志损坏时拒绝重放并保留原文件。
+  - 重投须匹配任务 ID、幂等键、执行截止时间、账期和字节数。若在账本提交后、终态落盘前中断，Agent 按原键核对账本。超过执行期限后只能确认已有记录，不能重新设定累计值。未找到对应记录或账本不可读时，保留未确认的执行意图。
 - **日流量（`node.traffic.daily.v1`）**。基于原始网卡增量按配置时区累计，独立于月校准。跨午夜按时间比例分摊并标记边界估算。每批指标最多附带 16 条日记录，积压时取最旧 15 条和最新一条。Panel 在日记录事务提交后返回 `daily_traffic_acks`，Agent 用匹配的 `(day_start, revision)` 清理已结束日，保留最新一条。
 - **日流量对账（`node.traffic.daily.reconcile.v1`）**。与新版 Panel 协商后，Agent 只发送检查点中已持久化的日快照，日累计的可见时间取决于账本保存、上报周期和上一批回执。回执丢失或进程重启会重报同一快照。发生计数回退时，Agent 将 Panel 确认的接收、发送累计和本地在途增量原子写入账本，并继续使用已保存的网卡基线。已结束且无新增量的计费日立即退出待报队列，账本保留最近一批已校准结清的旧日，最多 16 条。校准保存失败时由账本继续重试，普通监控独立上报。主机重启后首个计数器读数建立新基线，该段流量标记为不完整。
 - **日流量历史缺口**。本地最多保留 366 条日记录。超过上限时淘汰最旧记录，相邻两次观测相隔超过 366×24 小时时从当日重建。两种情况都可能丢弃未确认记录，并在最新记录标记历史缺口（`quality` 位 `8`）。

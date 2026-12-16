@@ -64,7 +64,7 @@ flowchart TB
 4. Agent 在进程内串行执行节点任务、引擎任务、证书任务与公网入口备份。
    - `node.inspect` 和 `traffic.calibrate` 在终态已持久化后依次发出确认与结果。引擎和证书任务在开始时确认，结果以实际执行为准。
    - 管理 WSS 断开后，正在执行的任务沿用原期限，Agent 可以开始重连。新会话收到内容一致的任务后，可将结果关联到新的 attempt。当前会话最多暂存一条其他未确认任务。公网入口备份每个托管引擎最多暂存最新一份。执行期间延后自更新。
-   - 接受新 `agent.update` 时，Agent 将 `pending` 更新计划写入 `.agent-update.json` 并返回 `task.ack`（`accepted`）。平时由服务管理器直接监管 Agent。接到更新后，Agent 排空采集并释放状态锁，以同一服务 PID 切换成独立更新监管器。监管器在准备期间运行旧版 Agent，校验、切换及试运行结束后重新进入单 Agent 模式。在更新处于已派发、已接收或运行中时，Panel 暂停领取同一节点的其他任务。
+   - 接受新 `agent.update` 时，Agent 先保存幂等键摘要和任务身份，再将 `pending` 更新计划写入 `.agent-update.json` 并返回 `task.ack`（`accepted`）。平时由服务管理器直接监管 Agent。接到更新后，Agent 排空采集并释放状态锁，以同一服务 PID 切换成独立更新监管器。监管器在准备期间运行旧版 Agent，校验、切换及试运行结束后重新进入单 Agent 模式。在更新处于已派发、已接收或运行中时，Panel 暂停领取同一节点的其他任务。
 5. **断线重连与关闭**：
    - 临时断线采用基础 1 秒起步、每次翻倍至上限 30 秒的指数退避，并叠加 `[0, delay/2)` 随机抖动；会话健康存活超过 1 分钟后重置退避。
    - 遇到 `ErrIdentityRejected`（含 HTTP 401/403）或 `*tls.CertificateVerificationError` 立即终止进程（401 返回退出码 `77`），不通过自动重新注册绕过吊销。
@@ -80,6 +80,7 @@ Agent 自身数据与托管代理引擎目录物理隔离：
 | `~/.viorka-agent/viorka-agent` | `0700` | Agent 主二进制（安装器默认路径） |
 | `~/.viorka-agent/viorka-agent-supervisor` | `0700` | 签名发行版自更新监管二进制 |
 | `~/.viorka-agent/.agent-update.json` | `0600` | 自更新状态机与试运行记录 |
+| `~/.viorka-agent/.agent-update-history.json` | `0600` | 最多 128 条更新身份与历史回执，兼容旧监管程序重写当前记录 |
 | `<state_dir>/` | `0700` | Agent 私有状态目录（拒绝符号链接） |
 | `<state_dir>/agent.lock` | `0600` | 单实例内核 `flock` 锁文件 |
 | `<state_dir>/identity.json` | `0600` | Ed25519 私钥、`node_id`、`panel_url` 与 `active_origin` |
@@ -88,6 +89,7 @@ Agent 自身数据与托管代理引擎目录物理隔离：
 | `<state_dir>/node-telemetry-settings-concurrency.json` | `0600` | 携带并发字段的完整设置快照，启动时使用两份快照中版本较高的一份 |
 | `<state_dir>/traffic.dat` | `0600` | 带 SHA-256 校验封装的月/日流量与校准账本 |
 | `<state_dir>/tasks.json` | `0600` | 节点级任务（`node.inspect`、`traffic.calibrate`）幂等 Journal |
+| `<state_dir>/calibration-errors.json` | `0600` | 校准失败的补充原因，最多 1000 条，单独使用不能确认执行结果 |
 | `<state_dir>/engine-tasks.json` | `0600` | 引擎任务执行意图、阶段检查点与终态 Journal（`engine.recover` 跳过此文件） |
 | `/var/lib/viorka-engines/<engine>/` | `0700` | 托管引擎专属目录（二进制、配置、`state.json`、`published-endpoints.json`） |
 

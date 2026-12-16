@@ -60,14 +60,14 @@ type worker struct {
 	done chan error
 }
 
-func startWorker(dir string) (*worker, error) {
+func startWorker(dir, phase string) (*worker, error) {
 	if err := os.Remove(filepath.Join(dir, ".agent-ready")); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	cmd := exec.Command(filepath.Join(dir, "viorka-agent"), "run", "--config", filepath.Join(dir, "agent.json"))
 	cmd.SysProcAttr = &workerAttributes
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "VIORKA_SUPERVISED=1")
+	cmd.Env = append(os.Environ(), "VIORKA_SUPERVISED=1", "VIORKA_UPDATE_PHASE="+phase)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
@@ -107,8 +107,15 @@ func (w *worker) healthy(ctx context.Context, dir string) error {
 				if since.IsZero() {
 					since = time.Now()
 				} else if time.Since(since) >= 3*time.Second {
-					return nil
+					select {
+					case <-w.done:
+						return errors.New("worker exited")
+					default:
+						return ctx.Err()
+					}
 				}
+			} else {
+				since = time.Time{}
 			}
 		}
 	}
@@ -135,6 +142,13 @@ func releaseLock(dir string) error {
 	return nil
 }
 func linkReplace(src, dst string) error {
+	info, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0100 == 0 || info.Mode().Perm()&0022 != 0 {
+		return errors.New("unsafe Agent backup source")
+	}
 	tmp := dst + ".link"
 	if err := os.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -142,7 +156,15 @@ func linkReplace(src, dst string) error {
 	if err := os.Link(src, tmp); err != nil {
 		return err
 	}
-	return os.Rename(tmp, dst)
+	if err := os.Rename(tmp, dst); err != nil {
+		return err
+	}
+	// On restart both names may already point to the same inode. POSIX
+	// rename then succeeds without consuming the temporary hard link.
+	if err := os.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 type supervisor struct {
@@ -150,10 +172,10 @@ type supervisor struct {
 	worker *worker
 }
 
-func (s *supervisor) start(check bool, ctx context.Context) error {
-	w, err := startWorker(s.dir)
+func (s *supervisor) start(ctx context.Context, phase string) error {
+	w, err := startWorker(s.dir, phase)
 	s.worker = w
-	if err == nil && check {
+	if err == nil && phase != "pending" {
 		err = w.healthy(ctx, s.dir)
 	}
 	return err
@@ -165,7 +187,7 @@ func (s *supervisor) restore(ctx context.Context, r receipt) error {
 	s.worker.stop()
 	err := linkReplace(filepath.Join(s.dir, "viorka-agent.previous"), filepath.Join(s.dir, "viorka-agent"))
 	if err == nil {
-		err = s.start(true, ctx)
+		err = s.start(ctx, "restoring")
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -213,6 +235,12 @@ func (s *supervisor) apply(ctx context.Context, r receipt) error {
 	return s.activate(ctx, r)
 }
 func (s *supervisor) activate(ctx context.Context, r receipt) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !time.Now().Before(r.Deadline) {
+		return r.fail(s.dir, "update_failed", "activate", "timeout")
+	}
 	var err error
 	active := filepath.Join(s.dir, "viorka-agent")
 	if err = linkReplace(active, active+".previous"); err != nil {
@@ -223,8 +251,16 @@ func (s *supervisor) activate(ctx context.Context, r receipt) error {
 		return err
 	}
 	s.worker.stop()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Draining the old worker can consume the rest of the maintenance
+	// window. It is still safe to leave the active binary untouched.
+	if !time.Now().Before(r.Deadline) {
+		return r.fail(s.dir, "update_failed", "activate", "timeout")
+	}
 	if err = os.Rename(filepath.Join(s.dir, ".agent-next"), active); err == nil {
-		err = s.start(true, ctx)
+		err = s.start(ctx, "trial")
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -272,7 +308,7 @@ func Supervise(ctx context.Context) error {
 		switch r.Phase {
 		case "pending":
 			// Keep the old Agent available while the release is being prepared.
-			if err = s.start(false, ctx); err == nil {
+			if err = s.start(ctx, "pending"); err == nil {
 				err = s.apply(ctx, r)
 			}
 		case "trial", "restoring":

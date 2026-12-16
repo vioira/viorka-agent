@@ -56,6 +56,9 @@ func (e *Executor) ExecuteCertificate(ctx context.Context, d v1.TaskDispatch) (v
 		return reply, nil
 	}
 	for key, item := range journal {
+		if item.TaskID == d.TaskID {
+			return v1.TaskReply{}, errors.New("task id reused with different idempotency key")
+		}
 		if time.Since(item.Deadline) > 24*time.Hour {
 			delete(journal, key)
 		}

@@ -1032,7 +1032,7 @@ run
             rm -f "$install_dir/agent.json" || fail '删除 Agent 配置失败。'
             rm -rf "$install_dir/state" || fail '删除 Agent 状态失败。'
         fi
-        rm -f "$install_dir/viorka-agent" "$install_dir/viorka-agent.previous" "$install_dir/viorka-agent-supervisor" "$install_dir/.agent-service-sha256" "$install_dir/.agent-next" "$install_dir/.agent-next.partial" "$install_dir/.agent-ready" "$install_dir/.agent-update.json" "$install_dir/.supervisor-lock" || fail '删除 Agent 程序失败，请检查权限后重试。'
+        rm -f "$install_dir/viorka-agent" "$install_dir/viorka-agent.previous" "$install_dir/viorka-agent-supervisor" "$install_dir/.agent-service-sha256" "$install_dir/.agent-next" "$install_dir/.agent-next.partial" "$install_dir/.agent-ready" "$install_dir/.agent-update.json" "$install_dir/.agent-update-history.json" "$install_dir/.supervisor-lock" || fail '删除 Agent 程序失败，请检查权限后重试。'
         end_step
         heading "Agent 卸载完成（可重复执行）"
         if [ "$config_action" = keep ]; then

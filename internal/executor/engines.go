@@ -35,7 +35,7 @@ func (item engineEntry) interruptedDiagnostic() *v1.EngineDiagnostic {
 // ExecuteEngine journals intent before touching the runtime. An interrupted
 // operation is never replayed blindly: it reports unknown for reconciliation.
 func (e *Executor) ExecuteEngine(ctx context.Context, d v1.TaskDispatch) (reply v1.TaskReply, retErr error) {
-	if d.Engine == nil || d.Engine.Validate(d.Operation) != nil || d.ResourceKind != "engine" || d.ResourceID == "" || len(d.ResourceID) > 128 || d.Attempt == nil || *d.Attempt == 0 || len(d.TaskID) < 1 || len(d.TaskID) > 128 || len(d.IdempotencyKey) < 1 || len(d.IdempotencyKey) > 128 || d.TrafficCalibration != nil || d.DeadlineAt.IsZero() || d.DeadlineAt.After(time.Now().Add(10*time.Minute)) {
+	if d.Engine == nil || d.Engine.Validate(d.Operation) != nil || d.ResourceKind != "engine" || d.ResourceID == "" || len(d.ResourceID) > 128 || d.Attempt == nil || *d.Attempt == 0 || len(d.TaskID) < 1 || len(d.TaskID) > 128 || len(d.IdempotencyKey) < 1 || len(d.IdempotencyKey) > 128 || d.TrafficCalibration != nil || d.AgentUpdate != nil || d.UpdateDelivery != nil || d.CertificateSync != nil || d.CertificateInspect != nil || d.DeadlineAt.IsZero() || d.DeadlineAt.After(time.Now().Add(10*time.Minute)) {
 		return v1.TaskReply{}, fmt.Errorf("invalid engine dispatch")
 	}
 	logger := e.Logger
@@ -103,6 +103,9 @@ func (e *Executor) ExecuteEngine(ctx context.Context, d v1.TaskDispatch) (reply 
 		return r, nil
 	}
 	for key, old := range journal {
+		if old.TaskID == d.TaskID {
+			return v1.TaskReply{}, fmt.Errorf("task id reused with different idempotency key")
+		}
 		if time.Since(old.Deadline) > 24*time.Hour {
 			delete(journal, key)
 		}
