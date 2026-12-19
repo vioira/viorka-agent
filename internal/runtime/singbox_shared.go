@@ -114,6 +114,9 @@ func singboxSharedUsers(s *v1.EngineService, grants []singboxGrant) []map[string
 }
 
 func renderSingboxNative(c v1.EngineCommand, grants []singboxGrant) (map[string]any, error) {
+	return renderSingboxRoutes(c, grants, nil)
+}
+func renderSingboxRoutes(c v1.EngineCommand, grants []singboxGrant, ctrl *quotaControl) (map[string]any, error) {
 	if c.Name != "sing-box" {
 		return nil, errors.New("invalid sing-box command")
 	}
@@ -134,6 +137,11 @@ func renderSingboxNative(c v1.EngineCommand, grants []singboxGrant) (map[string]
 		switch {
 		case v1.IsQUICInbound(s.Protocol):
 			inbound = quicInbound(c.Name, s)
+			if ctrl != nil && !s.SharedUsers {
+				// The API formats an unnamed user differently across protocols.
+				// Give the sole identity a stable, non-secret local name.
+				inbound["users"].([]any)[0].(map[string]any)["name"] = s.ID
+			}
 		case v1.IsPlainProxyInbound(s.Protocol):
 			inbound = plainProxyInbound(c.Name, s)
 		case s.Protocol == "shadowsocks":
@@ -154,7 +162,24 @@ func renderSingboxNative(c v1.EngineCommand, grants []singboxGrant) (map[string]
 		}
 		inbounds = append(inbounds, inbound)
 	}
+	if ctrl != nil {
+		for _, s := range c.Services {
+			if s.Enabled && !s.SharedUsers && v1.IsQUICInbound(s.Protocol) {
+				mark := ctrl.Marks[s.ID]
+				if mark == 0 {
+					return nil, errAdmissionDrift
+				}
+				users[s.ID] = []singboxGrant{{ServiceID: s.ID, Mark: mark}}
+			}
+		}
+	}
 	config := singboxSharedEgress(c, users)
+	if ctrl != nil {
+		route := config["route"].(map[string]any)
+		// The loopback API is never a proxy destination.
+		reject := map[string]any{"type": "logical", "mode": "and", "rules": []any{map[string]any{"port": ctrl.Port}, map[string]any{"ip_cidr": []string{"127.0.0.0/8", "::1/128"}, "domain": "localhost"}}, "action": "reject"}
+		route["rules"] = append([]any{reject}, route["rules"].([]any)...)
+	}
 	config["log"] = map[string]any{"disabled": true}
 	config["inbounds"] = inbounds
 	return config, nil

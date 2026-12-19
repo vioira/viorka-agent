@@ -124,6 +124,13 @@ func admissionMatches(got, want []expr.Any) bool {
 		return false
 	}
 	for i := range want {
+		// nftables v0.3 does not decode NFTA_CT_SREG. A zero destination
+		// register is not a legal CT load. Check the store separately.
+		if w, ok := want[i].(*expr.Ct); ok && w.SourceRegister && w.Key == expr.CtKeyMARK && w.Register == 1 {
+			if v, ok := got[i].(*expr.Ct); ok && v.Key == w.Key && v.Register == 0 && !v.SourceRegister {
+				continue
+			}
+		}
 		a, e := expr.Marshal(byte(nftables.TableFamilyINet), got[i])
 		b, f := expr.Marshal(byte(nftables.TableFamilyINet), want[i])
 		if e != nil || f != nil || !bytes.Equal(a, b) {

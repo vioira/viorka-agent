@@ -269,11 +269,16 @@ func (c *Client) RunWithReady(ctx context.Context, ready func() error) (runErr e
 	}
 	if !c.cfg.ProbeOnly && (c.cfg.Engine == "" || c.cfg.Engine == "sing-box") {
 		bounded, cancel := context.WithTimeout(ctx, 10*time.Second)
-		err := managed.NewManaged(c.log()).SyncSingboxBootstrap(bounded)
+		runtime := managed.NewManaged(c.log())
+		err := runtime.SyncSingboxBootstrap(bounded)
 		cancel()
 		if err != nil {
 			// Leave management available for diagnosis and retry on the next apply.
 			c.log().Error("Could not sync sing-box restore-users", "error", err)
+		}
+		if managed.SupportsSingboxAdmission() {
+			stopGuard := runtime.WatchSingboxAdmission(ctx)
+			defer stopGuard()
 		}
 	}
 	if ready != nil {
@@ -433,6 +438,10 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 	relayAdmission := relayEnabled && managed.SupportsRelayAdmission()
 	if relayAdmission {
 		capabilities = append(capabilities, v1.EngineRelayAdmissionCapability)
+	}
+	singboxAdmission := c.telemetryEnabled && managedEnabled && engineSelected("sing-box") && managed.SupportsSingboxAdmission()
+	if singboxAdmission {
+		capabilities = append(capabilities, v1.EngineSingboxAdmissionCapability)
 	}
 	singboxUsers := c.telemetryEnabled && managedEnabled && engineSelected("sing-box") && managed.SupportsSingboxUsers()
 	xrayUsers := c.telemetryEnabled && managedEnabled && engineSelected("xray")
@@ -1113,6 +1122,9 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 				}
 				if d.Engine != nil && !offProfile && (d.Operation == v1.EngineUserOperation || d.Operation == v1.EngineUserListOperation || d.Engine.UsesSharedUsers()) && !c.telemetryEnabled {
 					return connectionError("task", "shared_users_unavailable", nil)
+				}
+				if d.Operation == v1.EngineSingboxAdmissionOperation && !singboxAdmission {
+					return connectionError("task", "singbox_admission_unavailable", nil)
 				}
 				if d.Engine != nil && !offProfile && d.Engine.Name == "sing-box" && (d.Engine.SingboxMetering || d.Operation == v1.EngineSingboxUserOperation || d.Engine.UsesSharedUsers()) && !singboxUsers {
 					return connectionError("task", "singbox_users_unavailable", nil)

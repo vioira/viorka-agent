@@ -87,6 +87,19 @@ SOCKS5 与 HTTP 入口分别要求协商 `engine.inbound.socks5.v1` 和 `engine.
 4. **切换与回滚**。`apply` 切换配置后，服务操作或健康检查失败会触发回滚。`upgrade` 替换二进制后，配置校验、重启或健康检查失败会触发回滚。Agent 在独立于任务取消的 30 秒窗口内尝试恢复旧配置或二进制及原运行状态。回滚失败返回 `engine_rollback_failed`（`degraded`）。
 5. **保存修订**。服务操作和适用的健康检查完成后，Agent 才把新修订写入 `state.json`。普通配置发布或升级保存失败时，Agent 会回读状态，尝试恢复原配置或二进制、运行状态和修订。普通配置发布回滚后还会核对活动配置和服务状态，无法确认恢复时返回 `engine_rollback_failed` 并保留回滚材料。sing-box 共享用户配置切换另由用户账本记录。
 
+### sing-box 按用户临时暂停
+
+启用遥测且管理范围包含 sing-box 时，Linux Agent 按内核能力协商 `engine.singbox.admission.v1`。Agent 与引擎须在同一网络命名空间，具备 `CAP_NET_ADMIN`、nf_tables、连接跟踪、可读的进程与套接字归属。共享身份仍依赖 `engine.user.singbox.v1`、nft 命令、有效的按用户计量和可用的专用标记位。独享 TCP 使用原生 netlink，无需管理 API 或 nft 可执行文件。容器只能在自己的网络命名空间里授予所需能力，避免使用特权容器或宿主机网络。
+
+- `engine.singbox.admission` 与发布、凭据切换和冷启动共用互斥保护。先核对本地引擎 ID、修订、运行意图、配置文件、进程启动时间、监听和授权版本，再由节点生成匹配条件。旧序号不能回滚策略，同序号只能查询或返回已回读确认的结果。任务不接受外部命令、PID、地址、端口、标记或任意过滤式。
+- 独立的 `inet viorka_singbox_admission` 表在 input 和 output 双向拦截。独享 TCP 按本机地址与监听端口匹配，保留 RST。共享入口按专属 SO_MARK 和回包的连接跟踪标记匹配，只使用 `0x00ffff00` 内的位。独享 QUIC 使用保留范围 `0x00ff0000` 至 `0x00ffff00`。禁止其他服务或策略路由重用这些位。计量表和计数代次在切换时保留。
+- 已建立 TCP 连接通过 Linux `INET_DIAG` 枚举，核对进程持有的文件描述符、inode、地址或标记及 socket cookie 后定向关闭。遇到不支持的内核、归属不明或扫描超限，保留限制并报告待清理。健康检查识别已暂停的监听，由受管进程实际持有的套接字确认健康。
+- 首次发布带 QUIC 的服务时会准备仅监听 `127.0.0.1` 的鉴权 API 和独立的 `00-control.json`。`quota-control.json` 与控制配置均为 `0600`，本机凭据不参与配置导出。使用同一受管二进制的固定连接查询和关闭操作，分别核对连接 ID、入站、用户及出口标记。限制业务转发时共享端口可能仍接受认证，QUIC 传输层也可能保持。升级前的 QUIC 服务应在维护时段重新发布以具备定向清理能力。
+- `singbox-quota.json` 以 `0600` 原子保存，读取时核验包含本地监听、标记与回执的完整性摘要，未完成时记录新旧限制的并集。先阻断、核对和清理，随后读取计量边界。恢复前单独核对即将放行的连接，避免其他暂停用户的清理延迟阻塞本次恢复。缺少恢复基线时保留限制。确认后的回执用于重连只读核对。首次启用会同步 `restore-users` 并更新下次启动的服务命令，运行中的 sing-box 保持不变。启动助手会在开放监听前恢复规则，即使 Agent 已退出。
+- Agent 在 Panel 断线期间继续每 15 秒核验一次已记录的限制，修复受管规则丢失，不接管同名第三方表。退出 Agent 只停止巡检。卸载受管引擎时才解除对应限制。未收到的新额度仍需 Panel 重连后同步。超额到生效受采样、传输和调度延迟影响。
+
+无此能力时仍由 Panel 使用兼容保护。执行失败后区分只读核对缺失、已阻断但清理未完成和无法判断。Panel 仅在重复确认拦截缺失时启用兼容保护，这可能引起重启。不得用删除计量表、关闭限额或清空连接来排障。
+
 ## 5. 只读检查、诊断与线路探测
 
 - **任务阶段诊断**。写入 `engine-tasks.json` 的引擎任务会更新执行阶段（`prepare`、`verify_binary`、`download`、`checksum`、`extract`、`install_binary`、`install_service`、`backup`、`validate`、`preflight`、`apply_config`、`start`、`stop`、`enable`、`disable`、`inspect`、`health`、`rollback`、`persist_state`）。任务失败时返回脱敏诊断（阶段、分类原因、可选 HTTP 状态码或退出码）。若进程在任务中途异常中断，重投时直接返回 `engine_result_unknown`（`interrupted: true`）并拒绝重复执行副作用。

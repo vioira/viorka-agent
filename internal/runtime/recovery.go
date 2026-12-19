@@ -87,7 +87,7 @@ func (m *Managed) observeManaged(ctx context.Context, name string, checkHealth b
 	if err != nil || singbox != nil && singbox.Pending != nil {
 		return nil, "engine_result_unknown"
 	}
-	wrapped := name == "sing-box" && (state.Command.SingboxMetering || singbox != nil) && m.singboxUnitOwned(dir, unit)
+	wrapped := name == "sing-box" && (state.Command.SingboxMetering || singbox != nil || singboxQuotaFilesExist(dir)) && m.singboxUnitOwned(dir, unit)
 	if !wrapped && !bytes.Equal(unit, expected) {
 		return nil, "engine_external"
 	}

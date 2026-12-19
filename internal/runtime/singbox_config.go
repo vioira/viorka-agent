@@ -20,7 +20,10 @@ func renderSingboxFiles(c v1.EngineCommand) (map[string][]byte, error) {
 }
 
 func renderSingboxFilesWithUsers(c v1.EngineCommand, grants []singboxGrant) (map[string][]byte, error) {
-	config, err := renderSingboxNative(c, grants)
+	return renderSingboxControlled(c, grants, nil)
+}
+func renderSingboxControlled(c v1.EngineCommand, grants []singboxGrant, ctrl *quotaControl) (map[string][]byte, error) {
+	config, err := renderSingboxRoutes(c, grants, ctrl)
 	if err != nil {
 		return nil, err
 	}
@@ -31,6 +34,9 @@ func renderSingboxFilesWithUsers(c v1.EngineCommand, grants []singboxGrant) (map
 	docs := map[string]map[string]any{
 		"00-base.json":   {"log": log, "outbounds": []any{map[string]any{"type": "direct", "tag": "direct"}}},
 		"00-egress.json": {"outbounds": config["outbounds"], "dns": config["dns"], "route": config["route"]},
+	}
+	if ctrl != nil {
+		docs[quotaControlConfig] = ctrl.config()
 	}
 	for _, inbound := range config["inbounds"].([]map[string]any) {
 		docs["01-"+inbound["tag"].(string)+".json"] = map[string]any{"inbounds": []map[string]any{inbound}}
@@ -125,7 +131,11 @@ func inspectSingboxWithUsers(dir string, c v1.EngineCommand, grants []singboxGra
 }
 
 func inspectSingboxGeneration(dir, generation string, c v1.EngineCommand, grants []singboxGrant) error {
-	expected, err := renderSingboxFilesWithUsers(c, grants)
+	ctrl, err := generationQuotaControl(dir, generation)
+	if err != nil {
+		return err
+	}
+	expected, err := renderSingboxControlled(c, grants, ctrl)
 	if err != nil {
 		return err
 	}
@@ -170,7 +180,11 @@ var errSingboxInvalidConfig = errors.New("invalid sing-box configuration")
 // owns the generation after success and may activate it only after the meter
 // and durable withdrawal fence are ready.
 func (m *Managed) stageSingboxUsers(ctx context.Context, dir string, c v1.EngineCommand, grants []singboxGrant) (string, error) {
-	files, err := renderSingboxFilesWithUsers(c, grants)
+	ctrl, err := m.stageQuotaControl(ctx, dir, c, grants)
+	if err != nil {
+		return "", err
+	}
+	files, err := renderSingboxControlled(c, grants, ctrl)
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", errSingboxInvalidConfig, err)
 	}
@@ -203,7 +217,11 @@ func (m *Managed) prepareConfig(ctx context.Context, dir string, c v1.EngineComm
 	if c.Name != "sing-box" {
 		return m.prepareSingle(ctx, dir, c)
 	}
-	files, err := renderSingboxFiles(c)
+	ctrl, err := m.stageQuotaControl(ctx, dir, c, nil)
+	if err != nil {
+		return nil, nil, "engine_admission_unavailable"
+	}
+	files, err := renderSingboxControlled(c, nil, ctrl)
 	if err != nil {
 		return nil, nil, "engine_invalid_config"
 	}
@@ -212,7 +230,7 @@ func (m *Managed) prepareConfig(ctx context.Context, dir string, c v1.EngineComm
 		return nil, nil, "engine_io_failed"
 	}
 	unit, err := os.ReadFile(m.unitPath(c.Name))
-	if err != nil || !bytes.Equal(unit, m.unit(c.Name, dir)) {
+	if err != nil || !bytes.Equal(unit, m.unit(c.Name, dir)) && !(singboxQuotaFilesExist(dir) && m.singboxUnitOwned(dir, unit)) {
 		return nil, nil, "engine_external"
 	}
 	stage, err := os.MkdirTemp(dir, ".conf-")
@@ -239,6 +257,11 @@ func (m *Managed) prepareConfig(ctx context.Context, dir string, c v1.EngineComm
 			return nil, cleanup, "engine_invalid_config"
 		}
 		return nil, cleanup, "engine_io_failed"
+	}
+	if ctrl != nil {
+		if err := m.ensureQuotaStartup(ctx, dir); err != nil {
+			return nil, cleanup, "engine_admission_unavailable"
+		}
 	}
 	rollback := func(context.Context) error {
 		return switchSingbox(dir, previous)

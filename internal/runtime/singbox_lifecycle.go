@@ -45,7 +45,17 @@ func (m *Managed) optInSingboxUnit(ctx context.Context, dir string, previous []b
 	if err := atomicEngineFile(path, unit, m.unitMode()); err != nil {
 		return err
 	}
-	return m.ctl(ctx, "sing-box", "daemon-reload")
+	if err := m.ctl(ctx, "sing-box", "daemon-reload"); err != nil {
+		// A failed reload must not look installed on retry. Roll back
+		// the file and refresh only the supervisor's unit cache.
+		restore, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer stop()
+		if undo := atomicEngineFile(path, previous, m.unitMode()); undo != nil {
+			return errors.Join(err, undo)
+		}
+		return errors.Join(err, m.ctl(restore, "sing-box", "daemon-reload"))
+	}
+	return nil
 }
 
 // LaunchManagedSingbox runs only from a private copy installed into the known
@@ -76,23 +86,37 @@ func (m *Managed) prepareSingboxStartup(ctx context.Context, dir string) (string
 	if err != nil || !state.Installed || state.Command.Name != "sing-box" {
 		return "", "", errSingboxUserState
 	}
-	journal, err := loadSingboxUserJournal(dir, state.EngineID)
+	journal, err := m.installedSingboxJournal(dir, state.EngineID, state.Command)
 	if err != nil {
 		return "", "", err
 	}
-	selected := journal.selection()
-	if err := inspectSingboxSelection(dir, selected); err != nil {
-		return "", "", err
-	}
-	if err := ctx.Err(); err != nil {
-		return "", "", err
-	}
-	if marks := selected.marks(); len(marks) > 0 {
-		if _, err := ensureSingboxMeter(ctx, marks); err != nil {
+	generation := "conf.d"
+	if journal == nil {
+		if state.Command.SingboxMetering || !singboxQuotaFilesExist(dir) {
+			return "", "", errSingboxUserState
+		}
+		if gen, err := singboxGeneration(dir); err != nil || gen == "" {
+			return "", "", errSingboxUserState
+		}
+	} else {
+		selected := journal.selection()
+		generation = selected.Generation
+		if err := inspectSingboxSelection(dir, selected); err != nil {
+			return "", "", err
+		}
+		if err := ctx.Err(); err != nil {
+			return "", "", err
+		}
+		if marks := selected.marks(); len(marks) > 0 {
+			if _, err := ensureSingboxMeter(ctx, marks); err != nil {
+				return "", "", err
+			}
+		}
+		if err := selectSingboxLink(dir, selected.Generation); err != nil {
 			return "", "", err
 		}
 	}
-	if err := selectSingboxLink(dir, selected.Generation); err != nil {
+	if err := restoreSingboxAdmission(ctx, dir, state.EngineID); err != nil {
 		return "", "", err
 	}
 	binary := filepath.Join(dir, "sing-box")
@@ -100,7 +124,7 @@ func (m *Managed) prepareSingboxStartup(ctx context.Context, dir string) (string
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0700 || !recoveryOwned(info) {
 		return "", "", errSingboxUserState
 	}
-	return binary, filepath.Join(dir, selected.Generation), nil
+	return binary, filepath.Join(dir, generation), nil
 }
 
 func inspectSingboxSelection(dir string, selected singboxUserConfig) error {

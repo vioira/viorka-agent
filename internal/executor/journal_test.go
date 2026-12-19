@@ -135,3 +135,24 @@ func TestInvalidJournalEntriesAreNotReplayed(t *testing.T) {
 		t.Fatal("certificate success must match its original targets")
 	}
 }
+
+func TestSingboxAdmissionRequiresMutationReceipt(t *testing.T) {
+	now := time.Now().UTC()
+	p := &v1.EngineSingboxAdmissionResult{Sequence: 4, PolicySHA256: strings.Repeat("a", 64), SampledAt: now}
+	item := engineEntry{TaskID: "task", ResourceID: "engine", Operation: v1.EngineSingboxAdmissionOperation,
+		Hash: strings.Repeat("b", 64), Deadline: now.Add(time.Minute),
+		Reply: v1.TaskReply{State: "succeeded", TaskID: "task", ResourceID: "engine", Attempt: 1, Engine: &v1.EngineResult{
+			Name: "sing-box", Version: "1.14.5", Revision: 4, Status: "running", SingboxAdmission: p,
+		}}}
+	for state, want := range map[string]bool{"applied": true, "cleanup_pending": true, "meter_pending": true, "absent": false, "drift": false, "unprotected": false} {
+		p.State = state
+		if validEngineEntry(item) != want {
+			t.Fatalf("unexpected journal replay eligibility for %q", state)
+		}
+	}
+	p.State = "applied"
+	item.Reply.Engine.InstalledRevision = &p.Sequence
+	if validEngineEntry(item) {
+		t.Fatal("admission mixed with a different operation")
+	}
+}

@@ -186,7 +186,7 @@ func (m *Managed) installedSingboxJournal(dir, id string, c v1.EngineCommand) (*
 	if err != nil {
 		return nil, err
 	}
-	if bytes.Equal(unit, m.unit("sing-box", dir)) {
+	if bytes.Equal(unit, m.unit("sing-box", dir)) || m.singboxUnitOwned(dir, unit) && singboxQuotaFilesExist(dir) {
 		return nil, nil
 	}
 	if journal == nil || !m.singboxUnitOwned(dir, unit) {
@@ -311,7 +311,7 @@ func (s *singboxUserJournal) plan(c v1.EngineCommand, batch *v1.EngineSingboxUse
 				}
 				wanted.User, wanted.Meter = previous.User, previous.Meter
 			} else {
-				if s.Serial == singboxMarkMask>>8 {
+				if s.Serial >= (quotaFirstMark>>8)-1 {
 					return nil, errSingboxUserState
 				}
 				s.Serial++

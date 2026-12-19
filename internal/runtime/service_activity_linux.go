@@ -357,7 +357,10 @@ func realmUDPSockets(ctx context.Context, proc, root string) (map[netip.AddrPort
 	return realmListenerSockets(ctx, proc, root, "udp", "07")
 }
 func realmListenerSockets(ctx context.Context, proc, root, network, state string) (map[netip.AddrPort]bool, error) {
-	owners, err := managedSocketOwners(ctx, proc, map[string]string{filepath.Join(root, "realm", "realm"): "realm"})
+	return managedListenerSockets(ctx, proc, root, "realm", network, state)
+}
+func managedListenerSockets(ctx context.Context, proc, root, name, network, state string) (map[netip.AddrPort]bool, error) {
+	owners, err := managedSocketOwners(ctx, proc, map[string]string{filepath.Join(root, name, name): name})
 	if err != nil || len(owners) == 0 {
 		return nil, err
 	}
@@ -380,7 +383,7 @@ func realmListenerSockets(ctx context.Context, proc, root, network, state string
 				return nil, errors.New("UDP observation limit exceeded")
 			}
 			fields := strings.Fields(scanner.Text())
-			if n == 0 || len(fields) < 10 || fields[3] != state || owners[fields[9]] != "realm" {
+			if n == 0 || len(fields) < 10 || fields[3] != state || owners[fields[9]] != name {
 				continue
 			}
 			addr, err := procEndpoint(fields[1])

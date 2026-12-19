@@ -29,7 +29,11 @@ func (m *Managed) readEngineConfiguration(dir string, command v1.EngineCommand, 
 			return nil, os.ErrNotExist
 		}
 		base = filepath.Join(dir, generation)
-		expected, err = renderSingboxFiles(command)
+		ctrl, err := generationQuotaControl(dir, generation)
+		if err != nil {
+			return nil, err
+		}
+		expected, err = renderSingboxControlled(command, nil, ctrl)
 		if err != nil {
 			return nil, err
 		}
@@ -71,6 +75,9 @@ func (m *Managed) readEngineConfiguration(dir string, command v1.EngineCommand, 
 		total += len(data)
 		if total > v1.MaxEngineConfigurationBytes || !bytes.Equal(data, expected[name]) {
 			return nil, os.ErrInvalid
+		}
+		if name == quotaControlConfig {
+			continue
 		}
 		result.Files = append(result.Files, &v1.EngineConfigFile{Name: name, Content: string(data)})
 	}

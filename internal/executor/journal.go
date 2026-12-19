@@ -89,7 +89,7 @@ func validEngineEntry(item engineEntry) bool {
 		return r.ErrorCode == "" && r.Engine == nil && v1.ValidEngineDiagnostic(item.interruptedDiagnostic())
 	}
 	result := r.Engine
-	if result == nil || result.ErrorCode != r.ErrorCode || !v1.ValidEngineDiagnostic(result.Diagnostic) ||
+	if result == nil || (item.Operation == v1.EngineSingboxAdmissionOperation && r.State == "succeeded") != (result.SingboxAdmission != nil) || result.ErrorCode != r.ErrorCode || !v1.ValidEngineDiagnostic(result.Diagnostic) ||
 		v1.EngineMinimumVersion(result.Name) == "" || result.Version == "" || len(result.Version) > 64 || result.Revision > 1<<53-1 {
 		return false
 	}
@@ -121,6 +121,13 @@ func validEngineEntry(item engineEntry) bool {
 		return result.Status == "not_installed"
 	case v1.EngineUserOperation:
 		return result.UserState != nil
+	case v1.EngineSingboxAdmissionOperation:
+		// Inspections are never journaled. Only replay a verified mutation.
+		a := result.SingboxAdmission
+		return result.Name == "sing-box" && (result.Status == "running" || result.Status == "stopped") &&
+			result.Revision != 0 && a.Valid() && (a.State == "applied" || a.State == "cleanup_pending" || a.State == "meter_pending") &&
+			result.Configuration == nil && result.Recovery == nil && result.RecoveryRevision == nil && result.InstalledRevision == nil &&
+			result.SingboxUsers == nil && result.UserState == nil && result.UserPage == nil && result.RelayProbe == nil
 	case v1.EngineSingboxUserOperation:
 		return v1.ValidSingboxBatchResult(result.SingboxUsers)
 	default:

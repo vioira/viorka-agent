@@ -56,7 +56,7 @@ func (m *Managed) SyncSingboxBootstrap(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if journal == nil && !state.Command.SingboxMetering {
+	if journal == nil && !state.Command.SingboxMetering && !singboxQuotaFilesExist(dir) {
 		return nil
 	}
 	if err := m.checkOtherService("sing-box"); err != nil {
@@ -66,13 +66,27 @@ func (m *Managed) SyncSingboxBootstrap(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if !m.singboxUnitOwned(dir, unit) {
+	if !m.singboxUnitOwned(dir, unit) && (journal != nil || state.Command.SingboxMetering || !bytes.Equal(unit, m.unit("sing-box", dir))) {
 		return os.ErrPermission
 	}
 	if err := m.checkLocalServiceOverrides(ctx, "sing-box"); err != nil {
 		return err
 	}
-	return m.installSingboxBootstrap(ctx, dir)
+	if err := m.installSingboxBootstrap(ctx, dir); err != nil {
+		return err
+	}
+	if !singboxQuotaFilesExist(dir) {
+		return nil
+	}
+	if err := m.optInSingboxUnit(ctx, dir, unit); err != nil {
+		return err
+	}
+	unlockStartup, err := lockSingboxStartup(ctx, dir)
+	if err != nil {
+		return err
+	}
+	defer unlockStartup()
+	return restoreSingboxAdmission(ctx, dir, state.EngineID)
 }
 
 func (m *Managed) installSingboxBootstrap(ctx context.Context, dir string) error {

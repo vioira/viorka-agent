@@ -429,6 +429,11 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 	} else {
 		r.Status = "not_installed"
 	}
+	if c.Name == "sing-box" && operation == "engine.apply" && old.Installed {
+		if err := guardSingboxAdmission(dir, old.Command, c); err != nil {
+			return fail("engine_admission_mismatch")
+		}
+	}
 	// Resolving a pending base switch can change the selected generation and
 	// restart or stop the service. Only an apply may perform this repair.
 	if c.Name == "sing-box" && old.Installed && operation == "engine.apply" && singboxUserJournalExists(dir) {
@@ -458,7 +463,7 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			}
 		}
 	}
-	if operation != v1.EngineUserOperation && operation != v1.EngineUserListOperation && operation != v1.EngineSingboxUserOperation && old.Command.Revision >= c.Revision && !c.RecoveryCheck {
+	if operation != v1.EngineUserOperation && operation != v1.EngineUserListOperation && operation != v1.EngineSingboxUserOperation && operation != v1.EngineSingboxAdmissionOperation && old.Command.Revision >= c.Revision && !c.RecoveryCheck {
 		return fail("engine_result_unknown")
 	}
 	unitPath := m.unitPath(c.Name)
@@ -468,6 +473,19 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 		}
 	} else if err == nil && !m.ownsUnit(unit) {
 		return fail("engine_external")
+	}
+	if operation == v1.EngineSingboxAdmissionOperation {
+		if !old.Installed || old.EngineID != id || old.Command.Revision != c.Revision || old.Command.Version != c.Version || old.Command.RunIntent != c.RunIntent {
+			return fail("engine_admission_mismatch")
+		}
+		if err := m.executeSingboxAdmission(ctx, dir, old, c.SingboxAdmission, &r); err != nil {
+			if errors.Is(err, errAdmissionDrift) {
+				return fail("engine_admission_mismatch")
+			}
+			m.logger.Warn("Failed to verify sing-box quota protection", "error", err)
+			return fail("engine_admission_unavailable")
+		}
+		return r, nil
 	}
 	if operation == v1.EngineSingboxUserOperation {
 		return m.executeSingboxBatch(ctx, dir, old, c, r), nil
@@ -621,6 +639,11 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			}
 			if previous != "" && os.RemoveAll(filepath.Join(dir, previous)) != nil {
 				return fail("engine_io_failed")
+			}
+		}
+		if c.Name == "sing-box" {
+			if err := removeSingboxAdmission(ctx, dir, id); err != nil {
+				return fail("engine_result_unknown")
 			}
 		}
 		if c.Name == "realm" && (admissionPolicyExists(dir) || hasRelayFlowLimits(old.SessionLimits)) {
@@ -921,6 +944,13 @@ func (m *Managed) healthyWithSessionLimits(ctx context.Context, c v1.EngineComma
 	if err := checkpoint(ctx, "health"); err != nil {
 		return err
 	}
+	if c.Name == "sing-box" {
+		var err error
+		c, err = singboxHealthCommand(filepath.Join(m.root, c.Name), c)
+		if err != nil {
+			return err
+		}
+	}
 	all := make([]*v1.EngineService, 0, len(c.Services))
 	for _, service := range c.Services {
 		if service.Enabled {
@@ -934,10 +964,10 @@ func (m *Managed) healthyWithSessionLimits(ctx context.Context, c v1.EngineComma
 			return err
 		}
 		if m.ctl(ctx, c.Name, "is-active") == nil {
-			failed := m.failedListeners(ctx, pending, nil, limitedTCP)
+			failed := m.failedEngineListeners(ctx, c.Name, pending, nil, limitedTCP)
 			if len(failed) == 0 && len(pending) < len(all) {
 				// A listener that passed an earlier round may have gone down.
-				failed = m.failedListeners(ctx, all, pending, limitedTCP)
+				failed = m.failedEngineListeners(ctx, c.Name, all, pending, limitedTCP)
 			}
 			if len(failed) == 0 {
 				return ctx.Err()
@@ -959,6 +989,9 @@ func (m *Managed) healthyWithSessionLimits(ctx context.Context, c v1.EngineComma
 	return errors.New("health failed")
 }
 func (m *Managed) failedListeners(ctx context.Context, services, checked []*v1.EngineService, limitedTCP bool) []*v1.EngineService {
+	return m.failedEngineListeners(ctx, "realm", services, checked, limitedTCP)
+}
+func (m *Managed) failedEngineListeners(ctx context.Context, name string, services, checked []*v1.EngineService, limitedTCP bool) []*v1.EngineService {
 	var failed []*v1.EngineService
 	var udpSockets map[netip.AddrPort]bool
 	checkedUDP := false
@@ -973,9 +1006,9 @@ func (m *Managed) failedListeners(ctx context.Context, services, checked []*v1.E
 		}
 		host := localProbeHost(service.ListenHost)
 		var err error
-		if (service.AdmissionBlocked || limitedTCP) && service.Protocol != "udp" {
+		if (service.AdmissionBlocked || limitedTCP) && v1.InboundNetwork(service.Protocol) != "udp" {
 			if !checkedTCP {
-				blockedTCP, err = realmListenerSockets(ctx, "/proc", m.root, "tcp", "0A")
+				blockedTCP, err = managedListenerSockets(ctx, filepath.Join(m.hostRoot, "proc"), m.root, name, "tcp", "0A")
 				checkedTCP = true
 			}
 			ip, _ := netip.ParseAddr(service.ListenHost)
@@ -984,12 +1017,12 @@ func (m *Managed) failedListeners(ctx context.Context, services, checked []*v1.E
 			}
 			continue
 		}
-		if service.Protocol == "udp" {
+		if service.Protocol == "udp" || service.AdmissionBlocked && v1.IsQUICInbound(service.Protocol) {
 			if !checkedUDP {
-				udpSockets, err = realmUDPSockets(ctx, "/proc", m.root)
+				udpSockets, err = managedListenerSockets(ctx, filepath.Join(m.hostRoot, "proc"), m.root, name, "udp", "07")
 				checkedUDP = true
 				if err != nil {
-					m.logger.Debug("Realm UDP listeners unavailable", "error", err)
+					m.logger.Debug("Managed UDP listeners unavailable", "error", err)
 				}
 			}
 			ip, err := netip.ParseAddr(service.ListenHost)

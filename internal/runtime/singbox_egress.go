@@ -113,7 +113,7 @@ func singboxSharedEgress(c v1.EngineCommand, users map[string][]singboxGrant) ma
 			if s.Protocol == "socks5" || s.Protocol == "shadowsocks" && s.SharedUsers {
 				tcpInbounds = append(tcpInbounds, s.ID)
 			}
-			if s.SharedUsers {
+			if s.SharedUsers || len(users[s.ID]) > 0 {
 				sharedTags = append(sharedTags, s.ID)
 			}
 		}
@@ -154,7 +154,7 @@ func singboxSharedEgress(c v1.EngineCommand, users map[string][]singboxGrant) ma
 			if !service.Enabled || len(selected) > 0 && !slices.Contains(selected, service.ID) {
 				continue
 			}
-			if !service.SharedUsers {
+			if !service.SharedUsers && len(users[service.ID]) == 0 {
 				ordinary = append(ordinary, service.ID)
 				continue
 			}
@@ -162,7 +162,10 @@ func singboxSharedEgress(c v1.EngineCommand, users map[string][]singboxGrant) ma
 				continue
 			}
 			for _, g := range users[service.ID] {
-				match := map[string]any{"inbound": service.ID, "auth_user": g.authUser(service)}
+				match := map[string]any{"inbound": service.ID}
+				if service.SharedUsers {
+					match["auth_user"] = g.authUser(service)
+				}
 				marked := singboxAndCondition(match, rule)
 				marked["action"], marked["outbound"] = "route", markedTag(outbound, g.Mark)
 				rules = append(rules, marked)

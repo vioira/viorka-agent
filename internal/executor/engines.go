@@ -73,6 +73,7 @@ func (e *Executor) ExecuteEngine(ctx context.Context, d v1.TaskDispatch) (reply 
 	// inspection can complete a previously authorized transition using the
 	// runtime's durable withdrawal fence and process verification.
 	if d.Operation == v1.EngineRecoverOperation || d.Operation == v1.EngineUserListOperation ||
+		d.Operation == v1.EngineSingboxAdmissionOperation && d.Engine.SingboxAdmission.Inspect ||
 		d.Operation == v1.EngineSingboxUserOperation && (d.Engine.SingboxUsers.Action == "inspect" || d.Engine.SingboxUsers.Action == "collect") {
 		stage = "inspect"
 		return runEngineTask(ctx, d, logger, e.EngineProfile, e.EngineSessionLimits, nil)

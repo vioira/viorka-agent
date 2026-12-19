@@ -239,7 +239,7 @@ func (c EngineCommand) UsesSharedUsers() bool {
 
 func EngineOperation(op string) bool {
 	switch op {
-	case "engine.install", "engine.upgrade", "engine.start", "engine.stop", "engine.uninstall", "engine.apply", "engine.inspect", EngineRecoverOperation, EngineUserOperation, EngineUserListOperation, EngineSingboxUserOperation:
+	case "engine.install", "engine.upgrade", "engine.start", "engine.stop", "engine.uninstall", "engine.apply", "engine.inspect", EngineRecoverOperation, EngineUserOperation, EngineUserListOperation, EngineSingboxUserOperation, EngineSingboxAdmissionOperation:
 		return true
 	}
 	return false
@@ -281,6 +281,9 @@ func (c EngineCommand) Validate(operation string) error {
 	}
 	singbox := c.Name == "sing-box"
 	if c.SingboxMetering && (!singbox || operation != "engine.install" && operation != "engine.apply") {
+		return bad
+	}
+	if (operation == EngineSingboxAdmissionOperation) != (c.SingboxAdmission != nil) || c.SingboxAdmission != nil && (!singbox || c.Revision == 0 || c.AllowUnreachable || !c.SingboxAdmission.Valid()) {
 		return bad
 	}
 	if (operation == EngineSingboxUserOperation) != (c.SingboxUsers != nil) {
@@ -474,7 +477,7 @@ func engineHost(s string) bool {
 
 func EngineErrorCode(code string) bool {
 	switch code {
-	case "engine_config_unavailable", "engine_dependency_missing", "engine_dependency_install_failed", "engine_binary_unusable", "engine_unsupported", "engine_external", "engine_download_failed", "engine_checksum", "engine_invalid_config", "engine_target_unreachable", "engine_port_conflict", "engine_start_failed", "engine_rollback_failed", "engine_io_failed", "engine_meter_counters_remaining", "engine_result_unknown", "deadline_exceeded":
+	case "engine_config_unavailable", "engine_dependency_missing", "engine_dependency_install_failed", "engine_binary_unusable", "engine_unsupported", "engine_external", "engine_download_failed", "engine_checksum", "engine_invalid_config", "engine_target_unreachable", "engine_port_conflict", "engine_start_failed", "engine_rollback_failed", "engine_io_failed", "engine_meter_counters_remaining", "engine_admission_unavailable", "engine_admission_mismatch", "engine_result_unknown", "deadline_exceeded":
 		return true
 	}
 	return false

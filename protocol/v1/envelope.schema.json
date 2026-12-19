@@ -517,7 +517,8 @@
                   "engine.recover",
                   "engine.user.change",
                   "engine.user.list",
-                  "engine.singbox.users"
+                  "engine.singbox.users",
+                  "engine.singbox.admission"
                 ]
               }
             }
@@ -851,6 +852,33 @@
                 "properties": {
                   "release_sha256": false,
                   "release_proxy": false
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "operation": {
+                "const": "engine.singbox.admission"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "engine": {
+                "required": [
+                  "singbox_admission"
+                ]
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "engine": {
+                "properties": {
+                  "singbox_admission": false
                 }
               }
             }
@@ -2919,6 +2947,9 @@
           "type": "string",
           "pattern": "^[0-9a-f]{64}$",
           "description": "Required SHA-256 of the official release asset for installation or upgrade."
+        },
+        "singbox_admission": {
+          "$ref": "#/$defs/EngineSingboxAdmission"
         }
       },
       "if": {
@@ -3265,6 +3296,45 @@
               }
             }
           }
+        },
+        {
+          "if": {
+            "required": [
+              "singbox_admission"
+            ]
+          },
+          "then": {
+            "properties": {
+              "name": {
+                "const": "sing-box"
+              },
+              "revision": {
+                "minimum": 1
+              },
+              "allow_unreachable": {
+                "const": false
+              },
+              "services": {
+                "maxItems": 0
+              },
+              "singbox_metering": {
+                "const": false
+              },
+              "outbounds": {
+                "maxItems": 0
+              },
+              "routing": false,
+              "user_change": false,
+              "user_list": false,
+              "singbox_users": false,
+              "relay_probe": false,
+              "include_config": false,
+              "recovery_check": false,
+              "release_proxy": false,
+              "release_sha256": false,
+              "outbound_ip_mode": false
+            }
+          }
         }
       ]
     },
@@ -3343,6 +3413,9 @@
           "minimum": 1,
           "maximum": 9007199254740991,
           "description": "Local committed revision of the verified installed binary, returned when requested on successful ordinary engine.inspect."
+        },
+        "singbox_admission": {
+          "$ref": "#/$defs/EngineSingboxAdmissionResult"
         }
       },
       "allOf": [
@@ -3368,6 +3441,41 @@
               "configuration": false,
               "recovery": false,
               "relay_probe": false
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "singbox_admission"
+            ]
+          },
+          "then": {
+            "properties": {
+              "name": {
+                "const": "sing-box"
+              },
+              "revision": {
+                "minimum": 1
+              },
+              "error_code": {
+                "const": ""
+              },
+              "user_state": false,
+              "user_page": false,
+              "configuration": false,
+              "recovery": false,
+              "relay_probe": false,
+              "singbox_users": false,
+              "diagnostic": false,
+              "installed_revision": false,
+              "recovery_revision": false,
+              "status": {
+                "enum": [
+                  "running",
+                  "stopped"
+                ]
+              }
             }
           }
         }
@@ -5287,6 +5395,271 @@
       "required": [
         "grants",
         "generation"
+      ]
+    },
+    "EngineSingboxAdmission": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sequence": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "inspect": {
+          "type": "boolean"
+        },
+        "blocks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EngineSingboxBlock"
+          },
+          "maxItems": 288,
+          "uniqueItems": true,
+          "allOf": [
+            {
+              "contains": {
+                "required": [
+                  "service_id"
+                ]
+              },
+              "minContains": 0,
+              "maxContains": 32
+            },
+            {
+              "contains": {
+                "required": [
+                  "grant_id"
+                ]
+              },
+              "minContains": 0,
+              "maxContains": 256
+            }
+          ]
+        }
+      },
+      "required": [
+        "sequence",
+        "blocks"
+      ]
+    },
+    "EngineSingboxBlock": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "service_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        },
+        "assignment": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{32}$"
+        },
+        "grant_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "credential_version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "exhausted",
+            "expired",
+            "member_disabled",
+            "listener_meter_waiting",
+            "listener_meter_stale",
+            "grant_meter_stale"
+          ]
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "oneOf": [
+        {
+          "required": [
+            "service_id",
+            "assignment"
+          ],
+          "properties": {
+            "grant_id": false,
+            "version": false,
+            "credential_version": false,
+            "reason": {
+              "not": {
+                "const": "grant_meter_stale"
+              }
+            }
+          }
+        },
+        {
+          "required": [
+            "grant_id",
+            "version",
+            "credential_version"
+          ],
+          "properties": {
+            "service_id": false,
+            "assignment": false,
+            "reason": {
+              "not": {
+                "enum": [
+                  "listener_meter_stale",
+                  "listener_meter_waiting"
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "EngineSingboxAdmissionResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sequence": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "policy_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "applied",
+            "cleanup_pending",
+            "meter_pending",
+            "unprotected",
+            "absent",
+            "drift"
+          ]
+        },
+        "sampled_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "observed_sequence": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "meters": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EngineSingboxAdmissionMeter"
+          },
+          "maxItems": 288,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "sequence",
+        "policy_sha256",
+        "state",
+        "sampled_at"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "observed_sequence"
+            ]
+          },
+          "then": {
+            "properties": {
+              "state": {
+                "const": "drift"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "enum": [
+                  "absent",
+                  "drift",
+                  "unprotected",
+                  "meter_pending"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "meters": {
+                "maxItems": 0
+              }
+            }
+          }
+        }
+      ]
+    },
+    "EngineSingboxAdmissionMeter": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "service_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        },
+        "grant_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        },
+        "epoch": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{32}$"
+        },
+        "up": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        },
+        "down": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        }
+      },
+      "required": [
+        "epoch",
+        "up",
+        "down"
+      ],
+      "oneOf": [
+        {
+          "required": [
+            "service_id"
+          ],
+          "properties": {
+            "down": {
+              "const": 0
+            },
+            "grant_id": false
+          }
+        },
+        {
+          "required": [
+            "grant_id"
+          ],
+          "properties": {
+            "service_id": false
+          }
+        }
       ]
     },
     "EngineSingboxUserBatch": {
