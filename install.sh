@@ -44,7 +44,11 @@ main() {
         if printf '%s' "$1" | grep -q '[[:cntrl:]]'; then fail '参数或路径不能包含控制字符。'; fi
     }
     github_url() {
-        printf '%s%s' "${github_proxy:+$github_proxy/}" "$1"
+        # Some proxies rewrite GitHub URLs in the installer itself.
+        case "$1" in
+            "$github_proxy/"*) printf '%s' "$1" ;;
+            *) printf '%s%s' "${github_proxy:+$github_proxy/}" "$1" ;;
+        esac
     }
     download() {
         target=$(github_url "$1")
@@ -73,6 +77,7 @@ main() {
             # Read the tag redirect before a proxy tries to serve the HTML release page.
             release_url=$(download "$release_repo/latest" --no-location --max-filesize 1048576 \
                 --output /dev/null --write-out '%{redirect_url}' 2>/dev/null) || release_url=
+            release_repo=${release_repo#"$github_proxy/"}
             release_url=${release_url#"$github_proxy/"}
         else
             release_url=$(download "$release_repo/latest" --output /dev/null --write-out '%{url_effective}') ||

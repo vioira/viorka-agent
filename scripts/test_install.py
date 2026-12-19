@@ -25,7 +25,7 @@ TOKEN = "a" * 64
 
 
 class InstallerTests(unittest.TestCase):
-    def run_install(self, failure="", extra=(), arch="x86_64", pinned=False, token_arg=False, retry=False, running=False, retry_failure="", reenroll=False, replacement=False, choice=None, locked_state=False, omit_url=False, retry_omit_url=False, registration=False, token_stdin=False, retry_latest=False, current_probe="", github_proxy="", expected_downloads=None, retry_ca=False, asset_arch=None, elf=None, hexdump=False, diagnostic=None):
+    def run_install(self, failure="", extra=(), arch="x86_64", pinned=False, token_arg=False, retry=False, running=False, retry_failure="", reenroll=False, replacement=False, choice=None, locked_state=False, omit_url=False, retry_omit_url=False, registration=False, token_stdin=False, retry_latest=False, current_probe="", github_proxy="", expected_downloads=None, retry_ca=False, asset_arch=None, elf=None, hexdump=False, diagnostic=None, installer=ROOT / "install.sh"):
         with tempfile.TemporaryDirectory(prefix="viorka-install-") as tmp:
             home = pathlib.Path(tmp) / 'home "quote" \\ slash'
             home.mkdir()
@@ -172,7 +172,7 @@ else:
                 else:
                     (install / "state").mkdir()
                     (install / "state/identity.json").write_text("preserve")
-            args = ["sh", str(ROOT / "install.sh"), "install", "--foreground", "--url=https://localhost:8143", *extra]
+            args = ["sh", str(installer), "install", "--foreground", "--url=https://localhost:8143", *extra]
             if github_proxy:
                 args.append(f"--github-proxy={github_proxy}")
             if registration:
@@ -191,7 +191,7 @@ else:
                 args.append("--token=" + TOKEN)
                 env = dict(os.environ, HOME=str(home), PATH=f"{bin_dir}:{os.environ['PATH']}", FAILURE=failure, PAYLOAD=str(payload))
                 # A new session with pipe stdin has no controlling terminal.
-                result = subprocess.run(["sh", "-s", "--", *args[2:]], input=(ROOT / "install.sh").read_bytes(),
+                result = subprocess.run(["sh", "-s", "--", *args[2:]], input=installer.read_bytes(),
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
                                         start_new_session=True, timeout=15)
                 output = result.stdout
@@ -203,7 +203,7 @@ else:
                     os.environ.update(HOME=str(home), PATH=f"{bin_dir}:{os.environ['PATH']}", FAILURE=failure, PAYLOAD=str(payload))
                     if pinned:
                         # Exercise `sh -s -- install ...` with script stdin separate from /dev/tty.
-                        script_fd = os.open(ROOT / "install.sh", os.O_RDONLY)
+                        script_fd = os.open(installer, os.O_RDONLY)
                         os.dup2(script_fd, 0)
                         os.close(script_fd)
                         args = ["sh", "-s", "--", *args[2:]]
@@ -268,8 +268,11 @@ else:
                 self.assertIn('运行方式          前台'.encode(), output)
                 self.assertIn(b'Ctrl+C', output)
                 proxy_arg = f" --github-proxy='{github_proxy.rstrip('/')}'" if github_proxy else ""
-                self.assertIn(f"| sh -s -- install{proxy_arg} --foreground".encode(), output)
-                self.assertIn(b"| sh -s -- uninstall --agent-only --foreground", output)
+                installer_url = "https://raw.githubusercontent.com/vioira/viorka-agent/main/install.sh"
+                if github_proxy:
+                    installer_url = f"{github_proxy.rstrip('/')}/{installer_url}"
+                self.assertIn(f"'{installer_url}' | sh -s -- install{proxy_arg} --foreground".encode(), output)
+                self.assertIn(f"'{installer_url}' | sh -s -- uninstall --agent-only --foreground".encode(), output)
                 self.assertIn(b'"$HOME/.viorka-agent/viorka-agent" run --config "$HOME/.viorka-agent/agent.json"', output)
                 self.assertNotIn(b'--token=', output)
                 self.assertNotIn(b'systemctl', output)
@@ -323,13 +326,13 @@ else:
                 if replacement:
                     env["NODE_ID"] = "node-2"
                     (install / "state/old-journal.json").write_text("old node history")
-                retry_script = ROOT / "install.sh"
+                retry_script = installer
                 if running:
                     proc = pathlib.Path(tmp) / "proc/123"
                     proc.mkdir(parents=True)
                     (proc / "exe").symlink_to(install.resolve() / "viorka-agent")
                     retry_script = pathlib.Path(tmp) / "install.sh"
-                    retry_script.write_text((ROOT / "install.sh").read_text().replace('/proc/', str(pathlib.Path(tmp) / 'proc') + '/'))
+                    retry_script.write_text(installer.read_text().replace('/proc/', str(pathlib.Path(tmp) / 'proc') + '/'))
                 old_binary = (install / "viorka-agent").read_bytes() if (install / "viorka-agent").exists() else None
                 agent = install / "viorka-agent"
                 old_inode = agent.stat().st_ino if agent.exists() else None
@@ -560,6 +563,24 @@ else:
                          expected_downloads=[*queries, asset, asset + ".sha256"])
         self.run_install(failure="bad_proxy_metadata", github_proxy=prefix, token_stdin=True,
                          expected_downloads=queries)
+
+    def test_github_proxy_handles_rewritten_installer(self):
+        repo = "https://github.com/vioira/viorka-agent/releases"
+        api = "https://api.github.com/repos/vioira/viorka-agent/releases/latest"
+        with tempfile.TemporaryDirectory() as tmp:
+            installer = pathlib.Path(tmp) / "install.sh"
+            for prefix, redirect in (("https://api-proxy.example", False), ("https://mirror.example:8443/github", True)):
+                with self.subTest(proxy=prefix):
+                    script = (ROOT / "install.sh").read_text()
+                    for host in ("github.com", "api.github.com", "raw.githubusercontent.com"):
+                        script = script.replace(f"https://{host}/", f"{prefix}/https://{host}/")
+                    installer.write_text(script)
+                    queries = [f"{prefix}/{repo}/latest"]
+                    if not redirect:
+                        queries.append(f"{prefix}/{api}")
+                    asset = f"{prefix}/{repo}/download/v0.1.0/viorka-agent-linux-amd64"
+                    self.run_install(installer=installer, github_proxy=prefix + "/", token_stdin=True,
+                                     expected_downloads=[*queries, asset, asset + ".sha256"])
 
     def test_invalid_github_proxies_fail_before_download(self):
         for proxy in ("", "http://proxy.example", "https://user:pass@proxy.example",
