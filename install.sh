@@ -267,9 +267,22 @@ STOP=10
 USE_PROCD=1
 
 start_service() {
+PROCD
+            if [ "${1:-}" = supervised ]; then
+                # A broken trial executable must never gate boot recovery.
+                cat <<'PROCD'
+    timeout 15 /root/.viorka-agent/viorka-agent-supervisor config-check --config /root/.viorka-agent/agent.json --require-probe-only >/dev/null || exit 1
+    procd_open_instance
+    procd_set_param command /root/.viorka-agent/viorka-agent-supervisor update-supervisor
+PROCD
+            else
+                cat <<'PROCD'
     timeout 15 /root/.viorka-agent/viorka-agent config-check --config /root/.viorka-agent/agent.json --require-probe-only >/dev/null || exit 1
     procd_open_instance
     procd_set_param command /root/.viorka-agent/viorka-agent run --config /root/.viorka-agent/agent.json
+PROCD
+            fi
+            cat <<'PROCD'
     procd_set_param term_timeout 20
     procd_set_param stdout 1
     procd_set_param stderr 1
@@ -375,6 +388,10 @@ RC
         fi
     }
     render_update_service() {
+        if [ "$service_manager" = procd ]; then
+            render_service supervised
+            return
+        fi
         render_service "$@" | sed \
             -e 's|^ExecStartPre=.*|ExecStartPre=/root/.viorka-agent/viorka-agent-supervisor version|' \
             -e 's|^ExecStart=.*|ExecStart=/root/.viorka-agent/viorka-agent-supervisor update-supervisor|' \
@@ -465,7 +482,9 @@ RC
     agent_running() {
         for proc in /proc/[0-9]*/exe; do
             executable=$(readlink "$proc" 2>/dev/null || :)
-            case "$executable" in "$1/viorka-agent"|"$1/viorka-agent (deleted)") return 0 ;; esac
+            case "$executable" in
+                "$1/viorka-agent"|"$1/viorka-agent (deleted)"|"$1/viorka-agent-supervisor"|"$1/viorka-agent-supervisor (deleted)") return 0 ;;
+            esac
         done
         return 1
     }
@@ -482,6 +501,9 @@ RC
             [ -L /etc/rc.d/S99viorka-agent ] && [ -L /etc/rc.d/K10viorka-agent ]
         fi
     }
+    procd_template_matches() {
+        [ -f "$service_file" ] && [ ! -L "$service_file" ] && render_service "$1" | cmp -s - "$service_file"
+    }
     # A successful rc.common status may just mean "active with no instances".
     # Query only this service and verify the single instance's command, too.
     read_procd_state() {
@@ -492,10 +514,16 @@ RC
             return 0
         fi
         procd_command=$(printf '%s' "$procd_info" | jsonfilter -e '@["viorka-agent"].instances[*].command[*]') || return 1
-        [ "$procd_command" = '/root/.viorka-agent/viorka-agent
+        case "$procd_command" in
+            '/root/.viorka-agent/viorka-agent
 run
 --config
-/root/.viorka-agent/agent.json' ] || return 1
+/root/.viorka-agent/agent.json') procd_template=legacy ;;
+            '/root/.viorka-agent/viorka-agent-supervisor
+update-supervisor') procd_template=supervised ;;
+            *) return 1 ;;
+        esac
+        procd_template_matches "$procd_template" || return 1
         procd_state=$(printf '%s' "$procd_info" | jsonfilter -e '@["viorka-agent"].instances[*].running') || return 1
         case "$procd_state" in true|false) ;; *) return 1 ;; esac
     }
@@ -526,7 +554,7 @@ run
         fi
     }
     procd_control() {
-        [ -f "$service_file" ] && [ ! -L "$service_file" ] && render_service | cmp -s - "$service_file" || return 1
+        procd_template_matches legacy || procd_template_matches supervised || return 1
         IPKG_INSTROOT= bounded 30 "$service_file" "$1"
     }
     stop_procd() {
@@ -544,10 +572,29 @@ run
         done
         return 1
     }
+    wait_procd_ready() {
+        # Early boot on a router without an RTC can spend up to 120 seconds
+        # synchronizing time. A live launcher alone is not a healthy Agent.
+        remaining=145
+        while [ "$remaining" -gt 0 ]; do
+            sleep 1
+            read_procd_state && [ "$procd_state" = true ] || return 1
+            [ "$procd_template" = supervised ] || return 0
+            pid=$(printf '%s' "$procd_info" | jsonfilter -e '@["viorka-agent"].instances[*].pid') || return 1
+            case "$pid" in ''|0|1|*[!0-9]*) return 1 ;; esac
+            if [ -f .agent-ready ] && [ ! -L .agent-ready ] && [ "$(cat .agent-ready)" = "$pid" ] &&
+                [ "$(readlink "/proc/$pid/exe")" = /root/.viorka-agent/viorka-agent ]; then return 0; fi
+            remaining=$((remaining - 1))
+        done
+        return 1
+    }
     start_procd() {
-        read_procd_state && [ "$procd_state" = absent ] && procd_control start || return 1
-        sleep 1
-        read_procd_state && [ "$procd_state" = true ]
+        read_procd_state && [ "$procd_state" = absent ] || return 1
+        if procd_control start && wait_procd_ready; then return 0; fi
+        # Remove a failed instance while its exact template still matches.
+        # Cleanup may be about to restore a different (legacy) command.
+        stop_procd || printf '无法确认启动失败的 procd 实例已停止，请检查 ubus。\n' >&2
+        return 1
     }
     is_dsm() {
         { [ -f /etc.defaults/synoinfo.conf ] || [ -f /etc/synoinfo.conf ]; } &&
@@ -667,7 +714,7 @@ run
             case "$mode" in *[2367][0-7]|*[0-7][2367]) fail '服务文件权限不安全。' ;; esac
             if render_service | cmp -s - "$service_file"; then
                 [ "$action" != service ] || fail '服务文件已存在，请使用服务管理器管理。'
-            elif [ "$service_manager" != procd ] && [ "$service_manager" != dsm ] && render_update_service | cmp -s - "$service_file"; then
+            elif [ "$service_manager" != dsm ] && render_update_service | cmp -s - "$service_file"; then
                 existing_update_service=1
                 [ "$action" != service ] || fail '服务文件已存在，请使用服务管理器管理。'
             elif [ "$service_manager" = openrc ] && render_service previous | cmp -s - "$service_file"; then
@@ -762,8 +809,8 @@ run
         update_service=0
         required=1024
         case "$service_manager:$arch" in
-            systemd:amd64|systemd:arm64|openrc:amd64|openrc:arm64)
-                if [ "$(bounded 10 "$1" update-supervisor --supported 2>/dev/null || :)" = agent.update.v1 ]; then
+            systemd:amd64|systemd:arm64|openrc:amd64|openrc:arm64|procd:amd64|procd:arm64)
+                if update_support=$(bounded 10 "$1" update-supervisor --supported 2>/dev/null) && [ "$update_support" = agent.update.v1 ]; then
                     update_service=1
                     supervisor_size=$(wc -c < "$1")
                     required=$((1024 + (supervisor_size + 1023) / 1024))
@@ -991,7 +1038,7 @@ run
         for proc in /proc/[0-9]*/exe; do
             executable=$(readlink "$proc" 2>/dev/null || :)
             case "$executable" in
-                "$install_dir/viorka-agent"|"$install_dir/viorka-agent (deleted)"|"$install_dir/viorka-agent.previous"|"$install_dir/viorka-agent.previous (deleted)")
+                "$install_dir/viorka-agent"|"$install_dir/viorka-agent (deleted)"|"$install_dir/viorka-agent.previous"|"$install_dir/viorka-agent.previous (deleted)"|"$install_dir/viorka-agent-supervisor"|"$install_dir/viorka-agent-supervisor (deleted)")
                     fail '仍有 Agent 进程运行，请通过原终端或 supervisor 停止后重试；未删除程序。' ;;
             esac
         done
@@ -1116,7 +1163,11 @@ run
                 fi
                 printf "  最近日志：logread | grep 'viorka-agent' | tail -n 100\n"
                 printf "  实时日志：logread -f | grep 'viorka-agent'\n"
-                printf '  procd 仅运行探针，不支持 Panel 自更新。\n'
+                if [ "$update_service" = 1 ]; then
+                    printf '  procd 纯探针已配置签名更新，请在面板「Agent 健康」中确认自更新能力。\n'
+                else
+                    printf '  procd 纯探针未配置签名更新，请使用安装器升级。\n'
+                fi
                 ;;
             dsm)
                 printf '  状态：%s status\n' "$service_file"
@@ -1187,23 +1238,6 @@ run
             end_step
             return
         fi
-        if [ "$service_manager" = procd ]; then
-            if [ "$existing_service" -eq 0 ]; then
-                (set -C; render_service > "$service_file") || fail '创建 procd 服务失败，身份已保留。'
-                chmod 755 "$service_file"
-            fi
-            procd_links existing && procd_control enable && procd_control enabled && procd_links enabled ||
-                fail '无法确认 procd Agent 开机自启，请检查 /etc/rc.d。'
-            if [ "$existing_service" -eq 1 ]; then
-                restart_service || fail 'procd Agent 服务重启或状态检查失败，请检查 logread。'
-                service_result='已重启，状态检查通过 (procd)'
-            else
-                start_procd || fail 'procd Agent 启动失败；身份已保留，请检查 logread，勿重新注册。'
-                service_result='已启动并设为开机自启 (procd)'
-            fi
-            end_step
-            return
-        fi
         if [ "$service_manager" = container ]; then
             if [ "${existing_service:-0}" -eq 1 ]; then
                 restart_service || fail '容器 Agent 重启失败，请查看 container.log。'
@@ -1215,6 +1249,10 @@ run
             end_step
             return
         fi
+        # The old instance and service file must still match when we stop it.
+        if [ "$service_manager" = procd ] && [ "$existing_service" -eq 1 ]; then
+            stop_procd || fail '无法确认 procd Agent 已停止，请检查 ubus。'
+        fi
         if [ -n "$service_backup" ]; then
             if [ -L "$service_file" ] || ! cmp -s "$service_backup/unit" "$service_file"; then
                 recover_service=0
@@ -1224,16 +1262,42 @@ run
         fi
         if [ "$update_service" = 1 ]; then
             helper_tmp=$(mktemp ./supervisor-XXXXXX)
-            cp ./viorka-agent "$helper_tmp" && chmod 700 "$helper_tmp" && mv -f "$helper_tmp" ./viorka-agent-supervisor || fail '写入更新监管程序失败。'
+            if ! cp ./viorka-agent "$helper_tmp" || ! chmod 700 "$helper_tmp" || ! mv -f "$helper_tmp" ./viorka-agent-supervisor; then
+                rm -f "$helper_tmp"
+                fail '写入更新监管程序失败。'
+            fi
             digest_tmp=$(mktemp ./.service-digest-XXXXXX)
-            render_update_service | sha256sum | cut -d ' ' -f 1 > "$digest_tmp"
-            mv -f "$digest_tmp" .agent-service-sha256
+            if ! render_update_service > "$digest_tmp" || ! digest=$(sha256sum < "$digest_tmp") ||
+                ! printf '%s\n' "${digest%% *}" > "$digest_tmp" || ! mv -f "$digest_tmp" .agent-service-sha256; then
+                rm -f "$digest_tmp"
+                fail '写入更新服务校验文件失败。'
+            fi
+        elif [ "$service_manager" = procd ] && [ "$existing_update_service" = 1 ]; then
+            # Explicit downgrade to a legacy binary. The rollback directory
+            # still owns the original files until the new service has started.
+            rm -f viorka-agent-supervisor .agent-service-sha256 || fail '移除旧监管程序失败。'
         fi
         if [ "${existing_service:-0}" = 1 ] && { [ "${existing_update_service:-0}" != "$update_service" ] || [ "${migrate_logging_service:-0}" = 1 ]; }; then
             tmp_service=$(mktemp "$service_file.XXXXXX")
             mode=644
-            [ "$service_manager" != openrc ] || mode=755
+            if [ "$service_manager" != systemd ]; then mode=755; fi
             render_install_service > "$tmp_service" && chmod "$mode" "$tmp_service" && mv -f "$tmp_service" "$service_file" || fail '更新 Agent 服务模板失败。'
+        fi
+        if [ "$service_manager" = procd ]; then
+            if [ "$existing_service" -eq 0 ]; then
+                (set -C; render_install_service > "$service_file") || fail '创建 procd 服务失败，身份已保留。'
+                chmod 755 "$service_file"
+            fi
+            procd_links existing && procd_control enable && procd_control enabled && procd_links enabled ||
+                fail '无法确认 procd Agent 开机自启，请检查 /etc/rc.d。'
+            start_procd || fail 'procd Agent 启动或状态检查失败，身份已保留，请检查 logread。'
+            if [ "$existing_service" -eq 1 ]; then
+                service_result='已重启，状态检查通过 (procd)'
+            else
+                service_result='已启动并设为开机自启 (procd)'
+            fi
+            end_step
+            return
         fi
         if [ "${existing_service:-0}" -eq 1 ]; then
             if [ "$service_manager" = systemd ]; then
@@ -1440,6 +1504,10 @@ run
         if [ "$detected_manager" = dsm ] && [ "$foreground" -eq 1 ] && [ "${HOME:-}" = /root ] &&
             { [ -e /usr/local/etc/rc.d/viorka-agent.sh ] || [ -L /usr/local/etc/rc.d/viorka-agent.sh ]; }; then
             fail '检测到已有 DSM 启动脚本，请使用后台安装方式更新。'
+        fi
+        if [ "$detected_manager" = procd ] && [ "$foreground" -eq 1 ] && [ "${HOME:-}" = /root ] &&
+            { [ -e /etc/init.d/viorka-agent ] || [ -L /etc/init.d/viorka-agent ]; }; then
+            fail '检测到已有 procd 服务，请使用后台安装方式更新。'
         fi
         case "$(id -u):$detected_manager" in
             0:openrc|0:systemd|0:container) ;;

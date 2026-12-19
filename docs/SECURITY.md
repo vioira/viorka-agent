@@ -21,7 +21,7 @@ Agent 常运行于具备较高权限的 VPS/NAT 节点。所有来自 Panel 或�
 - **后台服务与托管引擎场景**：
   - 官方 `install.sh` 默认后台安装要求 root、`HOME=/root` 及受支持的后台模式（systemd、OpenRC、仅探针的 procd 或 DSM、无 init 容器），拒绝安装路径包含符号链接或可由非 root 写入。
   - ARM32、MIPS 与 DSM 只允许纯探针配置，不启用引擎或远程更新。DSM 启停脚本逐字校验模板，停止时核对程序路径、参数和进程持有的私有 FIFO，通过管道请求正常退出。
-  - 托管代理引擎（`engine.manage.v9`）要求 Linux `amd64`/`arm64`、root、未启用 `probe_only` 和受支持的引擎管理环境（systemd、OpenRC 或无 init 容器）。容器直接启动模式使用私有文件锁核实活进程，并通过 pidfd 发送停止信号。签名自更新（`agent.update.v1`）还要求 Agent 自身的后台服务通过模板完整性检查，并由更新监管进程启动。
+  - 托管代理引擎（`engine.manage.v9`）要求 Linux `amd64`/`arm64`、root、未启用 `probe_only` 和受支持的引擎管理环境（systemd、OpenRC 或无 init 容器）。容器直接启动模式使用私有文件锁核实活进程，并通过 pidfd 发送停止信号。签名自更新（`agent.update.v1`）独立协商，procd 节点始终保持纯探针模式。
   - 托管引擎的 systemd unit 启用 `NoNewPrivileges=true`、`UMask=0077`，OpenRC 脚本启用 `umask=0077`，并将业务 stdout/stderr 导向 `/dev/null`。
 
 ## 3. 签名自更新安全（`agent.update.v1`）
@@ -30,15 +30,17 @@ Panel 触发的托管自更新仅在同时满足以下前提时宣告并执行�
 
 1. 运行在 Linux `amd64`/`arm64` 且 `euid == 0`，安装目录固定为 `/root/.viorka-agent`。
 2. 二进制在正式 Release 构建时通过 `-ldflags` 嵌入了 Ed25519 更新公钥（`internal/updater.releasePublicKey`）。
-3. 由官方服务入口启动。平时入口通过 `exec` 把同一 PID 交给 Agent，Agent 核对自身路径、服务管理器父进程及继承的监管锁文件描述符。试运行及旧安装继续核对独立监管进程的路径。两种模式均检查服务文件 SHA-256 与 `.agent-service-sha256` 一致，且无 systemd drop-in 或 OpenRC `conf.d`。
+3. 由官方服务入口启动。平时入口通过 `exec` 把同一 PID 交给 Agent，Agent 核对自身路径、服务管理器父进程及继承的监管锁文件描述符。试运行及旧安装继续核对独立监管进程的路径。两种模式均检查服务文件 SHA-256 与 `.agent-service-sha256` 一致，拒绝 systemd drop-in 或 OpenRC `conf.d`。
+4. 使用 procd 时，PID 1 必须是 procd，`ubus` 必须返回唯一运行中的 `viorka-agent` 实例，登记的 PID 及监管程序启动参数须与本次服务匹配。交接前再次检查服务和监管程序。前台进程、旧版直启模板和 DSM 不宣告此能力。
 
 更新流程：
 
 - 仅接受严格大于当前版本的正式 SemVer（`vX.Y.Z`，拒绝预发布标签）与 64 位十六进制 SHA-256。
 - 从官方 GitHub Release 下载 64 字节 `.sig` 文件，验证 Ed25519 签名覆盖 `<version>\n<asset>\n<sha256>\n`。
 - 下载二进制（上限 128 MiB）核验 SHA-256、执行 `version`、`update-supervisor --supported` 与 `config-check` 通过后，由 `viorka-agent-supervisor` 备份 `viorka-agent.previous`、写入 `phase: "trial"` 至 `.agent-update.json` 并切换二进制。
+- procd 额外要求候选程序通过 `config-check --require-probe-only`。下载按安装目录可用空间限制，至少预留 1 MiB 给状态文件。文件系统不支持硬链接时先确认足够保存和恢复副本，再复制、同步并原子替换。空间不足时不切换主程序。
 - 开始激活和旧进程退出后分别核对截止时间。窗口结束时若尚未切换程序，保留原二进制并记录超时。恢复只接受常规、所有者可执行且组和其他用户不可写的备份。
-- 新进程须在 25 秒内就绪并在 `.agent-ready` 上持续稳定运行 **3 秒**，否则自动回滚旧二进制并再次验证；若宿主机在试运行期间异常重启，监管进程启动时会立即执行恢复回滚。
+- 新进程须在 25 秒内就绪并在 `.agent-ready` 上持续稳定运行 **3 秒**，否则自动回滚旧二进制并再次验证。若宿主机在试运行或恢复期间异常重启，监管程序启动后优先恢复旧版。procd 由独立监管程序检查配置并等待开机校时，损坏的候选主程序不会阻断恢复，校时等待也不占用试运行时间。
 - 试运行与恢复进程在报告本地就绪后等待对应任务进入 `healthy` 或 `update_rolled_back`。等待期间若回执丢失、任务被替换或结果不匹配，进程退出，避免提前接收管理任务。
 - Agent 将任务 ID、幂等键摘要、节点、目标、尝试次数、截止时间和下载方式一起核对。旧监管程序可能丢弃新增字段，独立的 `.agent-update-history.json` 保留绑定关系及被后续任务替换的回执。最多保留 128 条，满时先淘汰已过期记录。未记录幂等键的旧回执按原字段核对，首次匹配重投后绑定幂等键。查不到运行中任务的主回执时拒绝重新安装。
 - 补报更新结果时，Agent 核对当前运行版本。若试运行成功后管理员已切换到其他版本，Agent 保留原安装记录，向 Panel 返回带原目标的 `update_failed`。协商了更新诊断时，回执同时注明 `check_version` 和 `version`。

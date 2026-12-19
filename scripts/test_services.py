@@ -343,7 +343,7 @@ class ProbeServiceFixture(unittest.TestCase):
         self.script = root / 'install.sh'
         script = re.sub(r'/(?:\.dockerenv|root|etc|run|proc|lib/functions|(?:usr/)?s?bin/ubus|var/lib)\b',
                         lambda m: str(root) + m[0], (ROOT / 'install.sh').read_text())
-        self.script.write_text(script)
+        self.script.write_text(script.replace('remaining=145', 'remaining=2'))
 
         def tool(name, body, interpreter='/bin/sh'):
             path = root / 'bin' / name
@@ -370,8 +370,8 @@ instance = json.load(sys.stdin)['viorka-agent']['instances']['instance1']
 field = sys.argv[-1].split('.')[-1]
 if field == 'command[*]':
     print(*instance['command'], sep='\\n')
-elif field == 'running':
-    print(json.dumps(instance['running']))
+elif field in ('running', 'pid'):
+    print(json.dumps(instance[field]))
 else:
     sys.exit(1)
 ''', sys.executable)
@@ -382,8 +382,18 @@ echo "$2" >> "$ROOT/calls"
 procd_open_instance() { :; }
 procd_set_param() {
     if [ "$1" = command ]; then
-        printf '{"viorka-agent":{"instances":{"instance1":{"command":["%s","%s","%s","%s"],"running":%s}}}}' \\
-            "$2" "$3" "$4" "$5" "$running" > "$ROOT/instance"
+        if [ "$#" -eq 3 ]; then
+            command=$(printf '"%s","%s"' "$2" "$3")
+            mkdir -p "$ROOT/proc/123"
+            ln -sf "$ROOT/root/.viorka-agent/viorka-agent" "$ROOT/proc/123/exe"
+            ready=123
+            if [ "$FAIL" = unready ]; then ready=321; fi
+            echo "$ready" > "$ROOT/root/.viorka-agent/.agent-ready"
+        else
+            command=$(printf '"%s","%s","%s","%s"' "$2" "$3" "$4" "$5")
+        fi
+        printf '{"viorka-agent":{"instances":{"instance1":{"command":[%s],"running":%s,"pid":123}}}}' \\
+            "$command" "$running" > "$ROOT/instance"
     fi
 }
 procd_close_instance() { :; }
@@ -394,9 +404,10 @@ case "$2" in
     start)
         running=true
         if [ "$FAIL" = dead ]; then running=false; fi
+        if [ "$FAIL" = dead-update ] && [ ! -f "$ROOT/failed" ]; then touch "$ROOT/failed"; running=false; fi
         if [ "$FAIL" = update ] && [ ! -f "$ROOT/failed" ]; then touch "$ROOT/failed"; exit 1; fi
         start_service ;;
-    stop) if [ "$FAIL" != stuck ]; then rm -f "$ROOT/instance"; fi ;;
+    stop) if [ "$FAIL" != stuck ]; then rm -f "$ROOT/instance" "$ROOT/proc/123/exe"; fi ;;
     disable) rm -f S${START}viorka-agent K${STOP}viorka-agent ;;
     *) exit 1 ;;
 esac
@@ -438,6 +449,98 @@ esac
 
 
 class ProcdServices(ProbeServiceFixture):
+    def assert_supervised(self):
+        helper = self.install / 'viorka-agent-supervisor'
+        self.assertEqual(helper.read_bytes(), (self.install / 'viorka-agent').read_bytes())
+        self.assertEqual(helper.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.service.stat().st_mode & 0o777, 0o755)
+        self.assertEqual((self.install / '.agent-service-sha256').read_text().strip(),
+                         hashlib.sha256(self.service.read_bytes()).hexdigest())
+        self.assertIn(f'{helper} config-check --config {self.install}/agent.json --require-probe-only', self.service.read_text())
+        self.assertNotIn('respawn', self.service.read_text())
+        instance = json.loads(self.runtime.read_text())['viorka-agent']['instances']['instance1']
+        self.assertEqual(instance['command'], [str(helper), 'update-supervisor'])
+        self.assertTrue(instance['running'])
+        self.assertIs(json.loads((self.install / 'agent.json').read_text())['probe_only'], True)
+
+    def test_signed_amd64_and_rollback_to_previous_supervisor(self):
+        uname = self.root / 'bin/uname'
+        uname.write_text(uname.read_text().replace('aarch64', 'x86_64'))
+        payload = self.root / 'payload'
+        payload.write_bytes(payload.read_bytes().replace(b'linux/arm64', b'linux/amd64'))
+        result = self.invoke(*self.first)
+        self.assertIn('已配置签名更新', result.stdout)
+        self.assert_supervised()
+        self.invoke('install', '--version=v0.1.0', '--foreground', ok=False)
+        self.invoke('install', '--version=v0.1.0')
+        self.assert_supervised()
+        # A previous Panel update may have left an older helper on disk.
+        helper = self.install / 'viorka-agent-supervisor'
+        older = helper.read_bytes() + b'\n# original supervisor\n'
+        helper.write_bytes(older)
+        original = payload.read_bytes()
+        payload.write_bytes(original.replace(b'0.1.0', b'0.1.1'))
+        self.invoke('install', '--version=v0.1.1', failure='update', ok=False)
+        self.assertEqual(helper.read_bytes(), older)
+        self.assertEqual((self.install / 'viorka-agent').read_bytes(), original)
+        self.assertTrue(self.runtime.exists())
+        self.invoke('install', '--version=v0.1.1')
+        self.assert_supervised()
+        self.invoke('uninstall')
+        self.assertFalse(helper.exists() or (self.install / '.agent-service-sha256').exists())
+        self.assertFalse(self.link.is_symlink() or self.service.exists())
+
+    def test_legacy_arm64_migration_and_failed_start(self):
+        payload = self.root / 'payload'
+        signed = payload.read_bytes()
+        legacy = signed.replace(b'echo agent.update.v1', b'exit 2')
+        payload.write_bytes(legacy)
+        result = self.invoke(*self.first)
+        self.assertIn('未配置签名更新', result.stdout)
+        saved = [self.service, self.runtime, self.install / 'viorka-agent',
+                 self.install / 'agent.json', self.install / 'state/identity.json']
+        before = [path.read_bytes() for path in saved]
+        self.assertNotIn(b'update-supervisor', before[0])
+        payload.write_bytes(signed.replace(b'0.1.0', b'0.1.1'))
+        for failure in ('dead-update', 'unready'):
+            self.invoke('install', '--version=v0.1.1', failure=failure, ok=False)
+            self.assertEqual([path.read_bytes() for path in saved], before)
+            self.assertFalse((self.install / 'viorka-agent-supervisor').exists())
+            self.assertFalse((self.install / '.agent-service-sha256').exists())
+        self.invoke('install', '--version=v0.1.1')
+        self.assert_supervised()
+        self.assertEqual([path.read_bytes() for path in saved[-2:]], before[-2:])
+        self.assertEqual(self.calls.read_text().splitlines().count('register'), 1)
+        # Do not accept either known command with the other template.
+        current = self.runtime.read_bytes()
+        self.runtime.write_bytes(before[1])
+        self.invoke('uninstall', ok=False)
+        self.assertEqual(self.runtime.read_bytes(), before[1])
+        self.runtime.write_bytes(current)
+        payload.write_bytes(legacy)
+        self.invoke('install', '--version=v0.1.0')
+        self.assertEqual([path.read_bytes() for path in saved], before)
+        self.assertFalse((self.install / 'viorka-agent-supervisor').exists())
+        self.assertFalse((self.install / '.agent-service-sha256').exists())
+        self.invoke('uninstall')
+
+    def test_failed_capability_probe_and_low_flash_space(self):
+        payload = self.root / 'payload'
+        signed = payload.read_bytes()
+        payload.write_bytes(signed.replace(b'echo agent.update.v1', b'echo agent.update.v1; exit 2'))
+        self.invoke(*self.first)
+        self.assertNotIn('update-supervisor', self.service.read_text())
+        before = self.runtime.read_bytes()
+        payload.write_bytes(signed.replace(b'0.1.0', b'0.1.1') + b'#' + b' ' * 4096)
+        df = self.root / 'bin/df'
+        df.write_text("#!/bin/sh\necho 'Filesystem 1024-blocks Used Available Capacity Mounted on'\necho 'overlay 2048 1020 1028 50% /'\n")
+        df.chmod(0o700)
+        result = self.invoke('install', '--version=v0.1.1', ok=False)
+        self.assertIn('空间不足', result.stderr)
+        self.assertEqual(self.runtime.read_bytes(), before)
+        self.assertNotIn('stop', self.calls.read_text())
+        self.assertFalse((self.install / 'viorka-agent-supervisor').exists())
+
     def test_mipsle_auto_selection_and_reuse(self):
         # A generic uname and an ELF32 little-endian BusyBox shell. Exercise
         # the actual hexdump fallback when present, otherwise use native od.
@@ -465,6 +568,8 @@ class ProcdServices(ProbeServiceFixture):
         self.assertTrue((self.install / 'state/identity.json').exists())
 
     def test_install_upgrade_rollback_uninstall(self):
+        payload = self.root / 'payload'
+        payload.write_bytes(payload.read_bytes().replace(b'echo agent.update.v1', b'exit 2'))
         result = self.invoke(*self.first)
         self.assertIn('logread', result.stdout)
         self.assertIn('procd', result.stdout)
@@ -478,7 +583,6 @@ class ProcdServices(ProbeServiceFixture):
         self.assertIs(json.loads(cfg.read_text())['probe_only'], True)
         identity = self.install / 'state/identity.json'
         previous = self.install / 'viorka-agent'
-        payload = self.root / 'payload'
         old = previous.read_bytes()
         payload.write_bytes(old.replace(b'0.1.0', b'0.1.1'))
         self.invoke('install', '--version=v0.1.1', failure='update', ok=False)
@@ -506,9 +610,11 @@ class ProcdServices(ProbeServiceFixture):
         self.assertFalse(self.install.exists())
         self.invoke(*self.first, failure='dead', ok=False)
         self.assertTrue((self.install / 'state/identity.json').exists())
+        self.assertFalse(self.runtime.exists())
+        self.invoke('install', '--version=v0.1.0')
         calls = self.calls.read_bytes()
         saved = self.runtime.read_text()
-        self.runtime.write_text(saved.replace('/viorka-agent"', '/other"'))
+        self.runtime.write_text(saved.replace('/viorka-agent-supervisor"', '/other"'))
         self.invoke('uninstall', ok=False)
         self.assertEqual(self.calls.read_bytes(), calls)
         self.runtime.write_text(saved)

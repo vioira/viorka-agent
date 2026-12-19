@@ -173,7 +173,11 @@ logread -e viorka-agent
 
 开机前 120 秒内启动 Agent 时，若内核显示尚未校时或系统时间早于程序文件的修改时间，Agent 会每秒检查一次，最迟等到系统启动满 120 秒。时间正常但内核无法报告同步状态时直接继续。等待期间可停止服务。超时后仍按当前时间严格验证 TLS，若验证失败，请先校时再启动服务。
 
-从已有前台安装转后台时，先停止前台 Agent，保留现有身份，确认二进制支持 `config-check --require-probe-only`。新版前台安装可直接执行 `sh install.sh service`。旧配置缺少纯探针标志时，先在 `/root/.viorka-agent/agent.json` 设定 `"probe_only": true` 并移除 `engine` 和 `engine_session_limits`。更新用 `sh install.sh install`，无需令牌，procd 不支持 Panel 远程自更新。普通卸载用 `sh install.sh uninstall`，默认保留配置、身份和状态。
+从已有前台安装转后台时，先停止前台 Agent，保留现有身份，确认二进制支持 `config-check --require-probe-only`。新版前台安装可直接执行 `sh install.sh service`。旧配置缺少纯探针标志时，先在 `/root/.viorka-agent/agent.json` 设定 `"probe_only": true` 并移除 `engine` 和 `engine_session_limits`。普通卸载用 `sh install.sh uninstall`，默认保留配置、身份和状态。
+
+ARM64 和 AMD64 的旧版直启服务（包括 v0.5.1 和 v0.6.0）可直接迁移到支持 procd 签名更新的发行版。下载并核验配套的新版官方安装器后，在节点上以 root 执行一次 `sh install.sh install`。下载需要代理时附加 `--github-proxy=<HTTPS 前缀>`，无需注册令牌。安装器只迁移匹配官方模板的服务，先留存原程序和服务文件，再检查新服务的进程号、可执行文件和本地就绪记录。若启动失败，安装器尝试恢复旧程序、监管文件和服务模板。
+
+节点重新连接后，在「Agent 健康」确认支持签名升级。管理员可在「设置 → Agent 与运行」开启自动更新，有更新时也可手动升级。两种方式都保留纯探针限制。监管程序与主程序分开存放，平时只有 Agent 常驻。更新时请为监管程序、当前版本、上一版和下载文件预留空间，缺少硬链接支持的文件系统还需要恢复副本的空间。开机校时在监管程序开始试运行或回滚前完成，校时超时仍执行正常的 TLS 验证。ARM32、MIPS、未带签名更新公钥的构建及前台安装继续使用安装器更新。
 
 在 Panel 的流量设置中选择实际出口网卡，例如 PPPoE 的 `pppoe-wan`，避免同时统计桥、物理接口和拨号接口。具体名称以设备为准。本地 `network_filter.include` 只补回默认排除的接口。
 
@@ -206,7 +210,7 @@ logread -e viorka-agent
 tail -f /root/.viorka-agent/container.log
 ```
 
-日志上限 256 KiB，写满后从头记录。进程退出或容器重启后需要显式启动。在容器里启动 Agent 后，可从 Panel 启动所需的托管引擎。更新 Agent 使用安装器的 `install` 命令；Panel 签名自更新需要 systemd 或 OpenRC 的独立更新监管程序。重建容器时如需沿用身份和引擎配置，请持久化 `/root/.viorka-agent` 和 `/var/lib/viorka-engines`。
+日志上限 256 KiB，写满后从头记录。进程退出或容器重启后需要显式启动。在容器里启动 Agent 后，可从 Panel 启动所需的托管引擎。无 init 容器使用安装器的 `install` 命令更新 Agent。重建容器时如需沿用身份和引擎配置，请持久化 `/root/.viorka-agent` 和 `/var/lib/viorka-engines`。
 
 已有前台安装可复用身份转为后台：先 Ctrl+C 停止前台 Agent，下载并审阅新版安装脚本，然后执行 `sh install.sh service`。此子命令不下载二进制、不注册、不覆盖已有服务；如果已有服务，直接用服务管理器启动或检查。旧二进制需更新到包含成功日志的版本才会输出该日志。
 
@@ -327,7 +331,7 @@ sh install.sh install --version=v1.2.3 --foreground
 
 ### 面板自动更新和手动更新
 
-支持 Linux amd64/arm64 上受管的 systemd 或 OpenRC 服务，排除 DSM。需从带更新公钥的发行版引导安装一次。官方安装器会为 systemd 或 OpenRC 配置私有的 `viorka-agent-supervisor`。服务入口启动时先核对更新记录，平时直接运行 Agent；更新与中断恢复期间才另外启动受监管的 Agent 进程。服务模板及覆盖配置在执行前核对。已有节点通过官方安装器原地安装含此改动的签名版本后启用按需模式，沿用现有身份。仅经 Panel 更新主程序的旧节点仍由原有监管程序托管。前台运行和未配置签名的本地构建可继续使用原安装方式。自动更新开关在 Panel 按节点保存，默认关闭。
+支持 Linux amd64/arm64 上受管的 systemd、OpenRC 和 [procd 纯探针](#openwrt-与-procd) 服务，排除 DSM。需从带更新公钥的发行版引导安装一次。官方安装器会配置私有的 `viorka-agent-supervisor`。服务入口启动时先核对更新记录，平时直接运行 Agent，更新与中断恢复期间才另外启动受监管的 Agent 进程。服务模板及覆盖配置在执行前核对。已有节点通过官方安装器原地安装含此改动的签名版本后启用按需模式，沿用现有身份。仅经 Panel 更新主程序的旧节点仍由原有监管程序托管。前台运行和未配置签名的本地构建可继续使用原安装方式。自动更新开关在 Panel 按节点保存，默认关闭。
 
 发行工作流使用 GitHub Actions 的 `release` Environment。请在该环境中配置 Secret `AGENT_UPDATE_SIGNING_KEY`（独立保管的 Ed25519 PKCS#8 PEM 私钥）和变量 `AGENT_UPDATE_PUBLIC_KEY`（对应公钥的 DER SubjectPublicKeyInfo，以标准 Base64 单行编码）。工作流仅在 amd64 和 arm64 构建中嵌入公钥，签名前核对公私钥是否匹配。每个二进制旁新增 64 字节原始签名 `.sig`，签名输入依次为版本标签、资产名和小写 SHA-256，每项以 LF 结束。保留已有的 `.sha256` 产物。发布负责人配置正式密钥后才可发布；更换信任根需先安排已安装节点的引导升级。
 

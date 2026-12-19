@@ -32,6 +32,17 @@ func TestProcdPID1(t *testing.T) {
 	}
 }
 
+func TestUpdateSupervisorPlatforms(t *testing.T) {
+	for _, arch := range []string{"amd64", "arm64", "arm", "armv6", "armv7", "mips", "mipsle", "mips64", "mips64le", "riscv64"} {
+		for _, goos := range []string{"linux", "darwin", "freebsd", "windows"} {
+			want := goos == "linux" && (arch == "amd64" || arch == "arm64")
+			if supportsUpdateSupervisor(goos, arch, false) != want || supportsUpdateSupervisor(goos, arch, true) {
+				t.Fatalf("unexpected update platform %s/%s", goos, arch)
+			}
+		}
+	}
+}
+
 func TestLinuxReleaseArchitectures(t *testing.T) {
 	for _, tc := range []struct{ arch, key, value, want string }{
 		{"arm", "GOARM", "6,softfloat", "armv6"},

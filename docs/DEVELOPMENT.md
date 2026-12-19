@@ -78,7 +78,7 @@ python3 scripts/build_linux.py --probes --output dist
   其中 `TestTelemetryAgentProcessProbeOnly` 以显式纯探针配置注册并连接，覆盖引擎与 REALITY 能力关闭、主机监控、实时切换、`node.inspect` 和优雅退出。
 - **一次性可丢弃 Linux root 服务测试**（仅限 CI 或可丢弃测试机，禁止用于生产主机）：
   - `VIORKA_DISPOSABLE_SERVICE_TEST=yes sh scripts/test_services_linux.sh` 使用本地 Agent 夹具。除 systemd/OpenRC 外，可在 PID 1 为 procd 且 ubus 可用的临时 OpenWrt 环境验证启停、自启链接、更新、重复安装、卸载与状态保留。procd 不做崩溃自动重启测试。
-  - `VIORKA_DISPOSABLE_SERVICE_TEST=yes sh scripts/test_update_recovery_linux.sh /path/to/signed-agent`
+  - `VIORKA_DISPOSABLE_SERVICE_TEST=yes sh scripts/test_update_recovery_linux.sh /path/to/signed-agent` 使用带更新公钥的 Linux amd64 或 arm64 构建，要求安装目录不存在。支持 systemd、OpenRC 和 procd。测试损坏的试运行程序、启动后恢复旧版和过期任务。procd 还核验纯探针限制、服务 PID 与运行中的 Agent 一致，且空闲时没有额外监管进程。
   - 无 init 容器可运行 Linux runtime 测试二进制的 `-test.run '^TestContainerEngineLifecycle$'`。设置 `VIORKA_DISPOSABLE_CONTAINER_TEST=yes`，用 `VIORKA_TEST_INSTALLER` 和 `VIORKA_TEST_AGENT_BINARY` 指向安装脚本和同版本的 Linux Agent，用 `VIORKA_TEST_REALM`、`VIORKA_TEST_XRAY`、`VIORKA_TEST_SINGBOX` 指向已校验的对应架构引擎。测试通过本地 TLS 注册夹具安装 Agent，检查身份保留、服务启停、引擎转发和卸载。
 
 ## 2. 协议同步与代码生成

@@ -79,7 +79,17 @@ func isProcd(root string) bool {
 	return err == nil && exe == "/sbin/procd"
 }
 
-// A DSM or procd host stays probe-only even if another init system is present.
+// SupportsUpdateSupervisor only checks the release platform. The launcher,
+// signature key and installed service must also be verified at runtime.
+func SupportsUpdateSupervisor() bool {
+	return supportsUpdateSupervisor(runtime.GOOS, runtime.GOARCH, IsDSM())
+}
+
+func supportsUpdateSupervisor(goos, arch string, dsm bool) bool {
+	return goos == "linux" && (arch == "amd64" || arch == "arm64") && !dsm
+}
+
+// procd can supervise the Agent, but must never manage proxy engines.
 func ProbeOnly() bool {
-	return runtime.GOOS != "linux" || runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" || IsDSM() || IsProcd()
+	return !SupportsUpdateSupervisor() || IsProcd()
 }

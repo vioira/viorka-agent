@@ -39,9 +39,6 @@ func Main(args []string, out, errOut io.Writer) int {
 		case "uninstall-engine", "singbox-start", "realm-admission", "container-service", "container-exec":
 			fmt.Fprintln(errOut, "此平台仅支持纯探针，无法管理引擎或容器服务。")
 			return 1
-		case "update-supervisor":
-			fmt.Fprintln(errOut, "此平台不支持远程更新，请使用安装器更新。")
-			return 2
 		}
 	}
 	switch args[0] {
@@ -74,12 +71,16 @@ func Main(args []string, out, errOut io.Writer) int {
 		fmt.Fprintf(out, "viorka-agent %s (%s/%s)\n", Version, runtime.GOOS, platform.Arch())
 		return 0
 	case "update-supervisor":
+		if !platform.SupportsUpdateSupervisor() {
+			fmt.Fprintln(errOut, "此平台不支持远程更新，请使用安装器更新。")
+			return 2
+		}
 		if len(args) == 2 && args[1] == "--delivery" && updater.SignedBuild() {
 			fmt.Fprintln(out, v1.UpdateDeliveryCapability)
 			return 0
 		}
 		if len(args) == 2 && args[1] == "--supported" && updater.SignedBuild() {
-			fmt.Fprintln(out, "agent.update.v1")
+			fmt.Fprintln(out, v1.AgentUpdateCapability)
 			return 0
 		}
 		if len(args) != 1 {

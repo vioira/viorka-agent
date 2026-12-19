@@ -27,7 +27,9 @@ import (
 )
 
 const installDir = "/root/.viorka-agent"
+const supervisorPath = installDir + "/viorka-agent-supervisor"
 const journalName = ".agent-update.json"
+const maxBinarySize = 128 << 20
 
 // Set by the release build from the Ed25519 signing key's public SPKI.
 var releasePublicKey string
@@ -104,22 +106,33 @@ func SignedBuild() bool { _, err := publicKey(); return err == nil }
 func DirectService() bool { return directService }
 
 func Managed() bool {
-	if runtime.GOOS != "linux" || os.Geteuid() != 0 || !SignedBuild() || platform.ProbeOnly() {
+	if os.Geteuid() != 0 || !SignedBuild() || !platform.SupportsUpdateSupervisor() {
 		return false
 	}
 	if os.Getenv("VIORKA_SUPERVISED") != "1" {
 		return DirectService()
 	}
 	parent, err := os.Readlink("/proc/" + strconv.Itoa(os.Getppid()) + "/exe")
-	return err == nil && parent == installDir+"/viorka-agent-supervisor"
+	return err == nil && parent == supervisorPath
 }
 func CanUpdate(ctx context.Context) bool {
-	if !Managed() {
-		return false
-	}
+	return Managed() && checkUpdateService(ctx)
+}
+
+func checkUpdateService(ctx context.Context) bool {
 	bounded, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	return serviceMatches(bounded)
+	if !serviceMatches(bounded) {
+		return false
+	}
+	// The direct service outlives the launcher. Its on-disk copy may have
+	// been damaged or replaced by a legacy build since the last start.
+	return !DirectService() || !platform.IsProcd() || supportsSupervisor(bounded, supervisorPath)
+}
+
+func supportsSupervisor(ctx context.Context, path string) bool {
+	b, err := exec.CommandContext(ctx, path, "update-supervisor", "--supported").Output()
+	return err == nil && strings.TrimSpace(string(b)) == v1.AgentUpdateCapability
 }
 
 // Ready reports the local PID before waiting for a supervisor decision.
@@ -188,8 +201,10 @@ func waitForActivation(ctx context.Context, dir string) error {
 	}
 }
 
-func UpdateReply(node string, d v1.TaskDispatch) (v1.TaskReply, error) {
-	if !Managed() {
+func UpdateReply(ctx context.Context, node string, d v1.TaskDispatch) (v1.TaskReply, error) {
+	// procd deliberately has no respawn loop. Recheck the service and its
+	// launcher before accepting a handoff on a potentially long-lived session.
+	if !Managed() || (DirectService() && platform.IsProcd() && !checkUpdateService(ctx)) {
 		return v1.TaskReply{}, errors.New("unsupported installation")
 	}
 	return updateReply(installDir, node, agentversion.Version, d)
@@ -339,6 +354,9 @@ func download(ctx context.Context, client *http.Client, url string, limit int64,
 	if res.StatusCode != 200 {
 		return assetHTTPError(res.StatusCode)
 	}
+	if res.ContentLength > limit {
+		return errAssetTooLarge
+	}
 	n, err := io.Copy(out, io.LimitReader(res.Body, limit+1))
 	if err != nil {
 		return err
@@ -392,6 +410,20 @@ func prepareAsset(ctx context.Context, dir string, r receipt, client *http.Clien
 	if err = os.Remove(partial); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	limit := int64(maxBinarySize)
+	procd := platform.IsProcd()
+	if procd {
+		// Interrupted downloads are never reused. Reclaim the old staging
+		// file before checking flash space, keeping the rollback copy intact.
+		if err = os.Remove(filepath.Join(dir, ".agent-next")); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		available, err := updateSpace(dir)
+		if err != nil || available <= 0 {
+			return failedAt("prepare", "io")
+		}
+		limit = min(limit, available)
+	}
 	f, err := os.OpenFile(partial, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
@@ -399,7 +431,10 @@ func prepareAsset(ctx context.Context, dir string, r receipt, client *http.Clien
 	defer os.Remove(f.Name())
 	defer f.Close()
 	h := sha256.New()
-	if err = download(ctx, client, base, 128<<20, io.MultiWriter(f, h)); err != nil {
+	if err = download(ctx, client, base, limit, io.MultiWriter(f, h)); err != nil {
+		if limit < maxBinarySize && errors.Is(err, errAssetTooLarge) {
+			return failedAt("download_binary", "io")
+		}
 		return preparationFailure{downloadFailure("download_binary", err)}
 	}
 	if hex.EncodeToString(h.Sum(nil)) != r.Target.SHA256 {
@@ -420,11 +455,14 @@ func prepareAsset(ctx context.Context, dir string, r receipt, client *http.Clien
 	}
 	// A signed asset must also contain the supervisor support and public
 	// key needed to identify itself as a managed worker on its next start.
-	b, err = exec.CommandContext(ctx, f.Name(), "update-supervisor", "--supported").Output()
-	if err != nil || strings.TrimSpace(string(b)) != v1.AgentUpdateCapability {
+	if !supportsSupervisor(ctx, f.Name()) {
 		return failedAt("check_version", "invalid")
 	}
-	if err = exec.CommandContext(ctx, f.Name(), "config-check", "--config", filepath.Join(dir, "agent.json")).Run(); err != nil {
+	args := []string{"config-check", "--config", filepath.Join(dir, "agent.json")}
+	if procd {
+		args = append(args, "--require-probe-only")
+	}
+	if err = exec.CommandContext(ctx, f.Name(), args...).Run(); err != nil {
 		return failedAt("check_config", "invalid")
 	}
 	return os.Rename(f.Name(), filepath.Join(dir, ".agent-next"))

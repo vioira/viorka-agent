@@ -44,7 +44,7 @@ viorka-agent config-check --config /root/.viorka-agent/agent.json --registration
 
 该模式保留节点检查、Telemetry v3、主机流量账本及 TCP/ICMP 探测。公网 IP 与网络探测共享两个并发名额，仍接受 Panel 的全局及节点专属探测设置。保持 `telemetry_v3` 开启才能采集和上报监控。纯探针合并常规写盘，详见[账本保存节奏](MONITORING.md#5-月流量账本校准与日流量)。
 
-FreeBSD、macOS、Windows、ARM32、MIPS、群晖 DSM 和使用 procd 的系统要求 `probe_only` 为 `true`。安装器会为新节点自动写入，Linux 前台安装也适用。这些环境只支持用安装器升级，可运行 `viorka-agent update-check` 查询当前架构的可用版本。
+FreeBSD、macOS、Windows、ARM32、MIPS、群晖 DSM 和使用 procd 的系统要求 `probe_only` 为 `true`。安装器会为新节点自动写入，Linux 前台安装也适用。Linux ARM64、AMD64 上由官方 procd 监管服务启动的签名探针可在 Panel 开启自动更新或手动升级，仍禁止管理引擎。其他上述环境使用安装器升级。可运行 `viorka-agent update-check` 查询当前架构的可用版本。
 
 Linux 上，无 root 权限或缺少受支持的引擎管理环境时，新装默认开启纯探针。此时显式指定 `--engine` 会在注册前被拒绝。已有配置不会被安装器改写。运行时也会核实当前权限和服务管理能力，缺少能力时不读取引擎恢复记录，不声明引擎能力。
 

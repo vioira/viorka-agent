@@ -1069,7 +1069,7 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 				if c.engineWork != nil {
 					continue
 				}
-				reply, err := updater.UpdateReply(id.NodeID, d)
+				reply, err := updater.UpdateReply(ctx, id.NodeID, d)
 				if err != nil {
 					return err
 				}

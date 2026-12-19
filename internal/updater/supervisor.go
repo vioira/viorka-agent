@@ -19,16 +19,35 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/vioira/viorka-agent/internal/platform"
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
+func safeServiceFile(path string, limit int64, executable bool) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > limit {
+		return false
+	}
+	return info.Sys().(*syscall.Stat_t).Uid == 0 && info.Mode().Perm()&0022 == 0 &&
+		(!executable || info.Mode().Perm()&0100 != 0)
+}
+
 func serviceMatches(ctx context.Context) bool {
-	expected, err := os.ReadFile(installDir + "/.agent-service-sha256")
-	if err != nil {
+	const digest = installDir + "/.agent-service-sha256"
+	if !safeServiceFile(digest, 2*sha256.Size+1, false) {
 		return false
 	}
 	file := "/etc/init.d/viorka-agent"
-	if _, err = os.Stat("/run/systemd/system"); err == nil {
+	procd := platform.IsProcd()
+	if procd {
+		pid := os.Getpid()
+		if os.Getenv("VIORKA_SUPERVISED") == "1" {
+			pid = os.Getppid()
+		}
+		if !safeServiceFile(supervisorPath, maxBinarySize, true) || !procdServiceMatches(ctx, pid) {
+			return false
+		}
+	} else if _, err := os.Stat("/run/systemd/system"); err == nil {
 		file = "/etc/systemd/system/viorka-agent.service"
 		out, err := exec.CommandContext(ctx, "systemctl", "show", "--all", "viorka-agent.service", "-p", "FragmentPath", "-p", "DropInPaths").Output()
 		if err != nil {
@@ -38,11 +57,14 @@ func serviceMatches(ctx context.Context) bool {
 		if len(fields) != 2 || !slices.Contains(fields, "FragmentPath="+file) || !slices.Contains(fields, "DropInPaths=") {
 			return false
 		}
-	} else if _, err = os.Lstat("/etc/conf.d/viorka-agent"); !errors.Is(err, os.ErrNotExist) {
+	} else if _, err := os.Lstat("/etc/conf.d/viorka-agent"); !errors.Is(err, os.ErrNotExist) {
 		return false
 	}
-	info, err := os.Lstat(file)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 {
+	if !safeServiceFile(file, 64<<10, procd) {
+		return false
+	}
+	expected, err := os.ReadFile(digest)
+	if err != nil {
 		return false
 	}
 	b, err := os.ReadFile(file)
@@ -137,6 +159,15 @@ func releaseLock(dir string) error {
 	lock := filepath.Join(dir, ".install-lock")
 	dst, err := os.Readlink(lock)
 	if err == nil && dst == journalName {
+		// Reclaim flash after an expired download or a failure before the
+		// switch. Only the owner of the update lock may discard staging files.
+		if platform.IsProcd() {
+			for _, name := range []string{".agent-next", ".agent-next.partial"} {
+				if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+					slog.Warn("Agent update staging cleanup failed", "error", err)
+				}
+			}
+		}
 		return os.Remove(lock)
 	}
 	return nil
@@ -146,7 +177,7 @@ func linkReplace(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0100 == 0 || info.Mode().Perm()&0022 != 0 {
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0100 == 0 || info.Mode().Perm()&0022 != 0 || int(info.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() {
 		return errors.New("unsafe Agent backup source")
 	}
 	tmp := dst + ".link"
@@ -154,10 +185,15 @@ func linkReplace(src, dst string) error {
 		return err
 	}
 	if err := os.Link(src, tmp); err != nil {
-		return err
+		if !platform.IsProcd() || !(errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EXDEV)) {
+			return err
+		}
+		if err := copyProcdBinary(src, tmp, info, filepath.Base(dst) == "viorka-agent.previous"); err != nil {
+			return err
+		}
 	}
 	if err := os.Rename(tmp, dst); err != nil {
-		return err
+		return errors.Join(err, os.Remove(tmp))
 	}
 	// On restart both names may already point to the same inode. POSIX
 	// rename then succeeds without consuming the temporary hard link.
@@ -288,6 +324,12 @@ func Supervise(ctx context.Context) error {
 	if os.Geteuid() != 0 {
 		return errors.New("managed supervisor requires root")
 	}
+	if platform.IsProcd() {
+		self, err := os.Readlink("/proc/self/exe")
+		if err != nil || self != supervisorPath || os.Getppid() != 1 || !platform.SupportsUpdateSupervisor() || !SignedBuild() {
+			return errors.New("unverified procd update supervisor")
+		}
+	}
 	lock, err := os.OpenFile(filepath.Join(installDir, ".supervisor-lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return err
@@ -356,8 +398,7 @@ func EnterUpdate() error {
 	if !DirectService() {
 		return errors.New("managed service handoff unavailable")
 	}
-	helper := filepath.Join(installDir, "viorka-agent-supervisor")
-	return syscall.Exec(helper, []string{helper, "update-supervisor"}, os.Environ())
+	return syscall.Exec(supervisorPath, []string{supervisorPath, "update-supervisor"}, os.Environ())
 }
 
 func (s *supervisor) recover(ctx context.Context, r receipt) error {
@@ -394,6 +435,9 @@ func adoptServiceLock() bool {
 	parent, err := os.Readlink("/proc/" + strconv.Itoa(os.Getppid()) + "/exe")
 	if err != nil {
 		return false
+	}
+	if platform.IsProcd() {
+		return os.Getppid() == 1
 	}
 	return parent == "/sbin/supervise-daemon" || (os.Getppid() == 1 && filepath.Base(parent) == "systemd")
 }

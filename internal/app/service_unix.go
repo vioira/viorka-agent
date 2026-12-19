@@ -19,6 +19,14 @@ import (
 )
 
 func supervise(ctx context.Context, errOut io.Writer) error {
+	// On procd, settle the boot clock before evaluating pending deadlines
+	// or starting the 25-second trial/rollback health check.
+	if waitForProcdClock != nil {
+		waitForProcdClock(ctx, errOut)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
 	if os.Getenv("VIORKA_OPENRC_SYSLOG") == "1" {
 		w := &openRCLog{socket: "/dev/log", fallback: "/root/.viorka-agent/openrc-fallback.log", stderr: errOut}
 		defer w.Close()
@@ -30,7 +38,7 @@ func supervise(ctx context.Context, errOut io.Writer) error {
 }
 
 func runCommand(ctx context.Context, args []string, out, errOut io.Writer) int {
-	if args[0] == "run" && waitForProcdClock != nil {
+	if args[0] == "run" && waitForProcdClock != nil && !updater.Managed() {
 		waitForProcdClock(ctx, errOut)
 		if ctx.Err() != nil {
 			return 0
