@@ -105,6 +105,13 @@ func TestManagedInstallApplyAndManualStop(t *testing.T) {
 	if err != nil || result.Status != "installed" || result.ErrorCode != "" || starts != 0 {
 		t.Fatalf("install %+v %v starts=%d", result, err, starts)
 	}
+	startEmpty := c
+	startEmpty.Revision++
+	diagnosticCtx, diagnostics := TrackDiagnostics(ctx, nil)
+	emptyStart, err := m.Execute(diagnosticCtx, "engine", "engine.start", startEmpty)
+	if err != nil || emptyStart.ErrorCode != "engine_invalid_config" || starts != 0 || diagnostics.Result(emptyStart.ErrorCode).Message != "没有可启动的入口，请检查服务开关、流量限额和计量健康" {
+		t.Fatalf("missing zero-listener diagnostic: %+v %v", emptyStart, err)
+	}
 	emptyCheck := c
 	emptyCheck.RecoveryCheck = true
 	emptyResult, err := m.Execute(ctx, "engine", "engine.inspect", emptyCheck)

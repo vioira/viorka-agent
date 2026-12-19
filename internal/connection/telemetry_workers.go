@@ -23,6 +23,7 @@ type telemetryWorkResult struct {
 	err   error
 }
 type telemetrySources struct {
+	serviceMeters      *managed.Managed
 	dailyLedger        *state.TrafficLedger
 	configureProbe     func(*v1.TelemetryTCPProbeSettings)
 	validate           func(v1.TelemetryTrafficSettings) error
@@ -108,6 +109,7 @@ func newTelemetrySources(cfg config.Local, store *state.Store, id state.Identity
 	probes := collector.NewTCPProbes(&initial, cfg.DNSFallbackServers, logger).WithBudget(probeBudget)
 	var peerDiagnostics atomic.Bool
 	sources := telemetrySources{
+		serviceMeters: engines,
 		configureProbe: func(next *v1.TelemetryTCPProbeSettings) {
 			local := cfg.ProbeSettings(next)
 			probes.Configure(&local)

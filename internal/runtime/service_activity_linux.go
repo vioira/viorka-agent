@@ -20,10 +20,10 @@ import (
 )
 
 type serviceListener struct {
-	name, network string
-	addr          netip.AddrPort
-	enabled       bool
-	sample        *v1.TelemetryEngineServiceActivity
+	name, network   string
+	addr            netip.AddrPort
+	enabled, shared bool
+	sample          *v1.TelemetryEngineServiceActivity
 }
 
 type serviceListenerCache struct {
@@ -109,7 +109,10 @@ func (m *Managed) readServiceListeners(name string) ([]serviceListener, error) {
 			return nil, err
 		}
 		sample := &v1.TelemetryEngineServiceActivity{EngineID: state.EngineID, ServiceID: svc.ID, Revision: state.Command.Revision}
-		listeners = append(listeners, serviceListener{name, v1.InboundNetwork(svc.Protocol), netip.AddrPortFrom(ip, uint16(svc.ListenPort)), svc.Enabled && state.Command.RunIntent == "running", sample})
+		listeners = append(listeners, serviceListener{
+			name: name, network: v1.InboundNetwork(svc.Protocol), addr: netip.AddrPortFrom(ip, uint16(svc.ListenPort)),
+			enabled: svc.Enabled && state.Command.RunIntent == "running", shared: svc.SharedUsers, sample: sample,
+		})
 	}
 	return listeners, nil
 }
@@ -127,6 +130,7 @@ func (m *Managed) reconcileServiceCounters(ctx context.Context) error {
 func (m *Managed) sampleServiceActivity(ctx context.Context, includePeers bool) []*v1.TelemetryEngineServiceActivity {
 	listeners, err := m.serviceListeners()
 	if err != nil {
+		m.rememberMeterStatus(v1.ServiceMeterTableError)
 		m.logger.Debug("Applied service state unavailable", "error", err)
 		return nil
 	}
@@ -137,7 +141,9 @@ func (m *Managed) sampleServiceActivity(ctx context.Context, includePeers bool) 
 			m.logger.Debug("Service byte counter initialization unavailable", "error", err)
 		}
 	})
-	if err := readServiceCounters(ctx, listeners); err != nil && len(listeners) != 0 {
+	err = readServiceCounters(ctx, listeners)
+	m.rememberMeterStatus(serviceMeterStatus(err, listeners))
+	if err != nil && len(listeners) != 0 {
 		m.logger.Debug("Service byte counters unavailable", "error", err)
 	}
 	if len(listeners) == 0 {

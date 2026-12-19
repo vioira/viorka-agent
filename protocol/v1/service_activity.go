@@ -1,6 +1,9 @@
 package v1
 
-import "net/netip"
+import (
+	"encoding/json"
+	"net/netip"
+)
 
 const EngineServiceActivityCapability = "engine.service.activity.v1"
 
@@ -45,6 +48,53 @@ func validUserTraffic(samples []*EngineUserTraffic) bool {
 			return false
 		}
 		seen[key] = struct{}{}
+	}
+	return true
+}
+
+// A negotiated reader can still lack the kernel support or permissions needed
+// for a specific listener. Only a complete, fresh result is a billing baseline.
+const (
+	EngineServiceMeterCapability = "engine.service.meter.v1"
+	ServiceMeterReady            = "ready"
+	ServiceMeterDenied           = "permission_denied"
+	ServiceMeterUnsupported      = "unsupported"
+	ServiceMeterTableError       = "table_error"
+	ServiceMeterWaiting          = "waiting"
+	ServiceMeterMismatch         = "revision_mismatch"
+	ServiceMeterBusy             = "busy"
+)
+
+func (q TelemetryServiceMeterRequest) Valid() bool {
+	raw, err := json.Marshal(q)
+	if err != nil || ValidateTelemetryJSON(raw, "TelemetryServiceMeterRequest", false) != nil {
+		return false
+	}
+	seen := make(map[[2]string]bool, len(q.Targets))
+	for _, target := range q.Targets {
+		key := [2]string{target.EngineID, target.ServiceID}
+		if seen[key] {
+			return false
+		}
+		seen[key] = true
+	}
+	return true
+}
+
+// Matches requires a one-to-one response in request order. Validate the raw
+// JSON first so that an omitted byte count can never become an observed zero.
+func (r TelemetryServiceMeterResult) Matches(q TelemetryServiceMeterRequest) bool {
+	if r.Status != ServiceMeterReady {
+		return len(r.Samples) == 0
+	}
+	if len(q.Targets) == 0 || len(r.Samples) != len(q.Targets) {
+		return false
+	}
+	for i, target := range q.Targets {
+		s := r.Samples[i]
+		if target == nil || s == nil || s.EngineID != target.EngineID || s.ServiceID != target.ServiceID || s.Revision != target.Revision {
+			return false
+		}
 	}
 	return true
 }

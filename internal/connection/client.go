@@ -55,6 +55,7 @@ type incomingMessage struct {
 type Client struct {
 	engineWork              *engineWork
 	supportsEngines         func() bool
+	serviceMeters           *managed.Managed
 	cpuCores                cpuCoreSample
 	activeOrigin            atomic.Pointer[string]
 	activeSocket            atomic.Pointer[websocket.Conn]
@@ -459,6 +460,9 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		}
 		if c.telemetryEnabled {
 			capabilities = append(capabilities, v1.EngineServiceActivityCapability)
+			if runtime.GOOS == "linux" && proxyEnabled {
+				capabilities = append(capabilities, v1.EngineServiceMeterCapability)
+			}
 			if xrayUsers {
 				capabilities = append(capabilities, v1.EngineUserCapability)
 			}
@@ -503,6 +507,9 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		return connectionError("handshake", "unexpected_diagnostics_capability", nil)
 	}
 	certificates := ack.CertificateManagement && quicEnabled
+	if ack.ServiceMeter && (!proxyEnabled || !c.telemetryEnabled || runtime.GOOS != "linux") {
+		return connectionError("handshake", "unexpected_service_meter_capability", nil)
+	}
 	if ack.RealityProbe && !managedEnabled {
 		return connectionError("handshake", "unexpected_reality_probe_capability", nil)
 	}
@@ -691,6 +698,9 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 			return connectionError("heartbeat", "", err)
 		}
 		h := v1.Heartbeat{}
+		if ack.ServiceMeter && telemetry.applied && !telemetry.awaitingActivation {
+			h.ServiceMeter = c.serviceMeters.ServiceMeterStatus()
+		}
 		attachCPUs(&h)
 		if ack.Diagnostics && c.telemetry != nil && telemetry.applied && !telemetry.awaitingActivation {
 			h.Diagnostics = c.telemetry.health.Load().report(time.Now())
@@ -700,6 +710,8 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		}
 		return send(v1.Message("node.heartbeat", id.NodeID, ID(), h))
 	}
+	meterResults := make(chan v1.Envelope, 1)
+	meterBusy := false
 	probeResults := make(chan v1.Envelope, 4)
 	activeProbes := 0
 	maxProbes := cap(probeResults)
@@ -860,6 +872,11 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 			pendingFrame = frame
 		case <-credential.Changed:
 			return errSessionChanged
+		case response := <-meterResults:
+			meterBusy = false
+			if err = send(response); err != nil {
+				return err
+			}
 		case response := <-probeResults:
 			activeProbes--
 			if err = send(response); err != nil {
@@ -944,6 +961,35 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 				if handleErr != nil {
 					return connectionError("telemetry_control", "invalid_control", handleErr)
 				}
+				continue
+			}
+			if e.Type == "engine.service_meter" {
+				var q v1.TelemetryServiceMeterRequest
+				if !ack.ServiceMeter || !telemetry.applied || telemetry.awaitingActivation || e.CorrelationID != "" || e.Revision != nil || v1.ValidateTelemetryJSON(e.Payload, "TelemetryServiceMeterRequest", false) != nil || v1.Decode(e.Payload, &q) != nil || !q.Valid() {
+					return connectionError("service_meter", "invalid_request", nil)
+				}
+				reply := func(result v1.TelemetryServiceMeterResult) v1.Envelope {
+					response := v1.Message("engine.service_meter_result", id.NodeID, ID(), result)
+					response.CorrelationID = e.MessageID
+					return response
+				}
+				if age := time.Since(e.SentAt); meterBusy || age > 10*time.Second || age < -10*time.Second {
+					if err = send(reply(v1.TelemetryServiceMeterResult{Status: v1.ServiceMeterBusy, SampledAt: time.Now().UTC()})); err != nil {
+						return err
+					}
+					continue
+				}
+				meterBusy = true
+				reader := c.serviceMeters
+				workers.Go(func() {
+					readCtx, stop := context.WithTimeout(workCtx, 2*time.Second)
+					defer stop()
+					message := reply(reader.ReadServiceMeters(readCtx, q))
+					select {
+					case meterResults <- message:
+					case <-workCtx.Done():
+					}
+				})
 				continue
 			}
 			if e.Type == "engine.reality_probe" {

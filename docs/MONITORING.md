@@ -116,3 +116,19 @@ Windows 网卡在协议中使用 `if` 加接口索引，例如 `if12`，回环�
 协商 `engine.service.activity.v1` 后，Agent 在 Telemetry v3 的 full 采样中上报托管服务的本地应用修订、服务 ID 和可用的观测值。TCP 连接按托管进程打开的 socket inode、监听地址和端口归属，仅统计采样时处于 ESTABLISHED 状态的连接。每个服务最多附带 16 个去重后的来源 IP，全节点每次最多 240 个 IP。NAT 或前置中转后的地址是节点直接看到的对端地址。QUIC/UDP 不提供 TCP 在线数。没有观测值时，字段留空。
 
 Agent 使用 Linux nftables 的 `inet viorka_service_accounting` 表对保留的监听地址、传输协议和端口计数。两条链分别统计入站和出站 IP 层字节，包括协议开销及探测流量。节点需要支持 nf_tables 并允许 Agent 使用 CAP_NET_ADMIN。规则经 netlink 原子下发，仅匹配和计数。计数跨 Agent 重启持续，服务端口变化、计数规则删除或节点重启将生成新的计数周期标识。缺少内核能力或计数表异常时，Agent 仍可发送已取得的 TCP 连接观测。
+
+### 独享服务即时计量
+
+Linux 托管的 sing-box、Xray 在启用遥测时另外声明 `engine.service.meter.v1`。仅当 Panel 通过 `system.hello_ack.service_meter` 确认且遥测已激活后，Agent 才在心跳中附带最近一次读取状态，并处理 `engine.service_meter` 请求。该能力独立于共享用户计量。旧 Panel 未协商时，继续使用已有的完整遥测。
+
+Agent 只按本地已应用的引擎、服务 ID 和修订定位计数器。每批最多 96 个不同入口，同一会话只允许一次读取，限时 2 秒。即时请求不安装规则、不清零，也不改变引擎状态。`engine.service_meter_result` 仅在整批可读时携带时间、每个入口的计数周期和累计字节。有效的零读数可以作为基线。缺失方向、缺失标识或不匹配的修订均不能用零替代。
+
+| 心跳状态 | 处理方法 |
+| --- | --- |
+| `ready` | 最近一次读取成功。新分配仍需按目标核对即时读数。 |
+| `waiting` | 尚无完整读数。核对已应用入口和后续完整遥测。 |
+| `permission_denied` | 检查 Agent 进程对当前网络命名空间的 `CAP_NET_ADMIN` 权限。独立网络的 Docker 容器可在创建时按需加入 `--cap-add=NET_ADMIN`，无需特权模式。 |
+| `unsupported` | 检查 Linux 内核的 nf_tables、netlink 和计数器支持。 |
+| `table_error` | 检查本地托管记录和 `inet viorka_service_accounting` 的归属标记、双向链与规则。保留现有配置和计量数据，排查 Agent 日志。 |
+
+仅即时请求可能返回 `revision_mismatch` 或 `busy`，两者都不覆盖心跳中的内核读取状态。配置变更后若没有任何启用的入口，Agent 会按已应用配置停止进程。直接启动时将说明需检查服务开关、限额和计量健康。管理员明确停止的引擎在解除保护后继续保持停止。

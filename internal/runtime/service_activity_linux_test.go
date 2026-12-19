@@ -34,7 +34,10 @@ func TestManagedPeerSnapshot(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(proc, "net/tcp"), []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}
-	listeners := []serviceListener{{"realm", "tcp", netip.MustParseAddrPort("0.0.0.0:8080"), true, &v1.TelemetryEngineServiceActivity{}}, {"realm", "udp", netip.MustParseAddrPort("0.0.0.0:8080"), true, &v1.TelemetryEngineServiceActivity{}}}
+	listeners := []serviceListener{
+		{name: "realm", network: "tcp", addr: netip.MustParseAddrPort("0.0.0.0:8080"), enabled: true, sample: &v1.TelemetryEngineServiceActivity{}},
+		{name: "realm", network: "udp", addr: netip.MustParseAddrPort("0.0.0.0:8080"), enabled: true, sample: &v1.TelemetryEngineServiceActivity{}},
+	}
 	if err := collectTCPPeers(context.Background(), proc, root, listeners); err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +102,7 @@ func TestServiceCountersInPrivateNetwork(t *testing.T) {
 	}
 	defer server.Close()
 	sample := &v1.TelemetryEngineServiceActivity{EngineID: "eng", ServiceID: "svc", Revision: 1}
-	listeners := []serviceListener{{"realm", "tcp", netip.MustParseAddrPort(server.Addr().String()), true, sample}}
+	listeners := []serviceListener{{name: "realm", network: "tcp", addr: netip.MustParseAddrPort(server.Addr().String()), enabled: true, sample: sample}}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := updateServiceCounters(ctx, listeners); err != nil {

@@ -141,6 +141,9 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "service_meter": {
+          "type": "boolean"
+        },
         "known_cpu_cores": {
           "type": "integer",
           "minimum": 0,
@@ -189,6 +192,16 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "service_meter": {
+          "type": "string",
+          "enum": [
+            "ready",
+            "permission_denied",
+            "unsupported",
+            "table_error",
+            "waiting"
+          ]
+        },
         "cpu_cores": {
           "type": "integer",
           "minimum": 1,
@@ -4806,6 +4819,147 @@
       "required": [
         "scope",
         "current"
+      ]
+    },
+    "TelemetryServiceMeterTarget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "engine_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$"
+        },
+        "service_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "engine_id",
+        "service_id",
+        "revision"
+      ]
+    },
+    "TelemetryServiceMeterRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "targets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TelemetryServiceMeterTarget"
+          },
+          "minItems": 1,
+          "maxItems": 96
+        }
+      },
+      "required": [
+        "targets"
+      ]
+    },
+    "TelemetryServiceMeterSample": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "engine_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$"
+        },
+        "service_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        },
+        "counter_epoch": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{32}$"
+        }
+      },
+      "required": [
+        "engine_id",
+        "service_id",
+        "revision",
+        "bytes",
+        "counter_epoch"
+      ]
+    },
+    "TelemetryServiceMeterResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "ready",
+            "permission_denied",
+            "unsupported",
+            "table_error",
+            "waiting",
+            "revision_mismatch",
+            "busy"
+          ]
+        },
+        "sampled_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "samples": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TelemetryServiceMeterSample"
+          },
+          "minItems": 1,
+          "maxItems": 96
+        }
+      },
+      "required": [
+        "status",
+        "sampled_at"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "ready"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "samples"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "samples"
+              ]
+            }
+          }
+        }
       ]
     },
     "TelemetryEngineServiceActivity": {

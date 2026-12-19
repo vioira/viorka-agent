@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/vioira/viorka-agent/internal/config"
@@ -37,6 +38,7 @@ type managedState struct {
 }
 type Managed struct {
 	counterBoot    sync.Once
+	meterStatus    atomic.Pointer[string]
 	listenerCache  serviceListenerCache
 	engineProfile  string
 	sessionLimits  *config.EngineSessionLimits
@@ -781,6 +783,7 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			return fail("engine_invalid_config")
 		}
 		if enabled(current) == 0 {
+			reportReason(ctx, "没有可启动的入口，请检查服务开关、流量限额和计量健康", nil)
 			return fail("engine_invalid_config")
 		}
 		if current.SingboxMetering && managedSingbox == nil {

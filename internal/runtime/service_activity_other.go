@@ -25,3 +25,7 @@ func realmUDPSockets(context.Context, string, string) (map[netip.AddrPort]bool, 
 func realmListenerSockets(context.Context, string, string, string, string) (map[netip.AddrPort]bool, error) {
 	return nil, errors.New("managed Realm requires Linux")
 }
+
+func (*Managed) readServiceMeters(context.Context, v1.TelemetryServiceMeterRequest) (string, []*v1.TelemetryServiceMeterSample) {
+	return v1.ServiceMeterUnsupported, nil
+}

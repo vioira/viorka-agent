@@ -237,6 +237,7 @@ func (t *telemetryClientSession) start(ready v1.TelemetryReady, send func(v1.Env
 	if result.State != "applied" {
 		return t.control(telemetryControl{generation: t.generation, correlation: t.readyID, settings: &result, probe: ready.Settings.TcpProbe}, send)
 	}
+	c.serviceMeters = sources.serviceMeters
 	c.dailyLedger = sources.dailyLedger
 	c.trafficCalibrate = sources.calibrate
 	var run [16]byte
