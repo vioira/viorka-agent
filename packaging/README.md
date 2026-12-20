@@ -124,7 +124,7 @@ Windows 安装器先在私有安装记录中保存事件日志源的归属标识
 
 命令将安装脚本下载到临时文件，通过标准输入传入令牌，退出时清理脚本。单节点令牌绑定预建节点，有效期为 15 分钟。原节点重新注册时另带 `--reenroll-node=ID`。批量注册时另带 `--registration`，同一令牌可在有效期和剩余配额内注册多台新服务器。复制的完整命令包含令牌，可能留在剪贴板或 shell 历史中。手动安装时省略令牌及其输入选项，可按终端提示隐藏输入。单节点的 ID、名称和类型由 Panel 令牌绑定，无需传入 `-id` 或名称。`--url`（兼容 `-url`）仅接受 HTTPS Origin，不是 `/wss` 地址。未实现的 `-secret`、`-auto_update` 等参数明确拒绝。
 
-需要上述 Linux 平台、POSIX sh、curl、sha256sum，以及 stat、readlink、cmp、mktemp、timeout、df、awk、wc 等基础工具。默认后台安装要求 root、HOME=/root。安装器先识别 DSM 和 procd，其余环境优先使用运行中的 systemd 或 OpenRC（需 supervise-daemon 和支持内置 syslog 的 Agent）。在 amd64 和 arm64 上，带 `/.dockerenv` 或 `/run/.containerenv` 标记的无 init 容器支持直接后台启动，需要内核允许 pidfd 及 POSIX 文件锁。后台模式拒绝可由非 root 写入或含符号链接的安装路径。无 root 或需要外部 supervisor 时，请手动运行安装脚本，添加 `--foreground` 以前台运行。仅隐藏输入模式额外需要 stty 和交互终端。可选 `--version=vX.Y.Z` 固定安装版本；省略时查询最新正式 Release。首次安装、重新注册和更新都会检查安装目录内可执行的 Agent。若其报告的版本和平台与目标完全一致，直接复用本地程序，跳过安装包和 SHA-256 文件下载。配置校验、所选注册和服务启动流程照常执行。私有 CA 可追加 `--ca-file=/absolute/path/ca.pem`，仍验证主机名。
+需要上述 Linux 平台、POSIX sh、curl、sha256sum，以及 stat、readlink、cmp、mktemp、timeout、df、awk、wc 等基础工具。默认后台安装要求 root、HOME=/root。安装器先识别 DSM 和 procd，其余环境优先使用运行中的 systemd 或 OpenRC（需 supervise-daemon 和支持内置 syslog 的 Agent）。在 amd64 和 arm64 上，无 init 容器支持直接后台启动，需要内核允许 pidfd 及 POSIX 文件锁。后台模式拒绝可由非 root 写入或含符号链接的安装路径。无 root 或需要外部 supervisor 时，请手动运行安装脚本，添加 `--foreground` 以前台运行。仅隐藏输入模式额外需要 stty 和交互终端。可选 `--version=vX.Y.Z` 固定安装版本；省略时查询最新正式 Release。首次安装、重新注册和更新都会检查安装目录内可执行的 Agent。若其报告的版本和平台与目标完全一致，直接复用本地程序，跳过安装包和 SHA-256 文件下载。配置校验、所选注册和服务启动流程照常执行。私有 CA 可追加 `--ca-file=/absolute/path/ca.pem`，仍验证主机名。
 
 下载前和替换前均通过 `df -Pk` 检查安装目录。至少留出 1 MiB 用于状态、校验文件与元数据，另需容纳下载的程序及适用的监管程序副本。升级优先用同一文件系统内的硬链接备份旧程序，无法创建硬链接时按旧程序实际大小另留一份空间并先复制。空间不足时先检查 `df -Pk "$HOME"`，避免清理身份和账本所在的 `state/`。
 
@@ -200,7 +200,11 @@ ARM64 和 AMD64 的旧版直启服务（包括 v0.5.1 和 v0.6.0）可直接迁�
 
 ## 无 init 容器和其他后台管理方式
 
-在无 init 的 Docker 容器内，以 root 运行同一条 Panel 安装命令即可返回终端。Agent、sing-box、Xray 和 Realm 各自脱离安装终端。Agent 管理命令和日志如下：
+以 root 在无 init 容器内执行 Panel 安装命令即可后台运行。安装脚本和 Agent 都会检查 `/.dockerenv` 和 `/run/.containerenv`。如果两个标记都不存在，则要求 `readlink /proc/1/ns/pid` 和 `readlink /proc/self/ns/pid` 显示同一个独立的 PID 命名空间。Linux 初始命名空间 `pid:[4026531836]` 不满足此条件。无标记且无法确认独立命名空间时，可用 `install --foreground` 运行探针，或交给外部 supervisor 管理。
+
+无标记容器需要同时更新安装脚本和 Agent。仅更新脚本时，旧版 Agent 可能无法通过 `container-service --supported` 检查。
+
+Agent、sing-box、Xray 和 Realm 各自脱离安装终端。Agent 管理命令和日志如下：
 
 ```sh
 /root/.viorka-agent/viorka-agent container-service status

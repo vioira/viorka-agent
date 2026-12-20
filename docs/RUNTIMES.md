@@ -11,7 +11,7 @@ Agent 在受支持的 Linux 节点上通过 `internal/runtime`（`Managed` 实�
 - 操作系统：`linux`
 - 架构：`amd64` 或 `arm64`
 - 权限：`euid == 0`（root）
-- 后台运行环境：运行中的 **systemd**（`/run/systemd/system` + `systemctl`）或 **OpenRC**（`/run/openrc` + `/sbin/openrc-run`、`/sbin/rc-service`、`/sbin/rc-update`、`/sbin/supervise-daemon`），也支持带 `/.dockerenv` 或 `/run/.containerenv` 标记且允许 pidfd 的无 init 容器。
+- 后台运行环境：运行中的 **systemd**（`/run/systemd/system` + `systemctl`）或 **OpenRC**（`/run/openrc` + `/sbin/openrc-run`、`/sbin/rc-service`、`/sbin/rc-update`、`/sbin/supervise-daemon`），也支持允许 pidfd 和 POSIX 文件锁的[无 init 容器](../packaging/README.md#无-init-容器和其他后台管理方式)。容器需带有 `/.dockerenv` 或 `/run/.containerenv` 标记，或能确认 Agent 和 PID 1 同处一个非初始 PID 命名空间。
 
 无 init 容器中每个引擎在独立会话中运行。Agent 重启后可重新核对存活进程；默认卸载 Agent 后已有代理仍可转发。容器整体重启后，先启动 Agent，再通过 Panel 启动所需引擎。
 

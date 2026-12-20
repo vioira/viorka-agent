@@ -213,3 +213,45 @@ func TestContainerEngineLifecycle(t *testing.T) {
 	}
 
 }
+
+func TestContainerDetectionWithoutMarkers(t *testing.T) {
+	const private = "pid:[4026532209]"
+	const initial = "pid:[4026531836]"
+	for _, tc := range []struct {
+		name, init, self string
+		private          bool
+	}{
+		{"missing", "", "", false},
+		{"initial", initial, initial, false},
+		{"missing-self", private, "", false},
+		{"different", private, "pid:[4026532210]", false},
+		{"invalid", "pid:[invalid]", "pid:[invalid]", false},
+		{"container", private, private, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			for proc, target := range map[string]string{"1": tc.init, "self": tc.self} {
+				if target == "" {
+					continue
+				}
+				dir := filepath.Join(root, "proc", proc, "ns")
+				if err := os.MkdirAll(dir, 0755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(target, filepath.Join(dir, "pid")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if privatePIDNamespace(root) != tc.private {
+				t.Fatal("unexpected PID namespace detection")
+			}
+			want := ""
+			if tc.private && supportsPIDFD() {
+				want = "container"
+			}
+			if got := serviceManager(root); got != want {
+				t.Fatalf("manager = %q, want %q", got, want)
+			}
+		})
+	}
+}

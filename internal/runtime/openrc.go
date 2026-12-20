@@ -10,6 +10,22 @@ import (
 
 const openrcHeader = "#!/sbin/openrc-run\n" + unitMarker
 
+// Match install.sh even when the container runtime omits its marker files.
+// Linux reserves PID_NS_INIT_INO (0xeffffffc) for the initial PID namespace.
+func privatePIDNamespace(root string) bool {
+	ns, err := os.Readlink(filepath.Join(root, "proc/1/ns/pid"))
+	if err != nil || ns == "pid:[4026531836]" {
+		return false
+	}
+	number, prefix := strings.CutPrefix(ns, "pid:[")
+	number, suffix := strings.CutSuffix(number, "]")
+	if !prefix || !suffix || number == "" || number[0] == '0' || strings.Trim(number, "0123456789") != "" {
+		return false
+	}
+	self, err := os.Readlink(filepath.Join(root, "proc/self/ns/pid"))
+	return err == nil && self == ns
+}
+
 // Probe only fixed system paths; do not resolve privileged tools through PATH.
 func serviceManager(root string) string {
 	directory := func(path string) bool {
@@ -24,7 +40,7 @@ func serviceManager(root string) string {
 		info, err := os.Lstat(filepath.Join(root, path))
 		return err == nil && info.Mode().IsRegular()
 	}
-	inContainer := regular("/.dockerenv") || regular("/run/.containerenv")
+	inContainer := regular("/.dockerenv") || regular("/run/.containerenv") || privatePIDNamespace(root)
 	systemdSocket, _ := os.Stat(filepath.Join(root, "/run/systemd/private"))
 	if (!inContainer || systemdSocket != nil && systemdSocket.Mode()&os.ModeSocket != 0) && directory("/run/systemd/system") && (executable("/usr/bin/systemctl") || executable("/bin/systemctl")) {
 		return "systemd"

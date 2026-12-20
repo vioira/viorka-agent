@@ -639,11 +639,26 @@ update-supervisor') procd_template=supervised ;;
     start_dsm() {
         dsm_control start && dsm_control status >/dev/null
     }
+    # Some runtimes omit both marker files. Require procfs to show PID 1
+    # in our own non-initial PID namespace (Linux PID_NS_INIT_INO).
+    private_pid_namespace() {
+        pid_ns=$(readlink /proc/1/ns/pid 2>/dev/null) || return 1
+        case "$pid_ns" in
+            'pid:[4026531836]') return 1 ;;
+            'pid:['*']') ;;
+            *) return 1 ;;
+        esac
+        ns_number=${pid_ns#pid:\[}
+        case "${ns_number%\]}" in ''|0*|*[!0-9]*) return 1 ;; esac
+        [ "$pid_ns" = "$(readlink /proc/self/ns/pid 2>/dev/null)" ]
+    }
     # The foreground installer must identify the same host without touching init.
     detect_manager() {
         detected_manager=
         in_container=0
-        if [ -f /.dockerenv ] || [ -f /run/.containerenv ]; then in_container=1; fi
+        if [ -f /.dockerenv ] || [ -f /run/.containerenv ] || private_pid_namespace; then
+            in_container=1
+        fi
         if is_dsm; then
             detected_manager=dsm
         elif running_procd; then

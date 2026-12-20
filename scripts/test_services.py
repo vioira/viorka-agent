@@ -108,7 +108,7 @@ exit 0
                 service.symlink_to(root / 'missing')
             script = (ROOT / 'install.sh').read_text()
             # Relocate only fixed filesystem constants, never add installer override knobs.
-            script = re.sub(r'/(?:\.dockerenv|root|etc|run|sbin|dev/log|var/log/messages)\b',
+            script = re.sub(r'/(?:\.dockerenv|root|etc|run|sbin|proc|dev/log|var/log/messages)\b',
                             lambda match: str(root) + match[0], script)
             local = root / 'install.sh'
             local.write_text(script)
@@ -446,6 +446,55 @@ esac
         return result
 
     first = ('install', '--version=v0.1.0', '--url=https://panel.example', '--token-stdin')
+
+
+class ContainerServices(ProbeServiceFixture):
+    def setUp(self):
+        super().setUp()
+        (self.root / 'proc/1/comm').write_text('sh\n')
+        for process in ('1', 'self'):
+            (self.root / 'proc' / process / 'ns').mkdir()
+
+    def namespace(self, init, current):
+        for process, target in [('1', init), ('self', current)]:
+            link = self.root / 'proc' / process / 'ns/pid'
+            link.unlink(missing_ok=True)
+            if target:
+                link.symlink_to(target)
+
+    def test_private_pid_namespace(self):
+        self.namespace('pid:[4026532209]', 'pid:[4026532209]')
+        payload = self.root / 'payload'
+        payload.write_text(payload.read_text().replace('    run)', """    container-service)
+        case "$2" in
+            --supported) echo container.service.v1 ;;
+            start|stop) echo "$2" >> "$ROOT/calls" ;;
+            *) exit 1 ;;
+        esac ;;
+    run)"""))
+        result = self.invoke(*self.first, '--engine=xray')
+        self.assertIn('已在当前容器后台运行', result.stdout)
+        self.assertEqual(json.loads((self.install / 'agent.json').read_text())['engine'], 'xray')
+        self.assertTrue((self.install / '.container-service').is_file())
+        self.invoke('uninstall')
+        self.assertEqual(self.calls.read_text().splitlines(), ['register', 'start', 'stop'])
+        self.assertTrue((self.install / 'state/identity.json').is_file())
+
+    def test_unconfirmed_namespace(self):
+        for init, current in [(None, None), ('pid:[4026531836]', 'pid:[4026531836]'),
+                              ('pid:[4026532209]', None), ('pid:[4026532209]', 'pid:[4026532210]'),
+                              ('pid:[invalid]', 'pid:[invalid]')]:
+            with self.subTest(init=init, current=current):
+                self.namespace(init, current)
+                result = self.invoke(*self.first, ok=False)
+                self.assertIn('未检测到 DSM', result.stderr)
+                self.assertFalse(self.install.exists())
+
+    def test_unsupported_binary_before_registration(self):
+        self.namespace('pid:[4026532209]', 'pid:[4026532209]')
+        result = self.invoke(*self.first, ok=False)
+        self.assertIn('pidfd', result.stderr)
+        self.assertNotIn('register', self.calls.read_text())
 
 
 class ProcdServices(ProbeServiceFixture):
