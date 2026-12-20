@@ -19,7 +19,7 @@ func localFilesystem(kind, point string) bool {
 	switch kind {
 	case "ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "jfs", "reiserfs", "nilfs2", "bcachefs", "vfat", "exfat", "ntfs3":
 		return true
-	case "overlay":
+	case "overlay", "overlayfs", "simfs":
 		return point == "/" // Container root, never count nested overlay views.
 	case "zfs":
 		// Include quota-limited container roots. Other datasets can share pool
@@ -56,7 +56,9 @@ func mountPath(s string) (string, error) {
 	return p, nil
 }
 
-func parseFilesystemMounts(data string) ([]filesystemMount, error) {
+// /proc/mounts is a namespace-local fallback for restricted procfs setups.
+// It lacks major:minor identifiers, so use the source for bind aliases.
+func parseFilesystemMounts(data string, mountInfo bool) ([]filesystemMount, error) {
 	if len(data) > 262144 {
 		return nil, fmt.Errorf("mount table too large")
 	}
@@ -67,25 +69,32 @@ func parseFilesystemMounts(data string) ([]filesystemMount, error) {
 	}
 	for _, line := range lines {
 		f := strings.Fields(line)
-		sep := -1
-		for i := 6; i < len(f); i++ {
-			if f[i] == "-" {
-				sep = i
-				break
+		var m filesystemMount
+		if mountInfo {
+			sep := 6
+			for sep < len(f) && f[sep] != "-" {
+				sep++
 			}
-		}
-		if sep < 6 || len(f) < sep+4 {
-			return nil, fmt.Errorf("invalid mountinfo")
+			if len(f) < sep+4 {
+				return nil, fmt.Errorf("invalid mountinfo")
+			}
+			m = filesystemMount{f[4], f[sep+1], f[2], f[sep+2]}
+		} else {
+			if len(f) != 6 {
+				return nil, fmt.Errorf("invalid mounts")
+			}
+			m = filesystemMount{f[1], f[2], f[0], f[0]}
 		}
 		// Filter types before decoding paths or probing anything.
-		if !localFilesystem(f[sep+1], f[4]) {
+		if !localFilesystem(m.kind, m.point) {
 			continue
 		}
-		point, err := mountPath(f[4])
+		point, err := mountPath(m.point)
 		if err != nil {
 			return nil, err
 		}
-		mounts = append(mounts, filesystemMount{point, f[sep+1], f[2], f[sep+2]})
+		m.point = point
+		mounts = append(mounts, m)
 		if len(mounts) > 128 {
 			return nil, fmt.Errorf("too many local mount candidates")
 		}

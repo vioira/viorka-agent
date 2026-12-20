@@ -29,9 +29,13 @@ Windows 网卡在协议中使用 `if` 加接口索引，例如 `if12`，回环�
 | 分组 | 采集内容 | 调度周期与超时 | 说明 |
 | --- | --- | --- | --- |
 | `fast` | CPU 占用率（`/proc/stat`）、内存/Swap（`/proc/meminfo`）、TCP/UDP `inuse`（`/proc/net/sockstat{,6}`）、网卡速率与计数（`/proc/net/dev`）、月/日流量视图；未协商慢速时长时附带 `/proc/uptime` | 普通模式按 `C`（1–60s，默认 30s）；实时模式按 `W`（1–5s，默认 2s）；单次超时 5s | 冷启动首次拿到有效网卡基线后 1 秒加采一次 fast，以尽快计算初始速率；速率差值窗口上限 600s |
-| `full` | 系统负载（`/proc/loadavg`）、当前命名空间进程数（`/proc` 枚举上限 65536）、去重本地文件系统容量、底层整盘磁盘 I/O 汇总、OS Release；启用探测时附带最新 `tcp_probes` 快照 | 始终按 `R`（30–180s，默认 60s）；单次超时 5s | 仅统计本地白名单文件系统（`ext2/3/4`、`xfs`、`btrfs`、`f2fs`、`jfs`、`reiserfs`、`nilfs2`、`bcachefs`、`vfat`、`exfat`、`ntfs3`，以及挂载在 `/` 的 `overlay`/`zfs`），最多 32 个去重文件系统，使用 `O_DIRECTORY\|O_NOFOLLOW` + `fstatfs`；磁盘 I/O 排除 `loop*`/`ram*`/`zram*`/`sr*`、分区及有 `slaves` 的堆叠设备（最多 64 设备），汇总字节速率、IOPS、IOPS 加权 await 与最高 util |
+| `full` | 系统负载（`/proc/loadavg`）、当前命名空间进程数（`/proc` 枚举上限 65536）、去重本地文件系统容量、底层整盘磁盘 I/O 汇总、OS Release；启用探测时附带最新 `tcp_probes` 快照 | 始终按 `R`（30–180s，默认 60s）；单次超时 5s | 仅统计本地白名单文件系统（`ext2/3/4`、`xfs`、`btrfs`、`f2fs`、`jfs`、`reiserfs`、`nilfs2`、`bcachefs`、`vfat`、`exfat`、`ntfs3`，以及挂载在 `/` 的 `overlay`、`overlayfs`、`simfs`、`zfs`），最多 32 个去重文件系统，使用 `O_PATH\|O_DIRECTORY\|O_NOFOLLOW`、`fstat` 和 `fstatfs`；磁盘 I/O 排除 `loop*`/`ram*`/`zram*`/`sr*`、分区及有 `slaves` 的堆叠设备（最多 64 设备），汇总字节速率、IOPS、IOPS 加权 await 与最高 util |
 | `public_ip` | 固定来源公网 IPv4/IPv6；协商 `node.uptime.slow.v1` 后附带主机运行时长 | 每 600s 刷新一次，缓存复用保持原 `sampled_at` 与序号；单次总超时 22s（worker 24s） | 直连出站、不走代理、不跟重定向、校验公网地址；IPv4 顺序为 `visa.cn/cdn-cgi/trace` → `qualcomm.cn/cdn-cgi/trace` → `api.ipify.org`，IPv6 顺序为 `api6.ipify.org` → `ipv6.icanhazip.com` → `cloudflare.com/cdn-cgi/trace` |
 | `tcp_probe` | 最多 30 个目标，Panel 默认下发 TCP 建连（`主机:端口`，未指定端口时使用 443），可选 ICMP Echo（`icmp:主机`） | 独立 worker 固定每 20s 一轮，统计窗口固定 120s（每目标最多 6 个样本）。单目标超时由本地配置设为 100–1000ms，默认 1000ms | `node.telemetry.ready` 确认 `tcp_probe: true` 后才探测。ICMP 另需协商 `node.icmp_probe.v1`，优先使用非特权 ping socket，系统禁止时尝试原始套接字。DNS 解析后仅过滤 `0.0.0.0`、`::` 等未指定地址与多播地址，按顺序直连首个可用单播地址（含回环、内网、CGNAT 等受限地址）；RTT 不含 DNS；上报中位数 `ping`（全败为 `-1`）与整数商 `loss`；不发 TLS/HTTP 业务载荷 |
+
+Linux 容量采集优先读 `/proc/self/mountinfo`，读取或解析失败时改读 `/proc/mounts`。两者均限制为 256 KiB、4096 行、128 个本地候选挂载。先采集根目录，再按挂载表设备号、目录实际设备号和文件系统 ID 去重。容器内的 `/` 若实际指向外层数据卷，不再访问该卷在外层的路径。匿名 overlay 根与块设备的总量、已用量和可用量都相同时，仅合并一次。
+
+已用字节按总块数减空闲块数计算，可用字节按非特权用户可用块数计算。某个目录无法读取时会尝试同设备的其他挂载点。若独立设备仍然采集失败或没有有效容量，`full` 返回 `disk_unavailable`，省略三个容量字段，磁盘 I/O 单独采集。
 
 普通模式默认同时探测 8 个目标，纯探针和显式指定 `engine` 的低资源模式默认 2 个。管理员可在 Panel 的「系统设置 → 通用 → 探测并发上限」分别设置 1 至 30。并发数最多为当前目标数。每个工作协程完成一项后立即领取下一项，最终按配置顺序上报。轮次达到 12 秒上限时只发布已完成的结果，下一轮从未完成的位置继续。
 
