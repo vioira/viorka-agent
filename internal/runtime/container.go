@@ -14,6 +14,7 @@ const containerAgentUnit = unitMarker + "container agent\n"
 const containerMarker = ".container-service"
 
 var ErrContainerStopped = errors.New("container service stopped")
+var ErrContainerAgentStart = errors.New("container Agent start failed")
 
 // ContainerAgentService is a local installer/operator entry point. Engine control
 // goes through Managed.Execute and its ownership, revision and health checks.
@@ -29,11 +30,18 @@ func ContainerAgentService(ctx context.Context, op string) error {
 	if err := checkContainerDirectory(containerAgentDir); err != nil {
 		return err
 	}
+	if err := checkContainerAgentUnit(); err != nil {
+		return err
+	}
+	return containerControl(ctx, containerAgentDir, "agent", op)
+}
+
+func checkContainerAgentUnit() error {
 	data, err := readManagedUnit(filepath.Join(containerAgentDir, containerMarker))
 	if err != nil || string(data) != containerAgentUnit {
 		return errors.New("container Agent service template mismatch")
 	}
-	return containerControl(ctx, containerAgentDir, "agent", op)
+	return nil
 }
 
 func ContainerSupported() bool {
@@ -89,9 +97,8 @@ func (m *Managed) containerCtl(ctx context.Context, name, op string) error {
 // manifest. The same launch arguments generate the native init templates.
 func containerCommand(ctx context.Context, name string) (string, []string, error) {
 	if name == "agent" {
-		unit, err := readManagedUnit(filepath.Join(containerAgentDir, containerMarker))
-		if err != nil || string(unit) != containerAgentUnit {
-			return "", nil, errors.New("container Agent service template mismatch")
+		if err := checkContainerAgentUnit(); err != nil {
+			return "", nil, err
 		}
 		return filepath.Join(containerAgentDir, "viorka-agent"), []string{"run", "--config", filepath.Join(containerAgentDir, "agent.json")}, nil
 	}

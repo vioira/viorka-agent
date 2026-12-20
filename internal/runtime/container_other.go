@@ -13,6 +13,10 @@ func containerControl(context.Context, string, string, string) error {
 	return errors.New("container services require Linux")
 }
 
+func ClaimContainerAgent() error {
+	return errors.New("container services require Linux")
+}
+
 func LaunchContainerService(context.Context, string) error {
 	return errors.New("container services require Linux")
 }

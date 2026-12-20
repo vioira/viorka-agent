@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -143,7 +144,11 @@ func containerControl(ctx context.Context, dir, name, op string) error {
 	if op == "stop" {
 		return nil
 	}
-	return startContainerProcess(ctx, dir, name, f)
+	err = startContainerProcess(ctx, dir, name, f)
+	if err != nil && name == "agent" {
+		return fmt.Errorf("%w: %w", ErrContainerAgentStart, err)
+	}
+	return err
 }
 
 func stopContainerProcess(ctx context.Context, f *os.File, pid int) error {
@@ -183,13 +188,46 @@ func stopContainerProcess(ctx context.Context, f *os.File, pid int) error {
 	return ctx.Err()
 }
 
+// Start the Agent as "run" directly. A second exec from a multithreaded
+// Go process can fail before the Agent has opened its log in some containers.
+func startContainerAgent(cmd *exec.Cmd) error {
+	started := make(chan error, 1)
+	go func() {
+		// NoNewPrivs is inherited across fork/exec and cannot be undone.
+		// Retire this thread with its goroutine instead of returning it to Go.
+		runtime.LockOSThread()
+		if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+			started <- fmt.Errorf("set no_new_privs: %w", err)
+			return
+		}
+		started <- cmd.Start()
+	}()
+	return <-started
+}
+
 func startContainerProcess(ctx context.Context, dir, name string, f *os.File) error {
-	cmd := exec.Command("/proc/self/exe", "container-exec", name)
+	env := []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "HOME=/root"}
+	var cmd *exec.Cmd
+	start := (*exec.Cmd).Start
+	if name == "agent" {
+		path, args, err := containerCommand(ctx, name)
+		if err != nil {
+			return err
+		}
+		if err := checkContainerExecutable(path); err != nil {
+			return err
+		}
+		cmd = exec.Command(path, args...)
+		start = startContainerAgent
+		env = append(env, "VIORKA_CONTAINER_SERVICE=1")
+	} else {
+		cmd = exec.Command("/proc/self/exe", "container-exec", name)
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.Dir = dir
-	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "HOME=/root"}
+	cmd.Env = env
 	cmd.ExtraFiles = []*os.File{f}
-	if err := cmd.Start(); err != nil {
+	if err := start(cmd); err != nil {
 		return err
 	}
 	done := make(chan error, 1)
@@ -219,17 +257,27 @@ func startContainerProcess(ctx context.Context, dir, name string, f *os.File) er
 	}
 }
 
-// LaunchContainerService runs only in a new session with the expected lease on
-// descriptor 3. The process becomes the engine itself, with no permanent helper.
-func LaunchContainerService(ctx context.Context, name string) error {
-	dir := containerAgentDir
-	switch name {
-	case "agent":
-	case "realm", "sing-box", "xray":
-		dir = filepath.Join(managedRoot, name)
-	default:
-		return errors.New("unsupported container service")
+// ClaimContainerAgent checks the direct child's image, session, inherited
+// security setting and lease before it can read state or contact the Panel.
+func ClaimContainerAgent() error {
+	if err := containerImage(containerAgentDir, "agent", os.Getpid()); err != nil {
+		return err
 	}
+	nnp, err := unix.PrctlRetInt(unix.PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0)
+	if err != nil {
+		return fmt.Errorf("read no_new_privs: %w", err)
+	}
+	if nnp != 1 {
+		return errors.New("container Agent requires no_new_privs")
+	}
+	if err := claimContainerLease(containerAgentDir); err != nil {
+		return err
+	}
+	unix.CloseOnExec(3)
+	return checkContainerAgentUnit()
+}
+
+func claimContainerLease(dir string) error {
 	sid, err := unix.Getsid(0)
 	if err != nil || sid != os.Getpid() || !ContainerSupported() {
 		return errors.New("container service requires a detached session")
@@ -257,6 +305,19 @@ func LaunchContainerService(ctx context.Context, name string) error {
 		return err
 	}
 	unix.Umask(0077)
+	return nil
+}
+
+// LaunchContainerService is the helper for external engines only.
+func LaunchContainerService(ctx context.Context, name string) error {
+	switch name {
+	case "realm", "sing-box", "xray":
+	default:
+		return errors.New("unsupported container service")
+	}
+	if err := claimContainerLease(filepath.Join(managedRoot, name)); err != nil {
+		return err
+	}
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
 		return err
 	}
@@ -264,13 +325,17 @@ func LaunchContainerService(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
+	if err := checkContainerExecutable(path); err != nil {
+		return err
+	}
+	env := []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "HOME=/"}
+	return unix.Exec(path, append([]string{path}, args...), env)
+}
+
+func checkContainerExecutable(path string) error {
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() || !recoveryOwned(info) || info.Mode().Perm()&0022 != 0 || info.Mode().Perm()&0100 == 0 {
 		return errors.New("unsafe container executable")
 	}
-	env := []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "HOME=/"}
-	if name == "agent" {
-		env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "HOME=/root", "VIORKA_CONTAINER_LOG=1"}
-	}
-	return unix.Exec(path, append([]string{path}, args...), env)
+	return nil
 }

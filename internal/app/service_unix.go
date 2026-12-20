@@ -37,6 +37,8 @@ func supervise(ctx context.Context, errOut io.Writer) error {
 	return updater.Supervise(ctx)
 }
 
+const containerLog = privateLog("/root/.viorka-agent/container.log")
+
 func runCommand(ctx context.Context, args []string, out, errOut io.Writer) int {
 	if args[0] == "run" && waitForProcdClock != nil && !updater.Managed() {
 		waitForProcdClock(ctx, errOut)
@@ -49,9 +51,19 @@ func runCommand(ctx context.Context, args []string, out, errOut io.Writer) int {
 		defer w.Close()
 		errOut = w
 	}
-	if runtime.GOOS == "linux" && args[0] == "run" && os.Getenv("VIORKA_CONTAINER_LOG") == "1" {
-		syscall.CloseOnExec(3) // Keep the service lease out of subsequent child execs.
-		errOut = privateLog("/root/.viorka-agent/container.log")
+	if runtime.GOOS == "linux" && args[0] == "run" {
+		switch {
+		case os.Getenv("VIORKA_CONTAINER_SERVICE") == "1":
+			if err := managed.ClaimContainerAgent(); err != nil {
+				fmt.Fprintln(errOut, err)
+				return 1
+			}
+			errOut = containerLog
+		case os.Getenv("VIORKA_CONTAINER_LOG") == "1":
+			// Legacy launchers have already acquired the service lease.
+			syscall.CloseOnExec(3)
+			errOut = containerLog
+		}
 	}
 
 	if (runtime.GOOS == "darwin" || runtime.GOOS == "freebsd") && args[0] == "run" && os.Getenv("VIORKA_PROBE_SERVICE") == "1" {
@@ -86,6 +98,13 @@ func platformCommand(args []string, out, errOut io.Writer) int {
 			err = managed.LaunchContainerService(ctx, args[1])
 		} else {
 			err = managed.ContainerAgentService(ctx, args[1])
+			// The child may die before it can write its first log entry.
+			// Only log the controller's error after service ownership checks.
+			if errors.Is(err, managed.ErrContainerAgentStart) {
+				if _, logErr := fmt.Fprintf(containerLog, "%s %v\n", time.Now().UTC().Format(time.RFC3339), err); logErr != nil {
+					fmt.Fprintln(errOut, "cannot write container.log:", logErr)
+				}
+			}
 		}
 		if errors.Is(err, managed.ErrContainerStopped) {
 			fmt.Fprintln(out, "stopped")

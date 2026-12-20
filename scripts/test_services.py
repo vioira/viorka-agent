@@ -455,6 +455,19 @@ class ContainerServices(ProbeServiceFixture):
         for process in ('1', 'self'):
             (self.root / 'proc' / process / 'ns').mkdir()
 
+        payload = self.root / 'payload'
+        payload.write_text(payload.read_text().replace('    run)', """    container-service)
+        case "$2" in
+            --supported) [ "$FAIL" != unsupported ] && echo container.service.v1 ;;
+            start|restart)
+                if [ "$FAIL" = crash ]; then echo "signal: segmentation fault" >&2; exit 1; fi
+                if [ "$FAIL" = logged ]; then echo "start failed" > container.log; exit 1; fi
+                echo "$2" >> "$ROOT/calls" ;;
+            stop) echo stop >> "$ROOT/calls" ;;
+            *) exit 1 ;;
+        esac ;;
+    run)"""))
+
     def namespace(self, init, current):
         for process, target in [('1', init), ('self', current)]:
             link = self.root / 'proc' / process / 'ns/pid'
@@ -464,14 +477,6 @@ class ContainerServices(ProbeServiceFixture):
 
     def test_private_pid_namespace(self):
         self.namespace('pid:[4026532209]', 'pid:[4026532209]')
-        payload = self.root / 'payload'
-        payload.write_text(payload.read_text().replace('    run)', """    container-service)
-        case "$2" in
-            --supported) echo container.service.v1 ;;
-            start|stop) echo "$2" >> "$ROOT/calls" ;;
-            *) exit 1 ;;
-        esac ;;
-    run)"""))
         result = self.invoke(*self.first, '--engine=xray')
         self.assertIn('已在当前容器后台运行', result.stdout)
         self.assertEqual(json.loads((self.install / 'agent.json').read_text())['engine'], 'xray')
@@ -479,6 +484,17 @@ class ContainerServices(ProbeServiceFixture):
         self.invoke('uninstall')
         self.assertEqual(self.calls.read_text().splitlines(), ['register', 'start', 'stop'])
         self.assertTrue((self.install / 'state/identity.json').is_file())
+
+    def test_start_failure_preserves_registration_and_checks_log(self):
+        self.namespace('pid:[4026532209]', 'pid:[4026532209]')
+        result = self.invoke(*self.first, failure='crash', ok=False)
+        self.assertIn('signal: segmentation fault', result.stderr)
+        self.assertIn('尚无可用日志', result.stderr)
+        self.assertNotIn('请查看', result.stderr)
+        self.assertTrue((self.install / 'state/identity.json').is_file())
+        result = self.invoke('install', '--version=v0.1.0', failure='logged', ok=False)
+        self.assertIn(str(self.install / 'container.log'), result.stderr)
+        self.assertEqual(self.calls.read_text().splitlines(), ['register'])
 
     def test_unconfirmed_namespace(self):
         for init, current in [(None, None), ('pid:[4026531836]', 'pid:[4026531836]'),
@@ -492,7 +508,7 @@ class ContainerServices(ProbeServiceFixture):
 
     def test_unsupported_binary_before_registration(self):
         self.namespace('pid:[4026532209]', 'pid:[4026532209]')
-        result = self.invoke(*self.first, ok=False)
+        result = self.invoke(*self.first, failure='unsupported', ok=False)
         self.assertIn('pidfd', result.stderr)
         self.assertNotIn('register', self.calls.read_text())
 

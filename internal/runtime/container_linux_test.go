@@ -16,14 +16,17 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/vioira/viorka-agent/internal/version"
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
-// The production launcher re-execs its own image to claim the kernel lock.
+// External engines use the detached launcher to claim the kernel lock.
 func TestMain(m *testing.M) {
 	if len(os.Args) == 3 && os.Args[1] == "container-exec" {
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
@@ -34,6 +37,28 @@ func TestMain(m *testing.M) {
 		}
 	}
 	os.Exit(m.Run())
+}
+
+func TestContainerAgentNoNewPrivileges(t *testing.T) {
+	if os.Getenv("VIORKA_TEST_DIRECT_CHILD") == "1" {
+		value, err := unix.PrctlRetInt(unix.PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0)
+		if err != nil || value != 1 {
+			t.Fatalf("child no_new_privs = %d, %v", value, err)
+		}
+		return
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestContainerAgentNoNewPrivileges$")
+	cmd.Env = []string{"VIORKA_TEST_DIRECT_CHILD=1"}
+	var output bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &output, &output
+	if err := startContainerAgent(cmd); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("direct child: %v: %s", err, output.String())
+	}
 }
 
 // Install using a loopback TLS registration fixture and locally staged release
@@ -82,6 +107,9 @@ esac
 	run(strings.Repeat("a", 64)+"\n", "/bin/sh", installer, "install", "--url="+panel.URL, "--ca-file="+ca, installVersion, "--token-stdin")
 	bin := filepath.Join(containerAgentDir, "viorka-agent")
 	run("", bin, "container-service", "status")
+	assertContainerAgent(t)
+	run("", bin, "container-service", "restart")
+	assertContainerAgent(t)
 	lock := filepath.Join(containerAgentDir, ".install-lock")
 	if err := os.Mkdir(lock, 0700); err != nil {
 		t.Fatal(err)
@@ -99,6 +127,7 @@ esac
 	if !errors.As(status, &exit) || exit.ExitCode() != 3 {
 		t.Fatalf("expected stopped, got %v", status)
 	}
+	checkContainerStartFailure(t, bin)
 	run("", bin, "container-service", "start")
 	run("", "/bin/sh", installer, "install", installVersion)
 	identity := filepath.Join(containerAgentDir, "state", "identity.json")
@@ -115,6 +144,69 @@ esac
 		if _, err := os.Lstat(bin); !os.IsNotExist(err) {
 			t.Fatal("agent program still installed")
 		}
+	}
+}
+
+func assertContainerAgent(t *testing.T) {
+	t.Helper()
+	lease, err := containerLease(containerAgentDir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Close()
+	pid, err := containerPID(lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := containerImage(containerAgentDir, "agent", pid); err != nil {
+		t.Fatal(err)
+	}
+	if sid, err := unix.Getsid(pid); err != nil || sid != pid {
+		t.Fatalf("Agent not in a detached session: sid %d, pid %d: %v", sid, pid, err)
+	}
+	proc := fmt.Sprintf("/proc/%d/", pid)
+	status, err := os.ReadFile(proc + "status")
+	if err != nil || !bytes.Contains(status, []byte("NoNewPrivs:\t1\n")) || !bytes.Contains(status, []byte("Umask:\t0077\n")) {
+		t.Fatalf("missing Agent process restrictions: %v", err)
+	}
+	info, err := os.ReadFile(proc + "fdinfo/3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, flags, ok := strings.Cut(string(info), "flags:")
+	var mode uint
+	if _, err := fmt.Sscanf(flags, "%o", &mode); err != nil || !ok || mode&syscall.O_CLOEXEC == 0 {
+		t.Fatalf("Agent lease can leak to child processes: %s", info)
+	}
+}
+
+// Simulate a child that exits before logging in the disposable container.
+// The controller must log the exit status without relaying arbitrary stderr.
+func checkContainerStartFailure(t *testing.T, bin string) {
+	t.Helper()
+	controller := bin + ".controller"
+	if err := os.Rename(bin, controller); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := os.Rename(controller, bin); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	log := filepath.Join(containerAgentDir, "container.log")
+	if err := os.Remove(log); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\necho private-output >&2\nexit 42\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.CommandContext(t.Context(), controller, "container-service", "start").CombinedOutput()
+	if err == nil || !bytes.Contains(out, []byte("exit status 42")) {
+		t.Fatalf("unexpected startup result: %s, %v", out, err)
+	}
+	data, err := os.ReadFile(log)
+	if err != nil || !bytes.Contains(data, []byte("exit status 42")) || bytes.Contains(append(data, out...), []byte("private-output")) {
+		t.Fatalf("missing or unsafe startup diagnostic: %v", err)
 	}
 }
 

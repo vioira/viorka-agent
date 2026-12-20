@@ -751,6 +751,12 @@ update-supervisor') procd_template=supervised ;;
     container_service() {
         VIORKA_INSTALLER_CONTROL=1 timeout 35 ./viorka-agent container-service "$1"
     }
+    container_start_failed() {
+        if [ -f /root/.viorka-agent/container.log ] && [ ! -L /root/.viorka-agent/container.log ] && [ -s /root/.viorka-agent/container.log ]; then
+            fail "容器 Agent ${1}失败，身份已保留。请查看 /root/.viorka-agent/container.log。"
+        fi
+        fail "容器 Agent ${1}失败，尚无可用日志。身份已保留，请检查上方错误，勿重复注册。"
+    }
     restart_service() {
         if [ "$service_manager" = systemd ]; then
             timeout 45 systemctl restart viorka-agent.service &&
@@ -1255,10 +1261,10 @@ update-supervisor') procd_template=supervised ;;
         fi
         if [ "$service_manager" = container ]; then
             if [ "${existing_service:-0}" -eq 1 ]; then
-                restart_service || fail '容器 Agent 重启失败，请查看 container.log。'
+                restart_service || container_start_failed 重启
             else
                 (set -C; render_service > "$service_file") || fail '创建容器服务标记失败。'
-                container_service start || fail '容器 Agent 启动失败，请查看 container.log。'
+                container_service start || container_start_failed 启动
             fi
             service_result="已在当前容器后台运行"
             end_step
@@ -1641,7 +1647,7 @@ update-supervisor') procd_template=supervised ;;
             if [ "$service_manager" = systemd ]; then
                 printf '排查：journalctl -u viorka-agent -n 100 --no-pager\n' >&2
             elif [ "$service_manager" = container ]; then
-                printf '排查：tail -n 100 /root/.viorka-agent/container.log\n' >&2
+                printf '排查：/root/.viorka-agent/viorka-agent container-service status\n' >&2
             elif [ "$service_manager" = procd ]; then
                 printf "排查：/etc/init.d/viorka-agent status 和 logread | grep 'viorka-agent'\n" >&2
             elif [ "$service_manager" = dsm ]; then

@@ -204,6 +204,10 @@ ARM64 和 AMD64 的旧版直启服务（包括 v0.5.1 和 v0.6.0）可直接迁�
 
 无标记容器需要同时更新安装脚本和 Agent。仅更新脚本时，旧版 Agent 可能无法通过 `container-service --supported` 检查。
 
+容器服务直接启动 `viorka-agent run`，由子进程核对服务标记、进程身份、独立会话、`NoNewPrivs` 和进程锁。Agent 在写入第一条日志前退出时，启动命令会尝试将退出状态写入 `/root/.viorka-agent/container.log`。若没有日志，请保留终端上的启动错误。
+
+若安装已经显示 `identity registered and saved`，无需再次提交令牌。先用下面的状态命令确认后台服务已停止。若另有手动启动的前台或临时进程，请先停止该进程。用新版 `sh install.sh install` 原地更新，安装器会复用现有配置和身份。
+
 Agent、sing-box、Xray 和 Realm 各自脱离安装终端。Agent 管理命令和日志如下：
 
 ```sh
