@@ -82,17 +82,13 @@ func (t *TelemetryFull) SampleWithResources(ctx context.Context, at time.Time, r
 	if resources {
 		f.Resources = sampleResources(ctx, t.source, data)
 	}
-	if err == nil {
-		var total, used, available uint64
-		total, used, available, err = collectTelemetryCapacity(ctx, data, t.stat)
-		if err == nil {
-			f.DiskTotal = &total
-			f.DiskUsed = &used
-			f.DiskAvailable = &available
-		}
-	}
+	total, used, available, err := t.collectCapacity(ctx, data, err)
 	if err != nil {
 		f.Errors = append(f.Errors, "disk_unavailable")
+	} else {
+		f.DiskTotal = &total
+		f.DiskUsed = &used
+		f.DiskAvailable = &available
 	}
 	boot, bootErr := t.source.read(ctx, "sys/kernel/random/boot_id")
 	if bootErr == nil {
