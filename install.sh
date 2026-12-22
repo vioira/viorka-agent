@@ -749,7 +749,21 @@ update-supervisor') procd_template=supervised ;;
         fi
     }
     container_service() {
-        VIORKA_INSTALLER_CONTROL=1 timeout 35 ./viorka-agent container-service "$1"
+        VIORKA_INSTALLER_CONTROL=1 timeout 35 "${2:-./viorka-agent}" container-service "$1"
+    }
+    check_container_service() {
+        # Across PRoot sessions /proc/PID/exe can point to a loader. Use the
+        # verified candidate, not the old controller that may reject it.
+        container_status=0
+        container_service status "$1" >/dev/null || container_status=$?
+        case "$container_status" in
+            0) [ "$registered" -eq 1 ] || fail 'Agent 正在运行但身份不完整，请先检查已有进程。'
+               running=1
+               printf '        已核实容器 Agent 正在运行。\n' ;;
+            3) [ "$running" -eq 0 ] || fail '检测到未由容器服务管理的 Agent，请先停止前台进程。'
+               printf '        容器 Agent 已停止。\n' ;;
+            *) fail '无法核实容器 Agent 进程归属，未替换程序。请检查上方错误。' ;;
+        esac
     }
     container_start_failed() {
         if [ -f /root/.viorka-agent/container.log ] && [ ! -L /root/.viorka-agent/container.log ] && [ -s /root/.viorka-agent/container.log ]; then
@@ -1761,6 +1775,8 @@ update-supervisor') procd_template=supervised ;;
     fi
     if [ "$running" -eq 1 ]; then
         process_status='检测到正在运行的 Agent 进程'
+    elif [ "$service_manager" = container ] && [ "$existing_service" -eq 1 ]; then
+        process_status='将在配置校验时核对容器服务锁'
     else
         process_status='未检测到正在运行的 Agent 进程'
     fi
@@ -1813,6 +1829,9 @@ update-supervisor') procd_template=supervised ;;
     fi
     check_install_config "$candidate" "$config_path" >/dev/null
     check_service_binary "$candidate"
+    if [ "$service_manager" = container ] && [ "$existing_service" -eq 1 ]; then
+        check_container_service "$candidate"
+    fi
     if [ "$candidate" != ./viorka-agent ] && [ -f viorka-agent ]; then
         # Link the running executable before switching it out. Flash filesystems
         # without hard links still get a complete backup before any service stop.
@@ -1833,7 +1852,8 @@ update-supervisor') procd_template=supervised ;;
                 active_state=$(timeout 15 systemctl show viorka-agent.service -p ActiveState --value) || fail '无法确认 Agent 已停止。'
                 case "$active_state" in inactive|failed) ;; *) fail 'Agent 服务尚未停止，未覆盖数据。' ;; esac
             elif [ "$service_manager" = container ]; then
-                container_service stop || fail '停止容器 Agent 失败。'
+                container_service stop "$candidate" || fail '停止容器 Agent 失败。'
+                recover_service=$running
             elif [ "$service_manager" = procd ]; then
                 stop_procd || fail '无法确认 procd Agent 已停止，未覆盖数据。'
             elif [ "$service_manager" = dsm ]; then
@@ -1866,6 +1886,14 @@ update-supervisor') procd_template=supervised ;;
     fi
     if [ "$candidate" != ./viorka-agent ]; then
         begin_step "写入 Agent 程序"
+        # A copy loses the running inode. After an interrupted swap, the
+        # existing .previous may itself be the only link to the running image.
+        # In either case stop before replacing the evidence used by PRoot.
+        if [ "$service_manager" = container ] && [ "$running" -eq 1 ] &&
+            { [ ! "$staging/previous" -ef viorka-agent ] || [ -f viorka-agent.previous ]; }; then
+            container_service stop "$candidate" || fail '停止容器 Agent 失败，未替换程序。'
+            recover_service=1
+        fi
         if [ -f "$staging/previous" ] && [ ! "$staging/previous" -ef viorka-agent.previous ]; then
             mv -f "$staging/previous" viorka-agent.previous
         fi
@@ -1874,7 +1902,7 @@ update-supervisor') procd_template=supervised ;;
         if [ -n "$current_display" ]; then end_step "完成（旧程序已备份）"; else end_step; fi
     fi
     recover_service=${existing_service:-0}
-    if [ "$service_manager" = dsm ]; then recover_service=$running; fi
+    if [ "$service_manager" = dsm ] || [ "$service_manager" = container ]; then recover_service=$running; fi
     if [ -n "$reenroll_node" ] && [ "${existing_service:-0}" -eq 1 ]; then
         begin_step "换钥前停止 $service_manager 服务"
         if [ "$service_manager" = systemd ]; then

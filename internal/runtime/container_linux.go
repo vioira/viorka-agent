@@ -1,13 +1,16 @@
 package runtime
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -62,7 +65,10 @@ func containerPID(f *os.File) (int, error) {
 }
 
 func containerImage(dir, name string, pid int) error {
-	proc := filepath.Join("/proc", strconv.Itoa(pid))
+	return checkContainerImage(filepath.Join("/proc", strconv.Itoa(pid)), dir, name)
+}
+
+func checkContainerImage(proc, dir, name string) error {
 	image, err := os.Readlink(filepath.Join(proc, "exe"))
 	if err != nil {
 		return err
@@ -75,7 +81,9 @@ func containerImage(dir, name string, pid int) error {
 		if name == "sing-box" && gcompatSingboxArgs(proc, image, binary, true) != nil {
 			return nil
 		}
-		return errors.New("container process executable mismatch")
+		if name != "viorka-agent" || !prootAgentImage(proc, image, binary) {
+			return errors.New("container process executable mismatch")
+		}
 	}
 	if name == "viorka-agent" {
 		args, err := os.ReadFile(filepath.Join(proc, "cmdline"))
@@ -85,6 +93,65 @@ func containerImage(dir, name string, pid int) error {
 		}
 	}
 	return nil
+}
+
+var prootLoader = regexp.MustCompile(`^/tmp/prooted-([1-9][0-9]*)-[a-zA-Z0-9]{6}$`)
+
+// Another PRoot session sees the tracer's temporary loader in /proc/PID/exe.
+// Check the tracer, detached session and first executable mapping of the
+// static Agent. The host path may have a rootfs prefix, so require the exact
+// device and inode even for deleted mappings.
+func prootAgentImage(proc, image, binary string) bool {
+	loader := prootLoader.FindStringSubmatch(strings.TrimSuffix(image, " (deleted)"))
+	if loader == nil {
+		return false
+	}
+	status, err := os.ReadFile(filepath.Join(proc, "status"))
+	if err != nil || !bytes.Contains(status, []byte("\nTracerPid:\t"+loader[1]+"\n")) ||
+		!bytes.Contains(status, []byte("\nNSsid:\t"+filepath.Base(proc)+"\n")) ||
+		!bytes.Contains(status, []byte("\nNoNewPrivs:\t1\n")) {
+		return false
+	}
+	tracer, err := os.ReadFile(filepath.Join(filepath.Dir(proc), loader[1], "comm"))
+	if err != nil || string(tracer) != "proot\n" {
+		return false
+	}
+	maps, err := os.Open(filepath.Join(proc, "maps"))
+	if err != nil {
+		return false
+	}
+	defer maps.Close()
+	scanner := bufio.NewScanner(io.LimitReader(maps, 2<<20))
+	for scanner.Scan() {
+		line, deleted := strings.CutSuffix(scanner.Text(), " (deleted)")
+		fields := strings.Fields(line)
+		if len(fields) < 5 || len(fields[1]) != 4 {
+			return false
+		}
+		if fields[1][2] != 'x' {
+			continue
+		}
+		if fields[1] != "r-xp" || fields[2] != "00000000" || len(fields) < 6 ||
+			!filepath.IsAbs(fields[5]) || !strings.HasSuffix(line, binary) {
+			return false
+		}
+		// An installer swap unlinks the original directory entry. A hard
+		// link retains its inode, including after rollback to the main path.
+		return containerMappingMatches(binary, fields[3], fields[4]) ||
+			deleted && containerMappingMatches(binary+".previous", fields[3], fields[4])
+	}
+	return false
+}
+
+func containerMappingMatches(path, device, inode string) bool {
+	info, err := containerExecutableInfo(path)
+	if err != nil {
+		return false
+	}
+	stat := info.Sys().(*syscall.Stat_t)
+	dev := uint64(stat.Dev)
+	return device == fmt.Sprintf("%02x:%02x", unix.Major(dev), unix.Minor(dev)) &&
+		inode == strconv.FormatUint(uint64(stat.Ino), 10)
 }
 
 func containerControl(ctx context.Context, dir, name, op string) error {
@@ -214,7 +281,7 @@ func startContainerProcess(ctx context.Context, dir, name string, f *os.File) er
 		if err != nil {
 			return err
 		}
-		if err := checkContainerExecutable(path); err != nil {
+		if _, err := containerExecutableInfo(path); err != nil {
 			return err
 		}
 		cmd = exec.Command(path, args...)
@@ -325,17 +392,17 @@ func LaunchContainerService(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
-	if err := checkContainerExecutable(path); err != nil {
+	if _, err := containerExecutableInfo(path); err != nil {
 		return err
 	}
 	env := []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "HOME=/"}
 	return unix.Exec(path, append([]string{path}, args...), env)
 }
 
-func checkContainerExecutable(path string) error {
+func containerExecutableInfo(path string) (os.FileInfo, error) {
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() || !recoveryOwned(info) || info.Mode().Perm()&0022 != 0 || info.Mode().Perm()&0100 == 0 {
-		return errors.New("unsafe container executable")
+		return nil, errors.New("unsafe container executable")
 	}
-	return nil
+	return info, nil
 }

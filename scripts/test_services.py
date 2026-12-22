@@ -459,11 +459,19 @@ class ContainerServices(ProbeServiceFixture):
         payload.write_text(payload.read_text().replace('    run)', """    container-service)
         case "$2" in
             --supported) [ "$FAIL" != unsupported ] && echo container.service.v1 ;;
+            status)
+                if [ "$FAIL" = mismatch ]; then echo "container process executable mismatch" >&2; exit 1; fi
+                [ -f "$ROOT/running" ] || exit 3 ;;
             start|restart)
                 if [ "$FAIL" = crash ]; then echo "signal: segmentation fault" >&2; exit 1; fi
                 if [ "$FAIL" = logged ]; then echo "start failed" > container.log; exit 1; fi
+                if [ "$FAIL" = upgrade ] && [ ! -f "$ROOT/failed" ]; then touch "$ROOT/failed"; exit 1; fi
+                touch "$ROOT/running"
                 echo "$2" >> "$ROOT/calls" ;;
-            stop) echo stop >> "$ROOT/calls" ;;
+            stop)
+                [ "$FAIL" != stop ] || exit 1
+                rm -f "$ROOT/running"
+                echo stop >> "$ROOT/calls" ;;
             *) exit 1 ;;
         esac ;;
     run)"""))
@@ -495,6 +503,89 @@ class ContainerServices(ProbeServiceFixture):
         result = self.invoke('install', '--version=v0.1.0', failure='logged', ok=False)
         self.assertIn(str(self.install / 'container.log'), result.stderr)
         self.assertEqual(self.calls.read_text().splitlines(), ['register'])
+
+    def prepare_upgrade(self):
+        self.namespace('pid:[4026532209]', 'pid:[4026532209]')
+        self.invoke(*self.first)
+        agent = self.install / 'viorka-agent'
+        # Simulate a legacy controller that sees only PRoot's loader.
+        agent.write_text(agent.read_text().replace('status)', 'status) exit 1'))
+        payload = self.root / 'payload'
+        payload.write_text(payload.read_text().replace('0.1.0', '0.1.1'))
+        return agent
+
+    def test_upgrade_uses_verified_controller_and_preserves_identity(self):
+        agent = self.prepare_upgrade()
+        old = agent.read_bytes()
+        identity = (self.install / 'state/identity.json').read_bytes()
+        result = self.invoke('install', '--version=v0.1.1')
+        self.assertNotIn('未检测到正在运行', result.stdout)
+        self.assertIn('已核实容器 Agent 正在运行', result.stdout)
+        self.assertEqual(agent.read_bytes(), (self.root / 'payload').read_bytes())
+        self.assertEqual((self.install / 'viorka-agent.previous').read_bytes(), old)
+        self.assertEqual((self.install / 'state/identity.json').read_bytes(), identity)
+        self.assertEqual(self.calls.read_text().splitlines(), ['register', 'start', 'restart'])
+
+    def test_mismatch_rejected_before_swap_or_restart(self):
+        agent = self.prepare_upgrade()
+        original = agent.stat().st_ino
+        result = self.invoke('install', '--version=v0.1.1', failure='mismatch', ok=False)
+        self.assertIn('container process executable mismatch', result.stderr)
+        self.assertIn('未替换程序', result.stderr)
+        self.assertNotIn('回滚', result.stderr)
+        self.assertEqual(agent.stat().st_ino, original)
+        self.assertFalse((self.install / 'viorka-agent.previous').exists())
+        self.assertEqual(self.calls.read_text().splitlines(), ['register', 'start'])
+
+    def test_unmanaged_agent_rejected_before_swap(self):
+        agent = self.prepare_upgrade()
+        (self.root / 'running').unlink()
+        proc = self.root / 'proc/123'
+        proc.mkdir()
+        (proc / 'exe').symlink_to(agent)
+        result = self.invoke('install', '--version=v0.1.1', ok=False)
+        self.assertIn('未由容器服务管理', result.stderr)
+        self.assertFalse((self.install / 'viorka-agent.previous').exists())
+        self.assertEqual(self.calls.read_text().splitlines(), ['register', 'start'])
+
+    def test_failed_upgrade_keeps_stopped_service_stopped(self):
+        agent = self.prepare_upgrade()
+        old = agent.read_bytes()
+        (self.root / 'running').unlink()
+        result = self.invoke('install', '--version=v0.1.1', failure='upgrade', ok=False)
+        self.assertIn('已恢复旧 Agent 二进制', result.stderr)
+        self.assertEqual(agent.read_bytes(), old)
+        self.assertFalse((self.root / 'running').exists())
+        self.assertEqual(self.calls.read_text().splitlines(), ['register', 'start'])
+
+    def test_copy_backup_stops_before_swap_and_restores_on_failure(self):
+        agent = self.prepare_upgrade()
+        old = agent.read_bytes()
+        link = self.root / 'bin/ln'
+        link.write_text('#!/bin/sh\nexit 1\n')
+        link.chmod(0o700)
+        result = self.invoke('install', '--version=v0.1.1', failure='stop', ok=False)
+        self.assertIn('未替换程序', result.stderr)
+        self.assertEqual(agent.read_bytes(), old)
+        self.assertTrue((self.root / 'running').exists())
+        result = self.invoke('install', '--version=v0.1.1', failure='upgrade', ok=False)
+        self.assertIn('回滚：已重新启动 Agent 服务', result.stderr)
+        self.assertEqual(agent.read_bytes(), old)
+        self.assertTrue((self.root / 'running').exists())
+        self.assertEqual(self.calls.read_text().splitlines(), ['register', 'start', 'stop', 'restart'])
+
+    def test_interrupted_swap_stops_before_replacing_previous(self):
+        agent = self.prepare_upgrade()
+        previous = self.install / 'viorka-agent.previous'
+        previous.write_bytes(b'active image')
+        previous.chmod(0o700)
+        old = agent.read_bytes()
+        self.invoke('install', '--version=v0.1.1', failure='stop', ok=False)
+        self.assertEqual(previous.read_bytes(), b'active image')
+        self.assertEqual(agent.read_bytes(), old)
+        self.invoke('install', '--version=v0.1.1')
+        self.assertEqual(previous.read_bytes(), old)
+        self.assertEqual(self.calls.read_text().splitlines(), ['register', 'start', 'stop', 'restart'])
 
     def test_unconfirmed_namespace(self):
         for init, current in [(None, None), ('pid:[4026531836]', 'pid:[4026531836]'),

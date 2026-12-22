@@ -61,6 +61,106 @@ func TestContainerAgentNoNewPrivileges(t *testing.T) {
 	}
 }
 
+func TestContainerAgentPRootImage(t *testing.T) {
+	dir := t.TempDir()
+	proc := filepath.Join(dir, "proc", "5154")
+	tracer := filepath.Join(dir, "proc", "4963")
+	for _, path := range []string{proc, tracer} {
+		if err := os.MkdirAll(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(path, data string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(data), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	binary := filepath.Join(dir, "viorka-agent")
+	write(binary, "old")
+	var stat unix.Stat_t
+	if err := unix.Stat(binary, &stat); err != nil {
+		t.Fatal(err)
+	}
+	dev := uint64(stat.Dev)
+	device := fmt.Sprintf("%02x:%02x", unix.Major(dev), unix.Minor(dev))
+	mapping := fmt.Sprintf("00400000-00943000 r-xp 00000000 %s %d /home/container/rootfs%s", device, stat.Ino, binary)
+	args := strings.Join([]string{binary, "run", "--config", filepath.Join(dir, "agent.json"), ""}, "\x00")
+	const loader = "/tmp/prooted-4963-IsrQ2S"
+	const status = "Name:\tviorka-agent\nTracerPid:\t4963\nNSsid:\t5154\nNoNewPrivs:\t1\n"
+	check := func(image, comm, flags, maps, cmdline string) error {
+		t.Helper()
+		exe := filepath.Join(proc, "exe")
+		if err := os.Remove(exe); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(image, exe); err != nil {
+			t.Fatal(err)
+		}
+		write(filepath.Join(tracer, "comm"), comm)
+		write(filepath.Join(proc, "status"), flags)
+		write(filepath.Join(proc, "maps"), maps+"\n")
+		write(filepath.Join(proc, "cmdline"), cmdline)
+		return checkContainerImage(proc, dir, "agent")
+	}
+	if err := check(loader, "proot\n", status, mapping, args); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkContainerImage(proc, dir, "realm"); err == nil {
+		t.Fatal("accepted PRoot fallback for an engine")
+	}
+	for _, tc := range []struct{ name, image, comm, status, maps, args string }{
+		{"unrelated-loader", "/tmp/loader", "proot\n", status, mapping, args},
+		{"wrong-tracer", loader, "other\n", status, mapping, args},
+		{"wrong-pid", loader, "proot\n", strings.ReplaceAll(status, "4963", "49630"), mapping, args},
+		{"not-detached", loader, "proot\n", strings.ReplaceAll(status, "5154", "5153"), mapping, args},
+		{"privileged", loader, "proot\n", strings.ReplaceAll(status, "\t1\n", "\t0\n"), mapping, args},
+		{"wrong-device", loader, "proot\n", status, strings.Replace(mapping, device, "ff:ffff", 1), args},
+		{"wrong-file", loader, "proot\n", status, mapping + ".other", args},
+		{"non-executable", loader, "proot\n", status, strings.ReplaceAll(mapping, "r-xp", "r--p"), args},
+		{"secondary-map", loader, "proot\n", status, "1000-2000 r-xp 00000000 00:01 2 /foreign\n" + mapping, args},
+		{"wrong-args", loader, "proot\n", status, mapping, args + "--other\x00"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := check(tc.image, tc.comm, tc.status, tc.maps, tc.args); err == nil {
+				t.Fatal("accepted unverified process")
+			}
+		})
+	}
+	// Reproduce the installer's hard link, atomic replacement and rollback.
+	previous := binary + ".previous"
+	if err := os.Link(binary, previous); err != nil {
+		t.Fatal(err)
+	}
+	write(binary+".new", "new")
+	if err := os.Rename(binary+".new", binary); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(loader, "proot\n", status, mapping, args); err == nil {
+		t.Fatal("accepted the previous inode without a deleted mapping")
+	}
+	deleted := mapping + " (deleted)"
+	if err := check(loader, "proot\n", status, deleted, args); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(previous, binary); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(loader, "proot\n", status, deleted, args); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(binary, binary+".other"); err != nil {
+		t.Fatal(err)
+	}
+	write(binary, "old")
+	if err := os.Symlink(binary+".other", previous); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(loader, "proot\n", status, deleted, args); err == nil {
+		t.Fatal("accepted a copy or symlink instead of the original inode")
+	}
+}
+
 // Install using a loopback TLS registration fixture and locally staged release
 // assets. The script and Agent both run as separate production processes.
 func installContainerAgent(t *testing.T, installer, asset string) func() {
