@@ -13,6 +13,34 @@ import (
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
+func TestPublicIPDiagnostics(t *testing.T) {
+	s, at := scheduleFixture(t, v1.DefaultTelemetrySettings())
+	onlyV4 := &v1.TelemetryPublicIP{Ipv4: "8.8.8.8", Errors: []string{"ipv6_unavailable"}}
+	var d telemetryLogState
+	for _, tc := range []struct {
+		name   string
+		ip     *v1.TelemetryPublicIP
+		err    error
+		failed bool
+	}{
+		{"no addresses", &v1.TelemetryPublicIP{Errors: []string{"ipv4_unavailable", "ipv6_unavailable"}}, nil, true},
+		{"IPv4", onlyV4, nil, false},
+		{"IPv6", &v1.TelemetryPublicIP{Ipv6: "2606:4700:4700::1111", Errors: []string{"ipv4_unavailable"}}, nil, false},
+		{"collection error", onlyV4, context.DeadlineExceeded, true},
+		{"dual stack", &v1.TelemetryPublicIP{Ipv4: "8.8.8.8", Ipv6: "2606:4700:4700::1111"}, nil, false},
+	} {
+		d.collection(telemetryWorkResult{kind: 2, value: tc.ip}, tc.err, at)
+		got := d.snapshot(s).report(at)
+		if got.IpError != tc.failed || got.IpAt == nil || *got.IpAt != uint64(at.Unix()) {
+			t.Errorf("%s: ip_error=%v ip_at=%v", tc.name, got.IpError, got.IpAt)
+		}
+		at = at.Add(10 * time.Minute)
+	}
+	if len(onlyV4.Errors) != 1 || onlyV4.Errors[0] != "ipv6_unavailable" {
+		t.Fatal("missing IPv6 observation was lost")
+	}
+}
+
 func TestTelemetryOperationalLogBoundAndRedaction(t *testing.T) {
 	at := time.Date(2026, 11, 3, 0, 0, 0, 0, time.UTC)
 	cadence, err := newTelemetryCadence(v1.DefaultTelemetrySettings(), at)

@@ -1248,6 +1248,59 @@ update-supervisor') procd_template=supervised ;;
         [ "$foreground" -eq 0 ] || printf ' --foreground'
         printf '\n'
     }
+    # Only a newly generated configuration tells us the engine scope without
+    # having to parse an existing agent.json in the shell. Never change a
+    # container host's kernel or turn a probe/update into a privileged setup.
+    prepare_relay_conntrack() {
+        [ "$config_path" != agent.json ] && [ "$probe_only" = 0 ] && [ "$skip_conntrack" = 0 ] || return 0
+        case "$engine_profile" in ''|realm) ;; *) return 0 ;; esac
+        case "$service_manager" in systemd|openrc) ;; *) return 0 ;; esac
+        if [ "$in_container" = 1 ] || [ -e /run/systemd/container ] ||
+            [ "$(readlink /proc/self/ns/pid 2>/dev/null)" != 'pid:[4026531836]' ]; then
+            printf '  未确认处于宿主机，跳过 nf_conntrack 配置。独享中转需要宿主机提供连接跟踪。\n' >&2
+            return 0
+        fi
+        counter=/proc/sys/net/netfilter/nf_conntrack_count
+        if [ ! -e "$counter" ]; then
+            loader=/sbin/modprobe
+            [ -x "$loader" ] || loader=/usr/sbin/modprobe
+            if [ ! -x "$loader" ]; then
+                conntrack_error='未找到可执行的 modprobe，请检查宿主机的模块加载工具。'
+            elif ! bounded 10 "$loader" -b nf_conntrack </dev/null; then
+                conntrack_error='modprobe 加载失败，请检查内核模块和加载权限。'
+            elif [ ! -e "$counter" ]; then
+                conntrack_error='加载后仍未发现 nf_conntrack_count，请检查模块禁用策略和内核支持。'
+            else
+                printf '  已加载 nf_conntrack。\n'
+                persist_conntrack=1
+                return 0
+            fi
+            printf '  无法启用 nf_conntrack，独享中转准入不可用。%s修复后请重启 Agent。\n' "$conntrack_error" >&2
+        elif grep -q '^nf_conntrack ' /proc/modules 2>/dev/null; then
+            # A previously loaded module may not survive reboot. Built-in
+            # conntrack has the same procfs interface but no module entry.
+            persist_conntrack=1
+        fi
+    }
+    persist_relay_conntrack() {
+        modules_dir=/etc/modules-load.d
+        modules_file=$modules_dir/viorka-conntrack.conf
+        if [ ! -e "$modules_dir" ] && [ ! -L "$modules_dir" ]; then
+            mkdir -m 755 "$modules_dir" || return 1
+        fi
+        for entry in "$modules_dir" "$modules_file"; do
+            [ ! -L "$entry" ] || return 1
+            [ -e "$entry" ] || continue
+            [ "$(stat -c %u "$entry")" = 0 ] || return 1
+            permissions=$(stat -c %a "$entry") || return 1
+            case "$permissions" in *[2367][0-7]|*[0-7][2367]) return 1 ;; esac
+        done
+        [ -d "$modules_dir" ] || return 1
+        if [ ! -e "$modules_file" ]; then
+            (umask 022; set -C; echo nf_conntrack > "$modules_file") || return 1
+        fi
+        [ -f "$modules_file" ] && grep -Eq '^[[:space:]]*nf_conntrack[[:space:]]*$' "$modules_file"
+    }
     install_service() {
         if [ "${existing_service:-0}" -eq 1 ]; then
             begin_step "配置并重启 $service_manager 服务"
@@ -1438,9 +1491,10 @@ update-supervisor') procd_template=supervised ;;
     command_detail=full
     url_given=0 ca_given=0
     action=${1:-}
-    case "$action" in install|service|uninstall) ;; *) fail '用法：sh install.sh install --url=https://panel.example.com [--probe-only | --engine=realm|sing-box|xray] [--version=vX.Y.Z] [--github-proxy=https://proxy.example.com] [--ca-file=/path/ca.pem] [--foreground] [--reenroll-node=ID] [--registration] [--token-stdin]；已有安装转后台：sh install.sh service；卸载：sh install.sh uninstall [--foreground] [--agent-only | --full]' ;; esac
+    case "$action" in install|service|uninstall) ;; *) fail '用法：sh install.sh install --url=https://panel.example.com [--probe-only | --engine=realm|sing-box|xray] [--skip-conntrack] [--version=vX.Y.Z] [--github-proxy=https://proxy.example.com] [--ca-file=/path/ca.pem] [--foreground] [--reenroll-node=ID] [--registration] [--token-stdin]；已有安装转后台：sh install.sh service；卸载：sh install.sh uninstall [--foreground] [--agent-only | --full]' ;; esac
     shift
     panel_url= release_tag= github_proxy= ca_file= engine_profile= probe_only=0 enrollment_token= token_supplied=0 foreground=0 reenroll_node= registration=0 token_stdin=0 full=0 agent_only=0
+    skip_conntrack=0 persist_conntrack=0
     for arg do
         plain_text "$arg"
         if [ "$action" = uninstall ]; then
@@ -1465,6 +1519,9 @@ update-supervisor') procd_template=supervised ;;
                     fail '--github-proxy 需要 HTTPS 前缀，可带端口和路径，不含凭证、查询或片段。'
                 while [ "${github_proxy%/}" != "$github_proxy" ]; do github_proxy=${github_proxy%/}; done ;;
             --ca-file=*) ca_file=${arg#*=}; ca_given=1 ;;
+            --skip-conntrack)
+                [ "$action" = install ] || fail '--skip-conntrack 仅用于 install。'
+                skip_conntrack=1 ;;
             --probe-only)
                 [ "$action" = install ] && [ "$probe_only" -eq 0 ] || fail '--probe-only 只接受一次安装参数。'
                 probe_only=1 ;;
@@ -1476,7 +1533,7 @@ update-supervisor') procd_template=supervised ;;
                 [ "$token_supplied" -eq 0 ] || fail '请勿重复指定 --token。'
                 enrollment_token=${arg#*=}
                 token_supplied=1 ;;
-            *) fail '不支持的参数。仅支持 --url、--token、--version、--github-proxy、--ca-file、--engine、--probe-only、--foreground、--reenroll-node、--registration、--token-stdin。' ;;
+            *) fail '不支持的参数。仅支持 --url、--token、--version、--github-proxy、--ca-file、--engine、--probe-only、--skip-conntrack、--foreground、--reenroll-node、--registration、--token-stdin。' ;;
         esac
     done
     unset arg
@@ -1942,7 +1999,15 @@ update-supervisor') procd_template=supervised ;;
     fi
     if [ "$reinstall" -eq 1 ]; then exec 9>&-; fi
     if [ "$foreground" -eq 0 ]; then
+        prepare_relay_conntrack
         install_service
+        if [ "$persist_conntrack" = 1 ]; then
+            if persist_relay_conntrack; then
+                printf '  已配置 nf_conntrack 开机加载 (%s)。\n' "$modules_file"
+            else
+                printf '  nf_conntrack 当前可用，但未确认开机加载。请检查 %s 的内容、归属和写入权限。\n' "$modules_file" >&2
+            fi
+        fi
     fi
     committed=1
     result_title="${operation}完成"

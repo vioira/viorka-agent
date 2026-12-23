@@ -126,6 +126,10 @@ Windows 安装器先在私有安装记录中保存事件日志源的归属标识
 
 需要上述 Linux 平台、POSIX sh、curl、sha256sum，以及 stat、readlink、cmp、mktemp、timeout、df、awk、wc 等基础工具。默认后台安装要求 root、HOME=/root。安装器先识别 DSM 和 procd，其余环境优先使用运行中的 systemd 或 OpenRC（需 supervise-daemon 和支持内置 syslog 的 Agent）。在 amd64 和 arm64 上，无 init 容器支持直接后台启动，需要内核允许 pidfd 及 POSIX 文件锁。后台模式拒绝可由非 root 写入或含符号链接的安装路径。无 root 或需要外部 supervisor 时，请手动运行安装脚本，添加 `--foreground` 以前台运行。仅隐藏输入模式额外需要 stty 和交互终端。可选 `--version=vX.Y.Z` 固定安装版本；省略时查询最新正式 Release。首次安装、重新注册和更新都会检查安装目录内可执行的 Agent。若其报告的版本和平台与目标完全一致，直接复用本地程序，跳过安装包和 SHA-256 文件下载。配置校验、所选注册和服务启动流程照常执行。私有 CA 可追加 `--ca-file=/absolute/path/ca.pem`，仍验证主机名。
 
+**独享中转的连接跟踪**。在 systemd 或 OpenRC 宿主机上新建默认托管配置或指定 `--engine=realm` 时，后台安装器在注册成功后、启动服务前检查 `/proc/sys/net/netfilter/nf_conntrack_count`。缺失时尝试 `modprobe -b nf_conntrack` 并重新检查，遵守模块黑名单。服务启动成功后为可加载模块配置 `/etc/modules-load.d/viorka-conntrack.conf`。内核内置时无需写入。已有同名文件不会覆盖，卸载时也不会卸载共享模块或删除宿主机配置。
+
+可用 `--skip-conntrack` 跳过。纯探针、只托管 sing-box 或 Xray、前台安装、容器以及沿用已有配置的升级和转后台均不自动修改宿主机。无法加载或持久化时安装器会警告，Agent 仍可启动。旧节点请由宿主机管理员核对连接跟踪、nftables 和 `CAP_NET_ADMIN`，修复后重启 Agent，在面板「Agent 健康 → 能力信息」确认「中转逐线路准入」。模块已加载本身不能保证准入能力可用。
+
 下载前和替换前均通过 `df -Pk` 检查安装目录。至少留出 1 MiB 用于状态、校验文件与元数据，另需容纳下载的程序及适用的监管程序副本。升级优先用同一文件系统内的硬链接备份旧程序，无法创建硬链接时按旧程序实际大小另留一份空间并先复制。空间不足时先检查 `df -Pk "$HOME"`，避免清理身份和账本所在的 `state/`。
 
 手动升级已有的 systemd 或 OpenRC 后台服务时，若涉及监管程序或服务模板切换，安装器会备份原服务模板、监管程序和模板摘要。升级重启失败时，安装器尝试恢复原程序及这些文件，按需重载 systemd，再重启并检查 Agent 服务。已完成的注册或换钥不会回滚。若提示服务文件恢复失败，请保留提示中的 `.service-rollback-*` 目录供排查。

@@ -30,7 +30,9 @@ func (d *telemetryLogState) collection(result telemetryWorkResult, err error, no
 	case *v1.TelemetryFull:
 		failed = failed || (sample != nil && len(sample.Errors) > 0)
 	case *v1.TelemetryPublicIP:
-		failed = failed || (sample != nil && len(sample.Errors) > 0)
+		// A single-stack host can report a valid public address. Preserve
+		// per-family failures in the sample for operators checking dual stack.
+		failed = failed || sample == nil || (sample.Ipv4 == "" && sample.Ipv6 == "")
 	}
 	d.failed[result.kind] = failed
 }

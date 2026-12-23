@@ -448,6 +448,128 @@ esac
     first = ('install', '--version=v0.1.0', '--url=https://panel.example', '--token-stdin')
 
 
+class RelayConntrack(ProbeServiceFixture):
+    """Run a new service install with procfs, modprobe and init all confined to the fixture."""
+
+    def setUp(self):
+        super().setUp()
+        self.script.write_text(re.sub(r'/(?:usr/)?sbin/(?:modprobe|openrc-run)\b',
+                                      lambda m: str(self.root) + m[0], self.script.read_text()))
+        for d in ('run/systemd/system', 'etc/systemd/system', 'sbin', 'proc/self/ns', 'proc/sys/net/netfilter'):
+            (self.root / d).mkdir(parents=True)
+        (self.root / 'proc/1/comm').write_text('systemd\n')
+        (self.root / 'proc/self/ns/pid').symlink_to('pid:[4026531836]')
+        self.counter = self.root / 'proc/sys/net/netfilter/nf_conntrack_count'
+        self.modules = self.root / 'proc/modules'
+        self.modules.touch()
+        self.conf = self.root / 'etc/modules-load.d/viorka-conntrack.conf'
+        self.loader = self.root / 'sbin/modprobe'
+        self.loader.write_text('''#!/bin/sh
+echo "modprobe $*" >> "$ROOT/calls"
+[ "$*" = "-b nf_conntrack" ] || exit 2
+case "$FAIL" in denied) exit 1;; blacklist) exit 0;; esac
+echo 0 > "$ROOT/proc/sys/net/netfilter/nf_conntrack_count"
+echo "nf_conntrack 100 0 - Live" > "$ROOT/proc/modules"
+''')
+        self.loader.chmod(0o755)
+        ctl = self.root / 'bin/systemctl'
+        ctl.write_text('''#!/bin/sh
+case "$1" in
+    show) [ "$4" != LoadState ] || echo not-found ;;
+    enable) echo start >> "$ROOT/calls"; [ "$FAIL" != start ] ;;
+esac
+''')
+        ctl.chmod(0o755)
+
+    def test_load_before_agent_start_and_persist(self):
+        self.invoke(*self.first)
+        self.assertEqual(self.calls.read_text().splitlines(), ['register', 'modprobe -b nf_conntrack', 'start'])
+        self.assertEqual(self.conf.read_text(), 'nf_conntrack\n')
+        self.assertEqual(self.conf.stat().st_mode & 0o777, 0o644)
+
+    def test_openrc_realm(self):
+        (self.root / 'run/systemd/system').rmdir()
+        (self.root / 'run/openrc').mkdir()
+        for path in ('sbin/openrc-run', 'bin/rc-service', 'bin/rc-update', 'bin/supervise-daemon'):
+            tool = self.root / path
+            tool.write_text('#!/bin/sh\nexit 0\n')
+            tool.chmod(0o755)
+        payload = self.root / 'payload'
+        payload.write_text(payload.read_text().replace('version) echo', '''version)
+        if [ "${2:-}" = --openrc-syslog ]; then echo openrc.syslog.v1; exit; fi
+        echo'''))
+        self.invoke(*self.first, '--engine=realm')
+        self.assertEqual(self.conf.read_text(), 'nf_conntrack\n')
+
+    def test_preloaded_module_keeps_admin_config(self):
+        self.counter.write_text('42\n')
+        self.modules.write_text('nf_conntrack 100 0 - Live\n')
+        self.conf.parent.mkdir()
+        self.conf.write_text('# local\nnf_conntrack\n')
+        self.invoke(*self.first)
+        self.assertNotIn('modprobe', self.calls.read_text())
+        self.assertEqual(self.conf.read_text(), '# local\nnf_conntrack\n')
+
+    def test_builtin_needs_no_boot_file(self):
+        self.counter.write_text('0\n')
+        self.invoke(*self.first)
+        self.assertNotIn('modprobe', self.calls.read_text())
+        self.assertFalse(self.conf.exists())
+
+    def test_no_host_changes_on_other_profiles_or_container(self):
+        for mode in ('--engine=sing-box', '--engine=xray', '--probe-only', '--skip-conntrack', '--foreground', 'container'):
+            with self.subTest(mode=mode):
+                if mode == 'container':
+                    (self.root / 'run/systemd/container').write_text('lxc\n')
+                self.invoke(*self.first, *([] if mode == 'container' else [mode]))
+                self.assertNotIn('modprobe', self.calls.read_text())
+                self.assertFalse(self.conf.exists())
+                shutil.rmtree(self.install)
+                (self.root / 'etc/systemd/system/viorka-agent.service').unlink(missing_ok=True)
+
+    def test_optional_failure_does_not_claim_success(self):
+        for failure, reason in (('denied', 'modprobe 加载失败'), ('blacklist', '模块禁用策略'),
+                                ('missing', '未找到可执行的 modprobe')):
+            with self.subTest(failure=failure):
+                if failure == 'missing':
+                    self.loader.unlink()
+                result = self.invoke(*self.first, failure=failure)
+                self.assertIn('无法启用 nf_conntrack', result.stderr)
+                self.assertIn(reason, result.stderr)
+                self.assertNotIn('已加载 nf_conntrack', result.stdout)
+                self.assertFalse(self.conf.exists())
+                shutil.rmtree(self.install)
+                (self.root / 'etc/systemd/system/viorka-agent.service').unlink()
+
+    def test_upgrade_reusing_config_does_not_change_host(self):
+        (self.install / 'state').mkdir(parents=True)
+        (self.install / 'agent.json').write_text('{"engine":"realm"}')
+        (self.install / 'state/identity.json').write_text('{"node_id":"router"}')
+        self.invoke('install', '--version=v0.1.0')
+        self.assertEqual(self.calls.read_text().splitlines(), ['start'])
+        self.assertFalse(self.conf.exists())
+
+    def test_rejected_registration_does_not_change_host(self):
+        payload = self.root / 'payload'
+        payload.write_text(payload.read_text().replace('register)', 'register) exit 1;'))
+        self.invoke(*self.first, ok=False)
+        self.assertFalse(self.calls.read_text())
+        self.assertFalse(self.conf.exists())
+
+    def test_no_persistent_change_if_activation_fails(self):
+        self.invoke(*self.first, failure='start', ok=False)
+        self.assertFalse(self.conf.exists())
+
+    def test_refuse_dangling_symlink(self):
+        self.conf.parent.mkdir()
+        target = self.root / 'must-not-create'
+        self.conf.symlink_to(target)
+        result = self.invoke(*self.first)
+        self.assertIn('未确认开机加载', result.stderr)
+        self.assertTrue(self.conf.is_symlink())
+        self.assertFalse(target.exists())
+
+
 class ContainerServices(ProbeServiceFixture):
     def setUp(self):
         super().setUp()
