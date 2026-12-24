@@ -1,4 +1,4 @@
 // Package version declares the shared Agent release version.
 package version
 
-const Version = "0.6.5"
+const Version = "0.6.6"
