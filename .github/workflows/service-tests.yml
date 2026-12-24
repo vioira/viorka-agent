@@ -65,6 +65,15 @@ jobs:
             -v "$PWD/scripts/test_dsm_linux.sh:/fixtures/scripts/test_dsm_linux.sh:ro" \
             -v /tmp/update-test-agent:/fixtures/candidate:ro \
             -w /fixtures alpine:3.21 sh scripts/test_dsm_linux.sh /fixtures/candidate
+      - name: No-init signed Agent lifecycle and interrupted update recovery
+        run: |
+          CGO_ENABLED=0 go test -c -o /tmp/container.test ./internal/runtime
+          docker run --rm --network none -e VIORKA_DISPOSABLE_CONTAINER_TEST=yes \
+            -e VIORKA_TEST_SIGNED_CONTAINER=yes \
+            -e VIORKA_TEST_INSTALLER=/install.sh -e VIORKA_TEST_AGENT_BINARY=/agent \
+            -v "$PWD/install.sh:/install.sh:ro" -v /tmp/update-test-agent:/agent:ro \
+            -v /tmp/container.test:/container.test:ro debian:bookworm-slim \
+            /container.test -test.run '^TestContainer(AgentPRootImage|EngineLifecycle)$' -test.v -test.timeout 90s
 
   engine-openrc:
     runs-on: ubuntu-24.04

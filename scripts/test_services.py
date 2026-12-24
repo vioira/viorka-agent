@@ -648,6 +648,57 @@ class ContainerServices(ProbeServiceFixture):
         self.assertEqual((self.install / 'state/identity.json').read_bytes(), identity)
         self.assertEqual(self.calls.read_text().splitlines(), ['register', 'start', 'restart'])
 
+    def enable_signed_container(self):
+        payload = self.root / 'payload'
+        payload.write_text(payload.read_text().replace(
+            'update-supervisor) echo agent.update.v1',
+            'update-supervisor) if [ "$2" = --container ]; then echo container.update.v1; else echo agent.update.v1; fi'))
+
+    def test_signed_container_migration_and_uninstall(self):
+        agent = self.prepare_upgrade()
+        marker = self.install / '.container-service'
+        supervisor = self.install / 'viorka-agent-supervisor'
+        digest = self.install / '.agent-service-sha256'
+        identity = (self.install / 'state/identity.json').read_bytes()
+        self.assertFalse(supervisor.exists())  # --supported without --container
+        self.enable_signed_container()
+        self.invoke('install', '--version=v0.1.1')
+        self.assertEqual(marker.read_text(), '# Managed exclusively by Viorka Agent\ncontainer agent update-supervisor\n')
+        self.assertEqual(digest.read_text().strip(), hashlib.sha256(marker.read_bytes()).hexdigest())
+        self.assertEqual(supervisor.read_bytes(), agent.read_bytes())
+        self.assertFalse(supervisor.samefile(agent))
+        self.invoke('install', '--version=v0.1.1')
+        self.invoke('uninstall', '--agent-only')
+        self.assertEqual(self.calls.read_text().splitlines(),
+                         ['register', 'start', 'stop', 'restart', 'stop', 'restart', 'stop'])
+        self.assertEqual((self.install / 'state/identity.json').read_bytes(), identity)
+        for path in (marker, supervisor, digest, agent):
+            self.assertFalse(path.exists())
+
+    def test_signed_container_failed_migration_restores_direct_service(self):
+        agent = self.prepare_upgrade()
+        old = agent.read_bytes()
+        marker = self.install / '.container-service'
+        template = marker.read_bytes()
+        self.enable_signed_container()
+        result = self.invoke('install', '--version=v0.1.1', failure='upgrade', ok=False)
+        self.assertIn('回滚：已重新启动 Agent 服务', result.stderr)
+        self.assertEqual(agent.read_bytes(), old)
+        self.assertEqual(marker.read_bytes(), template)
+        for name in ('viorka-agent-supervisor', '.agent-service-sha256'):
+            self.assertFalse((self.install / name).exists())
+
+    def test_signed_container_refuses_modified_service(self):
+        self.namespace('pid:[4026532209]', 'pid:[4026532209]')
+        self.enable_signed_container()
+        self.invoke(*self.first)
+        marker = self.install / '.container-service'
+        self.assertIn('update-supervisor', marker.read_text())
+        marker.write_text(marker.read_text() + 'extra\n')
+        self.invoke('install', '--version=v0.1.0', ok=False)
+        self.invoke('uninstall', '--agent-only', ok=False)
+        self.assertEqual(self.calls.read_text().splitlines(), ['register', 'start'])
+
     def test_mismatch_rejected_before_swap_or_restart(self):
         agent = self.prepare_upgrade()
         original = agent.stat().st_ino

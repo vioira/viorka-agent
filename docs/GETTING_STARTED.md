@@ -63,7 +63,7 @@ printf '%s\n' '<64位注册令牌>' | /tmp/viorka-agent register --config /absol
 | `register` | `--config PATH`、`--token-stdin`（必选）、`--name NAME`、`--replace-node ID`、`--panel-origin URL` | 单节点注册、批量注册或显式换钥重注册；`--name` 与 `--replace-node` 互斥，`--panel-origin` 须配合 `--replace-node` |
 | `run` | `--config PATH` | 使用已注册身份连接 Panel，维持管理 WSS、任务执行与 Telemetry v3 |
 | `update-check` | `--prerelease`、`--config PATH` | 只读查询官方 GitHub Releases 并输出 JSON 升级建议；仅显式传 `--config` 时读取其中的 `dns_fallback_servers` |
-| `update-supervisor` | 无参数 或 `--supported` | 官方后台服务使用的自更新监管进程；`--supported` 在签名构建下输出 `agent.update.v1` |
+| `update-supervisor` | 无参数、`--supported`、`--delivery` 或 `--container` | 官方后台服务的自更新监管进程。`--supported` 检查签名构建，`--delivery` 检查代理下载支持，`--container` 在支持监管的签名容器环境输出 `container.update.v1` |
 
 ### 退出码
 

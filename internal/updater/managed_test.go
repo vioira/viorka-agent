@@ -158,6 +158,26 @@ func TestSignedCandidate(t *testing.T) {
 		})
 	}
 }
+func TestContainerCandidateRequiresContainerSupport(t *testing.T) {
+	t.Setenv("VIORKA_CONTAINER_UPDATE", "1")
+	bin := filepath.Join(t.TempDir(), "viorka-agent")
+	for _, tc := range []struct {
+		script string
+		ok     bool
+	}{
+		{"echo agent.update.v1", false},
+		{"echo container.update.v1; exit 2", false},
+		{"[ \"$1 $2\" = 'update-supervisor --container' ] && echo container.update.v1", true},
+	} {
+		if err := os.WriteFile(bin, []byte("#!/bin/sh\n"+tc.script+"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if supportsSupervisor(t.Context(), bin) != tc.ok {
+			t.Fatal("unexpected support for", tc.script)
+		}
+	}
+}
+
 func TestActivationRecovery(t *testing.T) {
 	for _, scenario := range []string{"healthy", "startup failure", "interrupted trial", "interrupted restore", "rollback failure"} {
 		t.Run(scenario, func(t *testing.T) {

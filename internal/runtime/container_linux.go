@@ -77,17 +77,25 @@ func checkContainerImage(proc, dir, name string) error {
 		name = "viorka-agent"
 	}
 	binary := filepath.Join(dir, name)
+	// Unlike a direct Agent, the supervisor must be stopped before replacing
+	// its executable. A PRoot *loader* can still be marked deleted.
+	if name == containerSupervisor && image == binary+" (deleted)" {
+		return errors.New("container supervisor executable replaced")
+	}
 	if strings.TrimSuffix(image, " (deleted)") != binary {
 		if name == "sing-box" && gcompatSingboxArgs(proc, image, binary, true) != nil {
 			return nil
 		}
-		if name != "viorka-agent" || !prootAgentImage(proc, image, binary) {
+		if (name != "viorka-agent" && name != containerSupervisor) || !prootAgentImage(proc, image, binary) {
 			return errors.New("container process executable mismatch")
 		}
 	}
-	if name == "viorka-agent" {
+	if name == "viorka-agent" || name == containerSupervisor {
 		args, err := os.ReadFile(filepath.Join(proc, "cmdline"))
 		expected := strings.Join([]string{binary, "run", "--config", filepath.Join(dir, "agent.json"), ""}, "\x00")
+		if name == containerSupervisor {
+			expected = binary + "\x00update-supervisor\x00"
+		}
 		if err != nil || !bytes.Equal(args, []byte(expected)) {
 			return errors.New("container Agent command mismatch")
 		}
@@ -138,7 +146,7 @@ func prootAgentImage(proc, image, binary string) bool {
 		// An installer swap unlinks the original directory entry. A hard
 		// link retains its inode, including after rollback to the main path.
 		return containerMappingMatches(binary, fields[3], fields[4]) ||
-			deleted && containerMappingMatches(binary+".previous", fields[3], fields[4])
+			deleted && filepath.Base(binary) == "viorka-agent" && containerMappingMatches(binary+".previous", fields[3], fields[4])
 	}
 	return false
 }
@@ -175,9 +183,15 @@ func containerControl(ctx context.Context, dir, name, op string) error {
 	}
 	// Serialize operator commands with installer updates, re-enrollment and
 	// uninstall. Only the local installer passes the flag while holding its lock.
-	if name == "agent" && op != "status" && os.Getenv("VIORKA_INSTALLER_CONTROL") != "1" {
-		if _, err := os.Lstat(filepath.Join(dir, ".install-lock")); !errors.Is(err, os.ErrNotExist) {
-			return errors.New("Agent installation is busy")
+	agent := name == "agent" || name == containerSupervisor
+	if agent && op != "status" && os.Getenv("VIORKA_INSTALLER_CONTROL") != "1" {
+		lock := filepath.Join(dir, ".install-lock")
+		if _, err := os.Lstat(lock); !errors.Is(err, os.ErrNotExist) {
+			// A killed supervisor must be able to resume its own transaction.
+			target, err := os.Readlink(lock)
+			if name != containerSupervisor || op != "start" || err != nil || target != ".agent-update.json" {
+				return errors.New("Agent installation is busy")
+			}
 		}
 	}
 	f, err := containerLease(dir, op == "start" || op == "restart")
@@ -212,7 +226,7 @@ func containerControl(ctx context.Context, dir, name, op string) error {
 		return nil
 	}
 	err = startContainerProcess(ctx, dir, name, f)
-	if err != nil && name == "agent" {
+	if err != nil && agent {
 		return fmt.Errorf("%w: %w", ErrContainerAgentStart, err)
 	}
 	return err
@@ -276,7 +290,7 @@ func startContainerProcess(ctx context.Context, dir, name string, f *os.File) er
 	env := []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "HOME=/root"}
 	var cmd *exec.Cmd
 	start := (*exec.Cmd).Start
-	if name == "agent" {
+	if name == "agent" || name == containerSupervisor {
 		path, args, err := containerCommand(ctx, name)
 		if err != nil {
 			return err
@@ -286,7 +300,11 @@ func startContainerProcess(ctx context.Context, dir, name string, f *os.File) er
 		}
 		cmd = exec.Command(path, args...)
 		start = startContainerAgent
-		env = append(env, "VIORKA_CONTAINER_SERVICE=1")
+		if name == containerSupervisor {
+			env = append(env, "VIORKA_CONTAINER_UPDATE=1")
+		} else {
+			env = append(env, "VIORKA_CONTAINER_SERVICE=1")
+		}
 	} else {
 		cmd = exec.Command("/proc/self/exe", "container-exec", name)
 	}
@@ -313,21 +331,44 @@ func startContainerProcess(ctx context.Context, dir, name string, f *os.File) er
 			_ = cmd.Process.Kill()
 			return ctx.Err()
 		case <-tick.C:
-			if pid, err := containerPID(f); err == nil && pid == cmd.Process.Pid && containerImage(dir, name, pid) == nil {
-				if since.IsZero() {
-					since = time.Now()
-				} else if time.Since(since) >= 500*time.Millisecond {
-					return nil
-				}
+			pid, err := containerPID(f)
+			if err != nil || pid != cmd.Process.Pid || containerImage(dir, name, pid) != nil ||
+				name == containerSupervisor && !containerWorkerReady(dir, pid) {
+				since = time.Time{}
+				continue
+			}
+			if since.IsZero() {
+				since = time.Now()
+			} else if time.Since(since) >= 500*time.Millisecond {
+				return nil
 			}
 		}
 	}
 }
 
+// A running launcher alone does not mean that the Agent loaded its identity.
+// Ignore stale readiness markers from a previous supervisor.
+func containerWorkerReady(dir string, supervisor int) bool {
+	data, err := readManagedUnit(filepath.Join(dir, ".agent-ready"))
+	if err != nil {
+		return false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pid <= 1 {
+		return false
+	}
+	status, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "status"))
+	return err == nil && bytes.Contains(status, fmt.Appendf(nil, "\nPPid:\t%d\n", supervisor))
+}
+
 // ClaimContainerAgent checks the direct child's image, session, inherited
 // security setting and lease before it can read state or contact the Panel.
-func ClaimContainerAgent() error {
-	if err := containerImage(containerAgentDir, "agent", os.Getpid()); err != nil {
+func ClaimContainerAgent(supervised bool) error {
+	name, err := containerAgentName()
+	if err != nil || (name == containerSupervisor) != supervised {
+		return errors.New("unexpected container Agent launcher")
+	}
+	if err := containerImage(containerAgentDir, name, os.Getpid()); err != nil {
 		return err
 	}
 	nnp, err := unix.PrctlRetInt(unix.PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0)
@@ -341,7 +382,51 @@ func ClaimContainerAgent() error {
 		return err
 	}
 	unix.CloseOnExec(3)
-	return checkContainerAgentUnit()
+	return nil
+}
+
+// ContainerSupervisorMatches binds a worker to the actual lease holder.
+// The launcher itself must never open and close a second descriptor for
+// .container-process: doing so would silently release its POSIX record lock.
+func ContainerSupervisorMatches() bool {
+	name, err := containerAgentName()
+	if err != nil || name != containerSupervisor || !ContainerSupported() || checkContainerDirectory(containerAgentDir) != nil {
+		return false
+	}
+	sid, err := unix.Getsid(0)
+	if err != nil || sid <= 1 || containerImage(containerAgentDir, name, sid) != nil {
+		return false
+	}
+	if sid == os.Getpid() {
+		var fd, path unix.Stat_t
+		return unix.Fstat(3, &fd) == nil && unix.Lstat(filepath.Join(containerAgentDir, ".container-process"), &path) == nil &&
+			fd.Dev == path.Dev && fd.Ino == path.Ino && path.Nlink == 1 && path.Mode == unix.S_IFREG|0600 && path.Uid == 0
+	}
+	if sid != os.Getppid() {
+		return false
+	}
+	f, err := containerLease(containerAgentDir, false)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	holder, err := containerPID(f)
+	return err == nil && holder == sid
+}
+
+// SIGUSR1 carries no authority or task data. The supervisor reads the durable
+// receipt, rechecks service ownership and verifies the release independently.
+func NotifyContainerSupervisor() error {
+	parent := os.Getppid()
+	fd, err := unix.PidfdOpen(parent, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	if parent <= 1 || !ContainerSupervisorMatches() || os.Getppid() != parent {
+		return errors.New("container supervisor changed")
+	}
+	return unix.PidfdSendSignal(fd, unix.SIGUSR1, nil, 0)
 }
 
 func claimContainerLease(dir string) error {

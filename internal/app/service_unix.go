@@ -27,7 +27,11 @@ func supervise(ctx context.Context, errOut io.Writer) error {
 			return ctx.Err()
 		}
 	}
-	if os.Getenv("VIORKA_OPENRC_SYSLOG") == "1" {
+	if os.Getenv("VIORKA_CONTAINER_UPDATE") == "1" {
+		previous := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(containerLog, nil)))
+		defer slog.SetDefault(previous)
+	} else if os.Getenv("VIORKA_OPENRC_SYSLOG") == "1" {
 		w := &openRCLog{socket: "/dev/log", fallback: "/root/.viorka-agent/openrc-fallback.log", stderr: errOut}
 		defer w.Close()
 		previous := slog.Default()
@@ -54,10 +58,12 @@ func runCommand(ctx context.Context, args []string, out, errOut io.Writer) int {
 	if runtime.GOOS == "linux" && args[0] == "run" {
 		switch {
 		case os.Getenv("VIORKA_CONTAINER_SERVICE") == "1":
-			if err := managed.ClaimContainerAgent(); err != nil {
+			if err := managed.ClaimContainerAgent(false); err != nil {
 				fmt.Fprintln(errOut, err)
 				return 1
 			}
+			errOut = containerLog
+		case os.Getenv("VIORKA_CONTAINER_UPDATE") == "1":
 			errOut = containerLog
 		case os.Getenv("VIORKA_CONTAINER_LOG") == "1":
 			// Legacy launchers have already acquired the service lease.

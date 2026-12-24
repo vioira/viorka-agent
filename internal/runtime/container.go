@@ -11,6 +11,8 @@ import (
 
 const containerAgentDir = "/root/.viorka-agent"
 const containerAgentUnit = unitMarker + "container agent\n"
+const containerSupervisorUnit = unitMarker + "container agent update-supervisor\n"
+const containerSupervisor = "viorka-agent-supervisor"
 const containerMarker = ".container-service"
 
 var ErrContainerStopped = errors.New("container service stopped")
@@ -30,18 +32,24 @@ func ContainerAgentService(ctx context.Context, op string) error {
 	if err := checkContainerDirectory(containerAgentDir); err != nil {
 		return err
 	}
-	if err := checkContainerAgentUnit(); err != nil {
+	name, err := containerAgentName()
+	if err != nil {
 		return err
 	}
-	return containerControl(ctx, containerAgentDir, "agent", op)
+	return containerControl(ctx, containerAgentDir, name, op)
 }
 
-func checkContainerAgentUnit() error {
+func containerAgentName() (string, error) {
 	data, err := readManagedUnit(filepath.Join(containerAgentDir, containerMarker))
-	if err != nil || string(data) != containerAgentUnit {
-		return errors.New("container Agent service template mismatch")
+	if err == nil {
+		switch string(data) {
+		case containerAgentUnit:
+			return "agent", nil
+		case containerSupervisorUnit:
+			return containerSupervisor, nil
+		}
 	}
-	return nil
+	return "", errors.New("container Agent service template mismatch")
 }
 
 func ContainerSupported() bool {
@@ -96,9 +104,12 @@ func (m *Managed) containerCtl(ctx context.Context, name, op string) error {
 // Resolve only installer-owned entry points. Never execute a command from the
 // manifest. The same launch arguments generate the native init templates.
 func containerCommand(ctx context.Context, name string) (string, []string, error) {
-	if name == "agent" {
-		if err := checkContainerAgentUnit(); err != nil {
-			return "", nil, err
+	if name == "agent" || name == containerSupervisor {
+		if current, err := containerAgentName(); err != nil || current != name {
+			return "", nil, errors.New("container Agent service template changed")
+		}
+		if name == containerSupervisor {
+			return filepath.Join(containerAgentDir, name), []string{"update-supervisor"}, nil
 		}
 		return filepath.Join(containerAgentDir, "viorka-agent"), []string{"run", "--config", filepath.Join(containerAgentDir, "agent.json")}, nil
 	}

@@ -30,15 +30,16 @@ Panel 触发的托管自更新仅在同时满足以下前提时宣告并执行�
 
 1. 运行在 Linux `amd64`/`arm64` 且 `euid == 0`，安装目录固定为 `/root/.viorka-agent`。
 2. 二进制在正式 Release 构建时通过 `-ldflags` 嵌入了 Ed25519 更新公钥（`internal/updater.releasePublicKey`）。
-3. 由官方服务入口启动。平时入口通过 `exec` 把同一 PID 交给 Agent，Agent 核对自身路径、服务管理器父进程及继承的监管锁文件描述符。试运行及旧安装继续核对独立监管进程的路径。两种模式均检查服务文件 SHA-256 与 `.agent-service-sha256` 一致，拒绝 systemd drop-in 或 OpenRC `conf.d`。
+3. 由官方服务入口启动。各模式均检查服务文件 SHA-256 与 `.agent-service-sha256` 一致。使用 init 的按需模式通过 `exec` 把同一 PID 交给 Agent，Agent 核对自身路径、服务管理器父进程及继承的监管锁文件描述符。试运行及旧安装继续核对独立监管进程的路径。拒绝 systemd drop-in 或 OpenRC `conf.d`。
 4. 使用 procd 时，PID 1 必须是 procd，`ubus` 必须返回唯一运行中的 `viorka-agent` 实例，登记的 PID 及监管程序启动参数须与本次服务匹配。交接前再次检查服务和监管程序。前台进程、旧版直启模板和 DSM 不宣告此能力。
+5. 无 init 容器使用专用的 `.container-service` 模板。监管程序必须在独立会话中持有 `.container-process` 的 POSIX 写锁，启用 `NoNewPrivs`。Agent 核实父进程、会话、持锁 PID、可执行文件与完整参数。跨 PRoot 会话看到临时加载器时还需核对跟踪进程、设备号和可执行映射的 inode。工作进程通过 pidfd 通知监管程序读取落盘任务，信号不携带命令或更新目标。监管程序在下载前和激活前复核服务归属。
 
 更新流程：
 
 - 仅接受严格大于当前版本的正式 SemVer（`vX.Y.Z`，拒绝预发布标签）与 64 位十六进制 SHA-256。
 - 从官方 GitHub Release 下载 64 字节 `.sig` 文件，验证 Ed25519 签名覆盖 `<version>\n<asset>\n<sha256>\n`。
 - 下载二进制（上限 128 MiB）核验 SHA-256、执行 `version`、`update-supervisor --supported` 与 `config-check` 通过后，由 `viorka-agent-supervisor` 备份 `viorka-agent.previous`、写入 `phase: "trial"` 至 `.agent-update.json` 并切换二进制。
-- procd 额外要求候选程序通过 `config-check --require-probe-only`。下载按安装目录可用空间限制，至少预留 1 MiB 给状态文件。文件系统不支持硬链接时先确认足够保存和恢复副本，再复制、同步并原子替换。空间不足时不切换主程序。
+- procd 额外要求候选程序通过 `config-check --require-probe-only`。无 init 容器用 `update-supervisor --container` 校验候选程序支持容器监管。两种环境均按安装目录可用空间限制下载，至少预留 1 MiB 给状态文件。文件系统不支持硬链接时先确认足够保存和恢复副本，再复制、同步并原子替换。空间不足时不切换主程序。
 - 开始激活和旧进程退出后分别核对截止时间。窗口结束时若尚未切换程序，保留原二进制并记录超时。恢复只接受常规、所有者可执行且组和其他用户不可写的备份。
 - 新进程须在 25 秒内就绪并在 `.agent-ready` 上持续稳定运行 **3 秒**，否则自动回滚旧二进制并再次验证。若宿主机在试运行或恢复期间异常重启，监管程序启动后优先恢复旧版。procd 由独立监管程序检查配置并等待开机校时，损坏的候选主程序不会阻断恢复，校时等待也不占用试运行时间。
 - 试运行与恢复进程在报告本地就绪后等待对应任务进入 `healthy` 或 `update_rolled_back`。等待期间若回执丢失、任务被替换或结果不匹配，进程退出，避免提前接收管理任务。

@@ -75,6 +75,10 @@ func Main(args []string, out, errOut io.Writer) int {
 			fmt.Fprintln(errOut, "此平台不支持远程更新，请使用安装器更新。")
 			return 2
 		}
+		if len(args) == 2 && args[1] == "--container" && updater.SignedBuild() && managed.ContainerSupported() {
+			fmt.Fprintln(out, updater.ContainerUpdateSupport)
+			return 0
+		}
 		if len(args) == 2 && args[1] == "--delivery" && updater.SignedBuild() {
 			fmt.Fprintln(out, v1.UpdateDeliveryCapability)
 			return 0

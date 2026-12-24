@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -21,6 +22,7 @@ import (
 	"github.com/vioira/viorka-agent/internal/config"
 	"github.com/vioira/viorka-agent/internal/network"
 	"github.com/vioira/viorka-agent/internal/platform"
+	managed "github.com/vioira/viorka-agent/internal/runtime"
 	"github.com/vioira/viorka-agent/internal/state"
 	agentversion "github.com/vioira/viorka-agent/internal/version"
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
@@ -30,6 +32,12 @@ const installDir = "/root/.viorka-agent"
 const supervisorPath = installDir + "/viorka-agent-supervisor"
 const journalName = ".agent-update.json"
 const maxBinarySize = 128 << 20
+
+// Installer-local probe. Older signed releases support --supported but cannot
+// run behind a container supervisor, even when the installer is up to date.
+const ContainerUpdateSupport = "container.update.v1"
+
+func containerUpdate() bool { return os.Getenv("VIORKA_CONTAINER_UPDATE") == "1" }
 
 // Set by the release build from the Ed25519 signing key's public SPKI.
 var releasePublicKey string
@@ -112,6 +120,9 @@ func Managed() bool {
 	if os.Getenv("VIORKA_SUPERVISED") != "1" {
 		return DirectService()
 	}
+	if containerUpdate() {
+		return managed.ContainerSupervisorMatches()
+	}
 	parent, err := os.Readlink("/proc/" + strconv.Itoa(os.Getppid()) + "/exe")
 	return err == nil && parent == supervisorPath
 }
@@ -131,8 +142,12 @@ func checkUpdateService(ctx context.Context) bool {
 }
 
 func supportsSupervisor(ctx context.Context, path string) bool {
-	b, err := exec.CommandContext(ctx, path, "update-supervisor", "--supported").Output()
-	return err == nil && strings.TrimSpace(string(b)) == v1.AgentUpdateCapability
+	flag, expected := "--supported", v1.AgentUpdateCapability
+	if containerUpdate() {
+		flag, expected = "--container", ContainerUpdateSupport
+	}
+	b, err := exec.CommandContext(ctx, path, "update-supervisor", flag).Output()
+	return err == nil && strings.TrimSpace(string(b)) == expected
 }
 
 // Ready reports the local PID before waiting for a supervisor decision.
@@ -202,12 +217,18 @@ func waitForActivation(ctx context.Context, dir string) error {
 }
 
 func UpdateReply(ctx context.Context, node string, d v1.TaskDispatch) (v1.TaskReply, error) {
-	// procd deliberately has no respawn loop. Recheck the service and its
-	// launcher before accepting a handoff on a potentially long-lived session.
-	if !Managed() || (DirectService() && platform.IsProcd() && !checkUpdateService(ctx)) {
+	// Recheck the service before accepting a handoff on a long-lived session.
+	recheck := containerUpdate() || DirectService() && platform.IsProcd()
+	if !Managed() || recheck && !checkUpdateService(ctx) {
 		return v1.TaskReply{}, errors.New("unsupported installation")
 	}
-	return updateReply(installDir, node, agentversion.Version, d)
+	reply, err := updateReply(installDir, node, agentversion.Version, d)
+	if err == nil && reply.State == "accepted" && containerUpdate() {
+		if err := managed.NotifyContainerSupervisor(); err != nil {
+			return v1.TaskReply{}, fmt.Errorf("notify container supervisor: %w", err)
+		}
+	}
+	return reply, err
 }
 func updateReply(dir, node, current string, d v1.TaskDispatch) (v1.TaskReply, error) {
 	var reply v1.TaskReply
@@ -412,7 +433,7 @@ func prepareAsset(ctx context.Context, dir string, r receipt, client *http.Clien
 	}
 	limit := int64(maxBinarySize)
 	procd := platform.IsProcd()
-	if procd {
+	if procd || containerUpdate() {
 		// Interrupted downloads are never reused. Reclaim the old staging
 		// file before checking flash space, keeping the rollback copy intact.
 		if err = os.Remove(filepath.Join(dir, ".agent-next")); err != nil && !errors.Is(err, os.ErrNotExist) {

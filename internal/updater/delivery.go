@@ -21,7 +21,7 @@ import (
 // installer-provided supervisor remains an older executable.
 func SupportsDelivery(ctx context.Context) bool {
 	// This launcher mode was introduced after delivery v1 support.
-	if DirectService() {
+	if DirectService() || containerUpdate() {
 		return true
 	}
 	bounded, cancel := context.WithTimeout(ctx, 3*time.Second)

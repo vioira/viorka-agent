@@ -109,6 +109,32 @@ func TestContainerAgentPRootImage(t *testing.T) {
 	if err := checkContainerImage(proc, dir, "realm"); err == nil {
 		t.Fatal("accepted PRoot fallback for an engine")
 	}
+	t.Run("supervisor", func(t *testing.T) {
+		helper := filepath.Join(dir, containerSupervisor)
+		if err := os.Link(binary, helper); err != nil {
+			t.Fatal(err)
+		}
+		supervisorArgs := helper + "\x00update-supervisor\x00"
+		helperMap := strings.Replace(mapping, binary, helper, 1)
+		for _, tc := range []struct {
+			cmd, maps, flags string
+			valid            bool
+		}{
+			{supervisorArgs, helperMap, status, true},
+			{args, helperMap, status, false},
+			{supervisorArgs, mapping, status, false},
+			{supervisorArgs, helperMap, strings.Replace(status, "4963", "4964", 1), false},
+			{supervisorArgs, strings.Replace(helperMap, device, "ff:ffff", 1), status, false},
+		} {
+			if err := check(loader, "proot\n", tc.flags, tc.maps, tc.cmd); err == nil {
+				t.Fatal("supervisor identity accepted as a direct Agent")
+			}
+			err := checkContainerImage(proc, dir, containerSupervisor)
+			if (err == nil) != tc.valid {
+				t.Fatalf("supervisor %+v: %v", tc, err)
+			}
+		}
+	})
 	for _, tc := range []struct{ name, image, comm, status, maps, args string }{
 		{"unrelated-loader", "/tmp/loader", "proot\n", status, mapping, args},
 		{"wrong-tracer", loader, "other\n", status, mapping, args},
@@ -228,6 +254,13 @@ esac
 		t.Fatalf("expected stopped, got %v", status)
 	}
 	checkContainerStartFailure(t, bin)
+	if name, err := containerAgentName(); err != nil {
+		t.Fatal(err)
+	} else if name == containerSupervisor {
+		checkContainerRecovery(t)
+	} else if os.Getenv("VIORKA_TEST_SIGNED_CONTAINER") == "yes" {
+		t.Fatal("signed installation fell back to the direct service")
+	}
 	run("", bin, "container-service", "start")
 	run("", "/bin/sh", installer, "install", installVersion)
 	identity := filepath.Join(containerAgentDir, "state", "identity.json")
@@ -247,6 +280,69 @@ esac
 	}
 }
 
+// An interrupted trial can leave both the installer lock and an unexecutable
+// main binary. The independent supervisor must recover without running it.
+func checkContainerRecovery(t *testing.T) {
+	t.Helper()
+	dir := containerAgentDir
+	bin, helper := filepath.Join(dir, "viorka-agent"), filepath.Join(dir, containerSupervisor)
+	journal := filepath.Join(dir, ".agent-update.json")
+	lock := filepath.Join(dir, ".install-lock")
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(action string, ok bool) {
+		t.Helper()
+		out, err := exec.CommandContext(t.Context(), helper, "container-service", action).CombinedOutput()
+		if (err == nil) != ok {
+			t.Fatalf("recovery %s: %s, %v", action, out, err)
+		}
+	}
+	digest := filepath.Join(dir, ".agent-service-sha256")
+	original, err := os.ReadFile(digest)
+	must(err)
+	must(os.WriteFile(digest, []byte(strings.Repeat("0", 64)), 0600))
+	run("start", false)
+	must(os.WriteFile(digest, original, 0600))
+	must(os.Symlink("unrelated", lock))
+	run("start", false)
+	must(os.Remove(lock))
+	must(os.Symlink(filepath.Base(journal), lock))
+	run("start", false)
+	must(os.Remove(lock)) // A missing journal must not cause lock removal.
+	must(os.Rename(bin, bin+".previous"))
+	must(os.WriteFile(bin, []byte("invalid executable"), 0700))
+	for _, tc := range []struct{ phase, want string }{
+		{"trial", "update_rolled_back"}, {"restoring", "update_rolled_back"}, {"pending", "update_failed"},
+	} {
+		receipt := fmt.Sprintf(`{"task":"test","node":"fixture","target":{"version":"v99.0.0","sha256":"%s"},"deadline":"2000-01-01T00:00:00Z","phase":"%s"}`, strings.Repeat("a", 64), tc.phase)
+		must(os.WriteFile(journal, []byte(receipt), 0600))
+		must(os.Symlink(filepath.Base(journal), lock))
+		run("start", true)
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			_, err := os.Lstat(lock)
+			if os.IsNotExist(err) {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("recovery did not release the installer lock")
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		data, err := os.ReadFile(journal)
+		must(err)
+		if !bytes.Contains(data, []byte(`"phase":"`+tc.want+`"`)) {
+			t.Fatalf("unexpected recovery result for %s: %s", tc.phase, data)
+		}
+		assertContainerAgent(t)
+		run("stop", true)
+	}
+}
+
 func assertContainerAgent(t *testing.T) {
 	t.Helper()
 	lease, err := containerLease(containerAgentDir, false)
@@ -258,8 +354,15 @@ func assertContainerAgent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := containerImage(containerAgentDir, "agent", pid); err != nil {
+	name, err := containerAgentName()
+	if err != nil {
 		t.Fatal(err)
+	}
+	if err := containerImage(containerAgentDir, name, pid); err != nil {
+		t.Fatal(err)
+	}
+	if name == containerSupervisor && !containerWorkerReady(containerAgentDir, pid) {
+		t.Fatal("supervisor is missing its ready Agent child")
 	}
 	if sid, err := unix.Getsid(pid); err != nil || sid != pid {
 		t.Fatalf("Agent not in a detached session: sid %d, pid %d: %v", sid, pid, err)
@@ -284,6 +387,13 @@ func assertContainerAgent(t *testing.T) {
 // The controller must log the exit status without relaying arbitrary stderr.
 func checkContainerStartFailure(t *testing.T, bin string) {
 	t.Helper()
+	name, err := containerAgentName()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if name == containerSupervisor {
+		bin = filepath.Join(containerAgentDir, containerSupervisor)
+	}
 	controller := bin + ".controller"
 	if err := os.Rename(bin, controller); err != nil {
 		t.Fatal(err)

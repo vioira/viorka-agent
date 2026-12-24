@@ -388,6 +388,10 @@ RC
         fi
     }
     render_update_service() {
+        if [ "$service_manager" = container ]; then
+            printf '%s\n' '# Managed exclusively by Viorka Agent' 'container agent update-supervisor'
+            return
+        fi
         if [ "$service_manager" = procd ]; then
             render_service supervised
             return
@@ -844,13 +848,20 @@ update-supervisor') procd_template=supervised ;;
         update_service=0
         required=1024
         case "$service_manager:$arch" in
+            container:amd64|container:arm64)
+                # Older signed versions have no container supervisor entry point.
+                if update_support=$(bounded 10 "$1" update-supervisor --container 2>/dev/null) && [ "$update_support" = container.update.v1 ]; then
+                    update_service=1
+                fi ;;
             systemd:amd64|systemd:arm64|openrc:amd64|openrc:arm64|procd:amd64|procd:arm64)
                 if update_support=$(bounded 10 "$1" update-supervisor --supported 2>/dev/null) && [ "$update_support" = agent.update.v1 ]; then
                     update_service=1
-                    supervisor_size=$(wc -c < "$1")
-                    required=$((1024 + (supervisor_size + 1023) / 1024))
                 fi ;;
         esac
+        if [ "$update_service" = 1 ]; then
+            supervisor_size=$(wc -c < "$1")
+            required=$((1024 + (supervisor_size + 1023) / 1024))
+        fi
         if [ "${existing_service:-0}" = 1 ] && { [ "$update_service" = 1 ] ||
             [ "$existing_update_service" = 1 ] || [ "$migrate_logging_service" = 1 ]; }; then
             backup_service
@@ -1213,6 +1224,9 @@ update-supervisor') procd_template=supervised ;;
                 printf '  DSM 仅运行探针，不支持 Panel 自更新。\n'
                 ;;
             container)
+                if [ "$update_service" = 1 ]; then
+                    printf '  已配置容器签名更新，请在面板「Agent 健康」中确认自更新能力。\n'
+                fi
                 printf '  状态：/root/.viorka-agent/viorka-agent container-service status\n'
                 printf '  启动：/root/.viorka-agent/viorka-agent container-service start\n'
                 printf '  停止：/root/.viorka-agent/viorka-agent container-service stop\n'
@@ -1326,17 +1340,6 @@ update-supervisor') procd_template=supervised ;;
             end_step
             return
         fi
-        if [ "$service_manager" = container ]; then
-            if [ "${existing_service:-0}" -eq 1 ]; then
-                restart_service || container_start_failed 重启
-            else
-                (set -C; render_service > "$service_file") || fail '创建容器服务标记失败。'
-                container_service start || container_start_failed 启动
-            fi
-            service_result="已在当前容器后台运行"
-            end_step
-            return
-        fi
         # The old instance and service file must still match when we stop it.
         if [ "$service_manager" = procd ] && [ "$existing_service" -eq 1 ]; then
             stop_procd || fail '无法确认 procd Agent 已停止，请检查 ubus。'
@@ -1360,7 +1363,7 @@ update-supervisor') procd_template=supervised ;;
                 rm -f "$digest_tmp"
                 fail '写入更新服务校验文件失败。'
             fi
-        elif [ "$service_manager" = procd ] && [ "$existing_update_service" = 1 ]; then
+        elif { [ "$service_manager" = procd ] || [ "$service_manager" = container ]; } && [ "$existing_update_service" = 1 ]; then
             # Explicit downgrade to a legacy binary. The rollback directory
             # still owns the original files until the new service has started.
             rm -f viorka-agent-supervisor .agent-service-sha256 || fail '移除旧监管程序失败。'
@@ -1369,7 +1372,19 @@ update-supervisor') procd_template=supervised ;;
             tmp_service=$(mktemp "$service_file.XXXXXX")
             mode=644
             if [ "$service_manager" != systemd ]; then mode=755; fi
+            if [ "$service_manager" = container ]; then mode=600; fi
             render_install_service > "$tmp_service" && chmod "$mode" "$tmp_service" && mv -f "$tmp_service" "$service_file" || fail '更新 Agent 服务模板失败。'
+        fi
+        if [ "$service_manager" = container ]; then
+            if [ "$existing_service" -eq 1 ]; then
+                restart_service || container_start_failed 重启
+            else
+                (set -C; render_install_service > "$service_file") || fail '创建容器服务标记失败。'
+                container_service start || container_start_failed 启动
+            fi
+            service_result="已在当前容器后台运行"
+            end_step
+            return
         fi
         if [ "$service_manager" = procd ]; then
             if [ "$existing_service" -eq 0 ]; then
@@ -1887,7 +1902,11 @@ update-supervisor') procd_template=supervised ;;
     check_install_config "$candidate" "$config_path" >/dev/null
     check_service_binary "$candidate"
     if [ "$service_manager" = container ] && [ "$existing_service" -eq 1 ]; then
-        check_container_service "$candidate"
+        container_controller="$candidate"
+        # Old candidates cannot identify a signed supervisor. Use the current
+        # controller while its executable and template are still intact.
+        if [ "$existing_update_service" = 1 ]; then container_controller=./viorka-agent; fi
+        check_container_service "$container_controller"
     fi
     if [ "$candidate" != ./viorka-agent ] && [ -f viorka-agent ]; then
         # Link the running executable before switching it out. Flash filesystems
@@ -1909,7 +1928,7 @@ update-supervisor') procd_template=supervised ;;
                 active_state=$(timeout 15 systemctl show viorka-agent.service -p ActiveState --value) || fail '无法确认 Agent 已停止。'
                 case "$active_state" in inactive|failed) ;; *) fail 'Agent 服务尚未停止，未覆盖数据。' ;; esac
             elif [ "$service_manager" = container ]; then
-                container_service stop "$candidate" || fail '停止容器 Agent 失败。'
+                container_service stop "$container_controller" || fail '停止容器 Agent 失败。'
                 recover_service=$running
             elif [ "$service_manager" = procd ]; then
                 stop_procd || fail '无法确认 procd Agent 已停止，未覆盖数据。'
@@ -1941,16 +1960,16 @@ update-supervisor') procd_template=supervised ;;
     if [ "$config_path" != agent.json ]; then
         mv "$config_path" agent.json
     fi
+    # Stop before replacing a launcher, changing the lease holder or losing
+    # the inode PRoot uses to identify a running direct service.
+    if [ "$service_manager" = container ] && [ "$running" -eq 1 ] &&
+        { [ "$existing_update_service" = 1 ] || [ "$update_service" = 1 ] ||
+          { [ "$candidate" != ./viorka-agent ] && { [ ! "$staging/previous" -ef viorka-agent ] || [ -f viorka-agent.previous ]; }; }; }; then
+        container_service stop "$container_controller" || fail '停止容器 Agent 失败，未替换程序。'
+        recover_service=1
+    fi
     if [ "$candidate" != ./viorka-agent ]; then
         begin_step "写入 Agent 程序"
-        # A copy loses the running inode. After an interrupted swap, the
-        # existing .previous may itself be the only link to the running image.
-        # In either case stop before replacing the evidence used by PRoot.
-        if [ "$service_manager" = container ] && [ "$running" -eq 1 ] &&
-            { [ ! "$staging/previous" -ef viorka-agent ] || [ -f viorka-agent.previous ]; }; then
-            container_service stop "$candidate" || fail '停止容器 Agent 失败，未替换程序。'
-            recover_service=1
-        fi
         if [ -f "$staging/previous" ] && [ ! "$staging/previous" -ef viorka-agent.previous ]; then
             mv -f "$staging/previous" viorka-agent.previous
         fi

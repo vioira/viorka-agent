@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/vioira/viorka-agent/internal/platform"
+	managed "github.com/vioira/viorka-agent/internal/runtime"
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
@@ -39,7 +41,12 @@ func serviceMatches(ctx context.Context) bool {
 	}
 	file := "/etc/init.d/viorka-agent"
 	procd := platform.IsProcd()
-	if procd {
+	if containerUpdate() {
+		file = installDir + "/.container-service"
+		if !safeServiceFile(supervisorPath, maxBinarySize, true) || !managed.ContainerSupervisorMatches() {
+			return false
+		}
+	} else if procd {
 		pid := os.Getpid()
 		if os.Getenv("VIORKA_SUPERVISED") == "1" {
 			pid = os.Getppid()
@@ -83,10 +90,14 @@ type worker struct {
 }
 
 func startWorker(dir, phase string) (*worker, error) {
+	active := filepath.Join(dir, "viorka-agent")
+	if containerUpdate() && !safeServiceFile(active, maxBinarySize, true) {
+		return nil, errors.New("unsafe container Agent executable")
+	}
 	if err := os.Remove(filepath.Join(dir, ".agent-ready")); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	cmd := exec.Command(filepath.Join(dir, "viorka-agent"), "run", "--config", filepath.Join(dir, "agent.json"))
+	cmd := exec.Command(active, "run", "--config", filepath.Join(dir, "agent.json"))
 	cmd.SysProcAttr = &workerAttributes
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "VIORKA_SUPERVISED=1", "VIORKA_UPDATE_PHASE="+phase)
@@ -161,7 +172,7 @@ func releaseLock(dir string) error {
 	if err == nil && dst == journalName {
 		// Reclaim flash after an expired download or a failure before the
 		// switch. Only the owner of the update lock may discard staging files.
-		if platform.IsProcd() {
+		if platform.IsProcd() || containerUpdate() {
 			for _, name := range []string{".agent-next", ".agent-next.partial"} {
 				if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 					slog.Warn("Agent update staging cleanup failed", "error", err)
@@ -185,7 +196,7 @@ func linkReplace(src, dst string) error {
 		return err
 	}
 	if err := os.Link(src, tmp); err != nil {
-		if !platform.IsProcd() || !(errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EXDEV)) {
+		if !(platform.IsProcd() || containerUpdate()) || !(errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EXDEV)) {
 			return err
 		}
 		if err := copyProcdBinary(src, tmp, info, filepath.Base(dst) == "viorka-agent.previous"); err != nil {
@@ -268,6 +279,9 @@ func (s *supervisor) apply(ctx context.Context, r receipt) error {
 		slog.Warn("Agent update preparation failed", "stage", r.Diagnostic.Stage, "reason", r.Diagnostic.Reason)
 		return r.save(s.dir, "update_failed")
 	}
+	if containerUpdate() && !serviceMatches(ctx) {
+		return r.fail(s.dir, "update_failed", "prepare", "service")
+	}
 	return s.activate(ctx, r)
 }
 func (s *supervisor) activate(ctx context.Context, r receipt) error {
@@ -287,6 +301,7 @@ func (s *supervisor) activate(ctx context.Context, r receipt) error {
 		return err
 	}
 	s.worker.stop()
+	s.worker = nil
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -324,22 +339,40 @@ func Supervise(ctx context.Context) error {
 	if os.Geteuid() != 0 {
 		return errors.New("managed supervisor requires root")
 	}
+	if containerUpdate() || managed.ContainerSupported() {
+		if !containerUpdate() || !SignedBuild() {
+			return errors.New("unverified container update supervisor")
+		}
+		if err := managed.ClaimContainerAgent(true); err != nil {
+			return fmt.Errorf("claim container supervisor: %w", err)
+		}
+		if !serviceMatches(ctx) {
+			return errors.New("unverified container update service")
+		}
+	}
 	if platform.IsProcd() {
 		self, err := os.Readlink("/proc/self/exe")
 		if err != nil || self != supervisorPath || os.Getppid() != 1 || !platform.SupportsUpdateSupervisor() || !SignedBuild() {
 			return errors.New("unverified procd update supervisor")
 		}
 	}
-	lock, err := os.OpenFile(filepath.Join(installDir, ".supervisor-lock"), os.O_CREATE|os.O_RDWR, 0600)
+	lock, err := os.OpenFile(filepath.Join(installDir, ".supervisor-lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
+	info, err := lock.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Sys().(*syscall.Stat_t).Uid != 0 || info.Sys().(*syscall.Stat_t).Nlink != 1 {
+		return errors.New("unsafe supervisor lock")
+	}
 	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return fmt.Errorf("supervisor already active: %w", err)
 	}
 	s := supervisor{dir: installDir}
 	defer func() { s.worker.stop() }()
+	if containerUpdate() {
+		return s.runContainer(ctx)
+	}
 	// The service always starts this installer-owned binary, including after a
 	// failed trial. In steady state exec leaves only the Agent at the service PID.
 	for {
@@ -370,6 +403,62 @@ func Supervise(ctx context.Context) error {
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+	}
+}
+
+// A container has no init service to regain control after exec. Keep the
+// independently installed launcher as the lease holder. No automatic retry on
+// worker exit (in particular after permanent identity or TLS rejection).
+func (s *supervisor) runContainer(ctx context.Context) error {
+	wake := make(chan os.Signal, 1)
+	signal.Notify(wake, syscall.SIGUSR1)
+	defer signal.Stop(wake)
+	for {
+		r, err := readReceipt(s.dir)
+		if err != nil {
+			return err
+		}
+		switch r.Phase {
+		case "":
+			// The installer uses a directory. A supervisor link without its
+			// receipt cannot tell us whether the active image is still on trial.
+			if target, err := os.Readlink(filepath.Join(s.dir, ".install-lock")); err == nil && target == journalName {
+				return errors.New("missing container update receipt")
+			}
+		case "pending":
+			if s.worker == nil {
+				// A stale deadline may fail before the old Agent is ready.
+				// Only trial and restoration workers wait for a specific phase.
+				s.worker, err = startWorker(s.dir, "")
+				if err != nil {
+					return err
+				}
+			}
+			err = s.apply(ctx, r)
+		case "trial", "restoring":
+			// Never execute a possibly broken candidate before recovery.
+			err = s.recover(ctx, r)
+		}
+		if err != nil {
+			return err
+		}
+		if err := releaseLock(s.dir); err != nil {
+			return err
+		}
+		if s.worker == nil {
+			s.worker, err = startWorker(s.dir, "")
+			if err != nil {
+				return err
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case err := <-s.worker.done:
+			s.worker = nil
+			return err
+		case <-wake:
 		}
 	}
 }
