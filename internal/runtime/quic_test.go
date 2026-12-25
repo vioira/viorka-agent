@@ -22,11 +22,12 @@ import (
 
 // Use the public test certificate from net/http/httptest and trust it only in
 // the disposable client. Production health checks always use system roots.
-func provisionTestCertificate(t *testing.T) (*x509.CertPool, string) {
+func provisionTestCertificate(t *testing.T) (*x509.CertPool, string, string) {
 	t.Helper()
 	root := t.TempDir()
 	t.Setenv("VIORKA_ENGINE_TLS_DIR", root)
-	if err := os.Mkdir(filepath.Join(root, "edge"), 0700); err != nil {
+	dir := versionDirectory("cert_edge", 1)
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
 	server := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
@@ -37,7 +38,7 @@ func provisionTestCertificate(t *testing.T) (*x509.CertPool, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	certPath, keyPath := certificatePaths("edge")
+	certPath, keyPath := filepath.Join(dir, "fullchain.pem"), filepath.Join(dir, "privkey.pem")
 	if err = os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw}), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +47,7 @@ func provisionTestCertificate(t *testing.T) (*x509.CertPool, string) {
 	}
 	pool := x509.NewCertPool()
 	pool.AddCert(leaf)
-	return pool, leaf.DNSNames[0]
+	return pool, leaf.DNSNames[0], fingerprint(leaf)
 }
 
 func TestNativeQUICInbounds(t *testing.T) {
@@ -54,7 +55,7 @@ func TestNativeQUICInbounds(t *testing.T) {
 	if client == "" {
 		t.Skip("requires VIORKA_TEST_SINGBOX")
 	}
-	roots, sni := provisionTestCertificate(t)
+	roots, sni, digest := provisionTestCertificate(t)
 	for _, tc := range []struct{ name, proto string }{{"sing-box", "hysteria2"}, {"sing-box", "tuic"}, {"xray", "hysteria2"}} {
 		t.Run(tc.name+"-"+tc.proto, func(t *testing.T) {
 			binary := client
@@ -79,12 +80,13 @@ func TestNativeQUICInbounds(t *testing.T) {
 			local := tcp.Addr().(*net.TCPAddr).Port
 			tcp.Close()
 			c := renderCommand(t, tc.name)
-			svc := &v1.EngineService{ID: "quic", Name: "quic", Enabled: true, ListenHost: "127.0.0.1", ListenPort: uint64(port), Protocol: tc.proto, Password: "test-only-quic-pass", CertificateID: "edge", ServerName: sni, ShortIds: []string{}}
+			version := uint64(1)
+			svc := &v1.EngineService{ID: "quic", Name: "quic", Enabled: true, ListenHost: "127.0.0.1", ListenPort: uint64(port), Protocol: tc.proto, Password: "test-only-quic-pass", CertificateID: "cert_edge", CertificateSource: "panel", CertificateVersion: &version, CertificateSHA256: digest, ServerName: sni, ShortIds: []string{}}
 			if tc.proto == "tuic" {
 				svc.Uuid = "12345678-1234-4234-8234-123456789012"
 			}
 			c.Services = []*v1.EngineService{svc}
-			cert, _ := certificatePaths("edge")
+			cert, _ := serviceCertificatePaths(svc)
 			raw, err := Render(c)
 			if err != nil {
 				t.Fatal(err)

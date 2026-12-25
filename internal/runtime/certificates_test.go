@@ -80,7 +80,7 @@ func TestPanelCertificateRotation(t *testing.T) {
 		return &v1.CertificateSyncCommand{CertificateID: "cert_edge", Version: version, LeafSHA256: fingerprint(cert), FullchainPem: string(chain), PrivkeyPem: string(private), Engines: []*v1.CertificateEngineTarget{}}, pair
 	}
 	makeCertificate := func(v uint64) (*v1.CertificateSyncCommand, tls.Certificate) {
-		return issue(v, x509.Certificate{DNSNames: []string{"one.example", "two.example"}})
+		return issue(v, x509.Certificate{DNSNames: []string{"one.example", "two.example", "*.jp.example", "jp.example"}})
 	}
 	old, pair1 := makeCertificate(1)
 	next, pair2 := makeCertificate(2)
@@ -125,15 +125,50 @@ func TestPanelCertificateRotation(t *testing.T) {
 			if r := m.SyncCertificate(t.Context(), material); r.ErrorCode != "cert_invalid_payload" || r.StagedVersion != 0 {
 				t.Fatal("staged unsuitable leaf", r.ErrorCode)
 			}
-			// Local aliases retain their existing TLS verifier; they still require a
-			// matching DNS name when a service supplies its SNI.
-			if err := verifyCertificate([]byte(material.FullchainPem), []byte(material.PrivkeyPem), "", ""); err != nil {
-				t.Fatal("changed local certificate preflight", err)
-			}
 		})
+	}
+	if err := verifyCertificate([]byte(old.FullchainPem), []byte(old.PrivkeyPem), "one.example", ""); err == nil {
+		t.Fatal("accepted an unpinned certificate")
 	}
 	if r := m.SyncCertificate(t.Context(), old); r.ErrorCode != "" || r.StagedVersion != 1 || r.ActiveVersion != 0 {
 		t.Fatalf("stage: %+v", r)
+	}
+	// Check the actual QUIC handshake for a service-specific DNS name on a
+	// shared certificate, independently of the optional native engine fixtures.
+	for _, tc := range []struct{ protocol, name string }{
+		{"hysteria2", "osaka.jp.example"}, {"tuic", "jp.example"},
+	} {
+		t.Run(tc.protocol, func(t *testing.T) {
+			svc := &v1.EngineService{ID: "service", Name: "service", Enabled: true, Protocol: tc.protocol, ListenHost: "127.0.0.1", ListenPort: uint64(endpoints[0].LocalAddr().Port()), ServerName: tc.name, CertificateID: old.CertificateID, CertificateSource: "panel", CertificateVersion: &old.Version, CertificateSHA256: old.LeafSHA256, Password: "fixture"}
+			if tc.protocol == "tuic" {
+				svc.Uuid = "12345678-1234-4234-8234-123456789012"
+			}
+			cmd := renderCommand(t, "sing-box")
+			cmd.Services = []*v1.EngineService{svc}
+			cfg, err := Render(cmd)
+			if err != nil || !bytes.Contains(cfg, []byte(versionDirectory(old.CertificateID, 1))) || !bytes.Contains(cfg, []byte(tc.name)) {
+				t.Fatal("missing panel certificate path or SNI", err)
+			}
+			if err := validateCertificate(svc); err != nil {
+				t.Fatal(err)
+			}
+			if fp, err := probeCertificate(t.Context(), svc.ListenHost, svc); err != nil || fp != old.LeafSHA256 {
+				t.Fatal("unverified QUIC handshake", err)
+			}
+			for _, change := range []func(*v1.EngineService){
+				func(s *v1.EngineService) { s.ServerName = "nested.osaka.jp.example" },
+				func(s *v1.EngineService) { s.ServerName = "other.example" },
+				func(s *v1.EngineService) { s.CertificateSHA256 = next.LeafSHA256 },
+				func(s *v1.EngineService) { s.CertificateSource = "local" },
+				func(s *v1.EngineService) { s.CertificateVersion = nil },
+			} {
+				bad := *svc
+				change(&bad)
+				if validateCertificate(&bad) == nil {
+					t.Fatal("invalid panel certificate accepted")
+				}
+			}
+		})
 	}
 	info, err := os.Stat(filepath.Join(versionDirectory(old.CertificateID, 1), "privkey.pem"))
 	if err != nil || info.Mode().Perm() != 0600 {

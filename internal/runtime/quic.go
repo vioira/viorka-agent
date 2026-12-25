@@ -21,8 +21,7 @@ import (
 	"golang.org/x/net/quic"
 )
 
-// The administrator provisions this directory locally. Only a validated alias
-// crosses the wire. The engine reads the same files as the preflight check.
+// The Agent stores panel-synced certificate versions under this root.
 func certificateDirectory() string {
 	if dir := os.Getenv("VIORKA_ENGINE_TLS_DIR"); filepath.IsAbs(dir) {
 		return dir
@@ -39,11 +38,6 @@ func SupportsQUIC() bool {
 		}
 	}
 	return false
-}
-
-func certificatePaths(id string) (string, string) {
-	dir := filepath.Join(certificateDirectory(), id)
-	return filepath.Join(dir, "fullchain.pem"), filepath.Join(dir, "privkey.pem")
 }
 
 func readCertificateFile(path string, private bool) ([]byte, error) {
@@ -75,19 +69,17 @@ func readCertificateFile(path string, private bool) ([]byte, error) {
 }
 
 func serviceCertificatePaths(s *v1.EngineService) (string, string) {
-	if s.CertificateSource == "panel" {
-		dir := versionDirectory(s.CertificateID, *s.CertificateVersion)
-		return filepath.Join(dir, "fullchain.pem"), filepath.Join(dir, "privkey.pem")
-	}
-	return certificatePaths(s.CertificateID)
+	// EngineCommand.Validate requires a versioned panel certificate for every QUIC inbound.
+	dir := versionDirectory(s.CertificateID, *s.CertificateVersion)
+	return filepath.Join(dir, "fullchain.pem"), filepath.Join(dir, "privkey.pem")
 }
 
 func validateCertificate(s *v1.EngineService) error {
-	cert, key := serviceCertificatePaths(s)
-	dirs := []string{certificateDirectory(), filepath.Dir(cert)}
-	if s.CertificateSource == "panel" {
-		dirs = append(dirs, filepath.Dir(filepath.Dir(cert)), panelCertificateDirectory())
+	if s.CertificateSource != "panel" || !v1.ValidCertificateID(s.CertificateID) || s.CertificateVersion == nil || *s.CertificateVersion == 0 {
+		return errors.New("missing panel certificate reference")
 	}
+	cert, key := serviceCertificatePaths(s)
+	dirs := []string{certificateDirectory(), panelCertificateDirectory(), filepath.Dir(filepath.Dir(cert)), filepath.Dir(cert)}
 	for _, dir := range dirs {
 		if err := checkCertificateDirectory(dir); err != nil {
 			return err
@@ -117,46 +109,44 @@ func verifyCertificate(chain, secret []byte, sni, digest string) error {
 		}
 	}
 	now := time.Now()
-	if digest != "" {
-		if leaf.IsCA || len(leaf.DNSNames) == 0 || now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) {
-			return errors.New("invalid managed server certificate")
-		}
-		if fingerprint(leaf) != digest || len(pair.Certificate) > 8 {
-			return errors.New("invalid managed certificate chain")
-		}
-		// Panel publishes canonical PEM. Reject surrounding text, extra keys and
-		// unordered chains instead of allowing the TLS parser to ignore them.
-		var canonical []byte
-		child := leaf
-		for i, raw := range pair.Certificate {
-			if i > 0 {
-				parent, err := x509.ParseCertificate(raw)
-				if err != nil || child.CheckSignatureFrom(parent) != nil {
-					return errors.New("invalid managed certificate chain")
-				}
-				child = parent
+	if leaf.IsCA || len(leaf.DNSNames) == 0 || now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) {
+		return errors.New("invalid managed server certificate")
+	}
+	if fingerprint(leaf) != digest || len(pair.Certificate) > 8 {
+		return errors.New("invalid managed certificate chain")
+	}
+	// Panel publishes canonical PEM. Reject surrounding text, extra keys and
+	// unordered chains instead of allowing the TLS parser to ignore them.
+	var canonical []byte
+	child := leaf
+	for i, raw := range pair.Certificate {
+		if i > 0 {
+			parent, err := x509.ParseCertificate(raw)
+			if err != nil || child.CheckSignatureFrom(parent) != nil {
+				return errors.New("invalid managed certificate chain")
 			}
-			canonical = append(canonical, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: raw})...)
+			child = parent
 		}
-		block, rest := pem.Decode(secret)
-		if !bytes.Equal(chain, canonical) || block == nil || len(rest) != 0 || len(block.Headers) != 0 || !bytes.Equal(secret, pem.EncodeToMemory(block)) {
-			return errors.New("invalid managed certificate PEM")
-		}
-		// Validate the declared key format as the generic TLS parser also accepts
-		// private keys wrapped in an unrelated PEM label.
-		switch block.Type {
-		case "PRIVATE KEY":
-			_, err = x509.ParsePKCS8PrivateKey(block.Bytes)
-		case "RSA PRIVATE KEY":
-			_, err = x509.ParsePKCS1PrivateKey(block.Bytes)
-		case "EC PRIVATE KEY":
-			_, err = x509.ParseECPrivateKey(block.Bytes)
-		default:
-			return errors.New("invalid managed private key label")
-		}
-		if err != nil {
-			return errors.New("invalid managed private key encoding")
-		}
+		canonical = append(canonical, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: raw})...)
+	}
+	block, rest := pem.Decode(secret)
+	if !bytes.Equal(chain, canonical) || block == nil || len(rest) != 0 || len(block.Headers) != 0 || !bytes.Equal(secret, pem.EncodeToMemory(block)) {
+		return errors.New("invalid managed certificate PEM")
+	}
+	// Validate the declared key format as the generic TLS parser also accepts
+	// private keys wrapped in an unrelated PEM label.
+	switch block.Type {
+	case "PRIVATE KEY":
+		_, err = x509.ParsePKCS8PrivateKey(block.Bytes)
+	case "RSA PRIVATE KEY":
+		_, err = x509.ParsePKCS1PrivateKey(block.Bytes)
+	case "EC PRIVATE KEY":
+		_, err = x509.ParseECPrivateKey(block.Bytes)
+	default:
+		return errors.New("invalid managed private key label")
+	}
+	if err != nil {
+		return errors.New("invalid managed private key encoding")
 	}
 	pool := x509.NewCertPool()
 	for _, raw := range pair.Certificate[1:] {
@@ -202,7 +192,7 @@ func probeCertificate(ctx context.Context, host string, s *v1.EngineService) (st
 		}
 		digest := fingerprint(state.PeerCertificates[0])
 		observed.Store(&digest)
-		if s.CertificateSource == "panel" && digest != s.CertificateSHA256 {
+		if digest != s.CertificateSHA256 {
 			return errors.New("QUIC certificate fingerprint mismatch")
 		}
 		return nil

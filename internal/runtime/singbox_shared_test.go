@@ -126,7 +126,9 @@ func sharedSingboxFixture(t *testing.T, protocol, method string) (v1.EngineComma
 		g.Password = "personal-password"
 		s.PrivateKey, s.TargetHost, s.TargetPort, s.ShortIds = "", "", 0, nil
 		if v1.IsQUICInbound(protocol) {
-			s.CertificateID = "certificate"
+			version := uint64(1)
+			s.CertificateID, s.CertificateSource = "cert_shared", "panel"
+			s.CertificateVersion, s.CertificateSHA256 = &version, strings.Repeat("a", 64)
 		} else {
 			s.ServerName = ""
 		}

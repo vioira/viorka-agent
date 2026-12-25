@@ -21,17 +21,12 @@ func SupportsCertificateManagement(h Hello) bool {
 }
 
 func (s EngineService) validCertificateReference() bool {
-	switch s.CertificateSource {
-	case "", "local":
-		return (s.CertificateSource == "" || IsQUICInbound(s.Protocol)) &&
-			s.CertificateVersion == nil && s.CertificateSHA256 == ""
-	case "panel":
-		return IsQUICInbound(s.Protocol) && certificateID.MatchString(s.CertificateID) &&
-			s.CertificateVersion != nil && *s.CertificateVersion > 0 && *s.CertificateVersion <= 1<<53-1 &&
-			certificateDigest.MatchString(s.CertificateSHA256)
-	default:
-		return false
+	if !IsQUICInbound(s.Protocol) {
+		return s.CertificateSource == "" && s.CertificateID == "" && s.CertificateVersion == nil && s.CertificateSHA256 == ""
 	}
+	return s.CertificateSource == "panel" && ValidCertificateID(s.CertificateID) &&
+		s.CertificateVersion != nil && *s.CertificateVersion > 0 && *s.CertificateVersion <= 1<<53-1 &&
+		certificateDigest.MatchString(s.CertificateSHA256)
 }
 
 func (c EngineCommand) UsesPanelCertificate() bool {

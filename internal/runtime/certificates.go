@@ -17,7 +17,7 @@ import (
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
-// The reserved directory cannot collide with a legacy local certificate alias.
+// Each panel certificate has an immutable directory per version.
 func panelCertificateDirectory() string { return filepath.Join(certificateDirectory(), ".panel") }
 func versionDirectory(id string, version uint64) string {
 	return filepath.Join(panelCertificateDirectory(), id, "v"+strconv.FormatUint(version, 10))

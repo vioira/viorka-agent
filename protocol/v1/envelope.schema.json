@@ -2361,12 +2361,11 @@
         },
         "certificate_id": {
           "type": "string",
-          "pattern": "^[a-zA-Z0-9_-]{1,64}$"
+          "pattern": "^cert_[A-Za-z0-9_-]{1,59}$"
         },
         "certificate_source": {
           "type": "string",
           "enum": [
-            "local",
             "panel"
           ]
         },
@@ -2521,7 +2520,10 @@
             },
             "else": {
               "required": [
-                "certificate_id"
+                "certificate_id",
+                "certificate_source",
+                "certificate_version",
+                "certificate_sha256"
               ],
               "not": {
                 "required": [
@@ -2729,62 +2731,23 @@
         {
           "if": {
             "required": [
-              "certificate_source"
-            ]
-          },
-          "then": {
-            "required": [
-              "protocol",
-              "certificate_id"
+              "protocol"
             ],
             "properties": {
               "protocol": {
-                "type": "string",
                 "enum": [
                   "hysteria2",
                   "tuic"
                 ]
               }
             }
-          }
-        },
-        {
-          "if": {
-            "required": [
-              "certificate_source"
-            ],
-            "properties": {
-              "certificate_source": {
-                "const": "panel"
-              }
-            }
-          },
-          "then": {
-            "required": [
-              "certificate_version",
-              "certificate_sha256"
-            ],
-            "properties": {
-              "certificate_id": {
-                "type": "string",
-                "pattern": "^cert_[A-Za-z0-9_-]{1,59}$"
-              }
-            }
           },
           "else": {
-            "not": {
-              "anyOf": [
-                {
-                  "required": [
-                    "certificate_version"
-                  ]
-                },
-                {
-                  "required": [
-                    "certificate_sha256"
-                  ]
-                }
-              ]
+            "properties": {
+              "certificate_id": false,
+              "certificate_source": false,
+              "certificate_version": false,
+              "certificate_sha256": false
             }
           }
         },

@@ -21,7 +21,7 @@ func preflight(ctx context.Context, c, old v1.EngineCommand, running bool) error
 	}()
 	for _, s := range c.Services {
 		if !s.Enabled {
-			if s.CertificateSource == "panel" && validateCertificate(s) != nil {
+			if v1.IsQUICInbound(s.Protocol) && validateCertificate(s) != nil {
 				return errors.New("engine_invalid_config")
 			}
 			continue
@@ -51,7 +51,7 @@ func preflight(ctx context.Context, c, old v1.EngineCommand, running bool) error
 		}
 		if v1.IsQUICInbound(s.Protocol) {
 			if err := validateCertificate(s); err != nil {
-				reportReason(ctx, "节点证书不可用，请检查证书标识、文件权限、证书链和 SNI", nil)
+				reportReason(ctx, "面板证书不可用，请检查下发版本、文件权限、证书链和 SNI", nil)
 				return errors.New("engine_invalid_config")
 			}
 			continue

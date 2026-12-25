@@ -114,7 +114,7 @@ SOCKS5 与 HTTP 入口分别要求协商 `engine.inbound.socks5.v1` 和 `engine.
 
 ## QUIC 入站证书
 
-默认目录为 `/etc/viorka-agent/certificates`，可在 Agent 进程本地通过 `VIORKA_ENGINE_TLS_DIR` 指定其他绝对目录。每个证书标识对应一个子目录，例如 `edge`。将可信证书链保存为 `edge/fullchain.pem`，配对私钥保存为 `edge/privkey.pem`（0600）。目录由管理员管理，禁止组或其他用户写入，证书与私钥使用常规文件。本地证书的签发与续期由节点管理员负责。
+QUIC 入站只使用面板授权并下发的版本化证书。每个服务必须携带具体 SNI、`certificate_source=panel`、证书 ID、版本和叶证书 SHA-256 指纹。Agent 在 `/etc/viorka-agent/certificates` 下管理这些版本，可通过 `VIORKA_ENGINE_TLS_DIR` 指定其他绝对目录。目录禁止组或其他用户写入。
 
 Agent 在系统支持托管引擎且能绑定本机 UDP 时声明 `engine.inbound.hysteria2.v1` 和 `engine.inbound.tuic.v1`。应用前核验监听、证书链、SNI 和私钥配对，启动后验证本地 QUIC 握手。Hysteria2 支持 sing-box 和 Xray，TUIC v5 支持 sing-box。防火墙及 NAT 的公网 UDP 映射须单独验证。
 
