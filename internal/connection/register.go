@@ -27,7 +27,7 @@ func ReadRegistrationToken(parent context.Context, in io.Reader) (string, error)
 	}
 	done := make(chan result, 1)
 	go func() {
-		raw, err := io.ReadAll(io.LimitReader(in, 130))
+		raw, err := io.ReadAll(io.LimitReader(in, 512))
 		done <- result{raw, err}
 	}()
 	select {
@@ -41,8 +41,8 @@ func ReadRegistrationToken(parent context.Context, in io.Reader) (string, error)
 			return "", fmt.Errorf("read registration token: %w", res.err)
 		}
 		token := strings.TrimSpace(string(res.raw))
-		if len(res.raw) >= 130 || len(token) != 64 {
-			return "", fmt.Errorf("invalid enrollment token length")
+		if _, _, err := registrationInput(token); len(res.raw) >= 512 || err != nil {
+			return "", fmt.Errorf("invalid enrollment token or Panel User-Agent")
 		}
 		return token, nil
 	}
@@ -51,8 +51,9 @@ func ReadRegistrationToken(parent context.Context, in io.Reader) (string, error)
 // Register accepts single-node and batch tokens. Panel selects the binding flow.
 // Existing local identities require explicit replacement through Reenroll.
 func (c *Client) Register(ctx context.Context, token, name string) error {
+	token, ua, err := registrationInput(token)
 	name = strings.TrimSpace(name)
-	if len(token) != 64 || len(name) > 128 || !utf8.ValidString(name) || strings.ContainsFunc(name, unicode.IsControl) {
+	if err != nil || len(name) > 128 || !utf8.ValidString(name) || strings.ContainsFunc(name, unicode.IsControl) {
 		return fmt.Errorf("invalid registration parameters")
 	}
 	id, err := c.store.Identity(c.cfg.PanelURL, true)
@@ -86,12 +87,19 @@ func (c *Client) Register(ctx context.Context, token, name string) error {
 		NodeID          string `json:"node_id"`
 		ProtocolVersion string `json:"protocol_version"`
 	}
-	if err = c.post(ctx, "/api/v1/agents/register", request, &result); err != nil {
+	if err = c.postPanel(ctx, c.origin(), "/api/v1/agents/register", request, &result, ua); err != nil {
 		return err
 	}
 	if result.NodeID == "" || len(result.NodeID) > 128 || result.ProtocolVersion != v1.Version {
 		return fmt.Errorf("invalid registration response")
 	}
 	id.NodeID = result.NodeID
+	// Keep the provisional private key retryable until both writes succeed.
+	// The Panel accepts an exact token/key retry after a lost response.
+	if ua != "" {
+		if err := c.savePanelHeader(id.NodeID, 0, ua); err != nil {
+			return err
+		}
+	}
 	return c.store.Write("identity.json", id)
 }

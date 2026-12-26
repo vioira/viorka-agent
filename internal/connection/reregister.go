@@ -29,7 +29,8 @@ func (c *Client) Reenroll(ctx context.Context, token, node, origin string) error
 	if origin != "" && !validMigrationOrigin(origin) {
 		return fmt.Errorf("invalid replacement Panel origin")
 	}
-	if node == "" || len(node) > 128 || len(token) != 64 {
+	token, ua, err := registrationInput(token)
+	if node == "" || len(node) > 128 || err != nil {
 		return fmt.Errorf("invalid reenrollment parameters")
 	}
 	old, err := c.store.Identity(c.cfg.PanelURL, false)
@@ -85,7 +86,7 @@ func (c *Client) Reenroll(ctx context.Context, token, node, origin string) error
 		NodeID          string `json:"node_id"`
 		ProtocolVersion string `json:"protocol_version"`
 	}
-	if err = c.postAt(ctx, origin, "/api/v1/agents/enroll", map[string]string{"token": token, "public_key": base64.StdEncoding.EncodeToString(key), "protocol_version": v1.Version}, &result); err != nil {
+	if err = c.postPanel(ctx, origin, "/api/v1/agents/enroll", map[string]string{"token": token, "public_key": base64.StdEncoding.EncodeToString(key), "protocol_version": v1.Version}, &result, ua); err != nil {
 		return err
 	}
 	if result.NodeID != node || result.ProtocolVersion != v1.Version {
@@ -96,5 +97,11 @@ func (c *Client) Reenroll(ctx context.Context, token, node, origin string) error
 	}
 	pending.Identity.NodeID = node
 	// The pending key remains for an exact retry after a lost response or write failure.
-	return c.store.Write("identity.json", pending.Identity)
+	if err := c.store.Write("identity.json", pending.Identity); err != nil {
+		return err
+	}
+	if ua != "" {
+		return c.savePanelHeader(node, 0, ua)
+	}
+	return nil
 }

@@ -87,9 +87,6 @@ func parse(ctx context.Context, args []string, in io.Reader) (options, error) {
 			return opt, err
 		}
 		opt.token = token
-		if !regexp.MustCompile("^[0-9a-f]{64}$").MatchString(opt.token) {
-			return opt, errors.New("invalid registration token")
-		}
 	}
 	if opt.ca != "" && !filepath.IsAbs(opt.ca) {
 		return opt, errors.New("CA file must be an absolute path")
