@@ -413,6 +413,11 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 		if !v1.EngineVersionSupported(c.Name, old.Command.Version) {
 			return fail("engine_unsupported")
 		}
+		if operation == "engine.start" || operation == "engine.upgrade" {
+			if err := checkMasqueradeOrigins(ctx, old.Command); err != nil {
+				return fail(err.Error())
+			}
+		}
 		if operation == "engine.inspect" {
 			c.Version, r.Version = old.Command.Version, old.Command.Version
 		} else if operation != "engine.upgrade" && operation != "engine.install" && c.Version != old.Command.Version {

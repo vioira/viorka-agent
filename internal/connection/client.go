@@ -482,7 +482,7 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		capabilities = append(capabilities, v1.Hysteria2HoppingCapability)
 	}
 	if quicEnabled {
-		capabilities = append(capabilities, v1.Hysteria2Capability, v1.CertificateCapability)
+		capabilities = append(capabilities, v1.Hysteria2Capability, v1.Hysteria2OptionsCapability, v1.CertificateCapability)
 		if engineSelected("sing-box") {
 			capabilities = append(capabilities, v1.TUICCapability)
 		}
@@ -1146,6 +1146,9 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 				}
 				if d.Engine != nil && d.Engine.OutboundIpMode != "" && !proxyEnabled {
 					return connectionError("task", "outbound_ip_mode_unavailable", nil)
+				}
+				if d.Engine != nil && d.Engine.UsesHysteria2Options() && !quicEnabled {
+					return connectionError("task", "hysteria2_options_unavailable", nil)
 				}
 				if d.Engine != nil && d.Engine.UsesHopping() && !hoppingEnabled {
 					return connectionError("task", "hopping_unavailable", nil)

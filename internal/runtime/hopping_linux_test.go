@@ -232,7 +232,7 @@ func TestNativeHoppingClient(t *testing.T) {
 	cert, _ := serviceCertificatePaths(&v1.EngineService{CertificateID: "cert_edge", CertificateVersion: new(uint64(1))})
 	for _, p := range []uint64{24443, 24100, 24110, 24120} {
 		conf := &tls.Config{MinVersion: tls.VersionTLS13, ServerName: sni, NextProtos: []string{"h3"}, RootCAs: roots}
-		if err = dialQUIC(ctx, peer, p, conf); err != nil {
+		if err = dialQUIC(ctx, peer, p, conf, ""); err != nil {
 			t.Fatalf("QUIC on UDP %d: %v", p, err)
 		}
 		t.Logf("verified UDP %d", p)

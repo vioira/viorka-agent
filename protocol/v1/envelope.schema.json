@@ -2392,6 +2392,33 @@
         "admission_blocked": {
           "type": "boolean"
         },
+        "masquerade": {
+          "type": "string",
+          "enum": ["static", "proxy"]
+        },
+        "masquerade_url": {
+          "type": "string",
+          "maxLength": 269,
+          "pattern": "^https://[a-zA-Z0-9.-]+(:443)?/?$"
+        },
+        "masquerade_title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "masquerade_body": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        },
+        "obfs": {
+          "type": "string",
+          "const": "salamander"
+        },
+        "obfs_password": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
         "hopping_ports": {
           "type": "string",
           "maxLength": 191,
@@ -2814,8 +2841,35 @@
         },
         {
           "if": {
-            "required": [
-              "hopping_ports"
+            "anyOf": [
+              { "required": ["masquerade_title"] },
+              { "required": ["masquerade_body"] }
+            ]
+          },
+          "then": {
+            "required": ["masquerade"],
+            "properties": { "masquerade": { "const": "static" } }
+          }
+        },
+        {
+          "if": {
+            "required": ["masquerade"],
+            "properties": { "masquerade": { "const": "proxy" } }
+          },
+          "then": { "required": ["masquerade_url"] },
+          "else": { "not": { "required": ["masquerade_url"] } }
+        },
+        {
+          "if": { "required": ["obfs"] },
+          "then": { "required": ["obfs_password"] },
+          "else": { "not": { "required": ["obfs_password"] } }
+        },
+        {
+          "if": {
+            "anyOf": [
+              { "required": ["hopping_ports"] },
+              { "required": ["masquerade"] },
+              { "required": ["obfs"] }
             ]
           },
           "then": {

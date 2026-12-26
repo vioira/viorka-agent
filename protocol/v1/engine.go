@@ -8,6 +8,7 @@ import (
 	"errors"
 	"math"
 	"net/netip"
+	"net/url"
 	"regexp"
 	"strings"
 	"unicode"
@@ -37,6 +38,65 @@ func ValidRelayProbeResult(request *RelayProbe, result *RelayProbeResult) bool {
 }
 
 const Hysteria2Capability = "engine.inbound.hysteria2.v1"
+const Hysteria2OptionsCapability = "engine.inbound.hysteria2.options.v1"
+
+func (c EngineCommand) UsesHysteria2Options() bool {
+	for _, s := range c.Services {
+		if s != nil && (s.Masquerade != "" || s.Obfs != "") {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidHysteria2Options checks the non-secret settings shared by drafts and
+// engine commands. Page text is plain text, never a URL, path or HTML template.
+func ValidHysteria2Options(protocol, page, title, body, origin, obfs string) bool {
+	if page != "static" && (title != "" || body != "") || page != "proxy" && origin != "" ||
+		obfs != "" && obfs != "salamander" || protocol != "hysteria2" && (page != "" || obfs != "") {
+		return false
+	}
+	switch page {
+	case "":
+		return true
+	case "static":
+		return utf8.ValidString(title) && utf8.ValidString(body) &&
+			utf8.RuneCountInString(title) <= 80 && utf8.RuneCountInString(body) <= 400 &&
+			strings.IndexFunc(title, unicode.IsControl) < 0 &&
+			strings.IndexFunc(body, func(r rune) bool { return r != '\n' && unicode.IsControl(r) }) < 0
+	case "proxy":
+		return MasqueradeHost(origin) != ""
+	default:
+		return false
+	}
+}
+
+// MasqueradeHost accepts only a bare HTTPS DNS origin. Check resolved
+// addresses again on the host that will actually run the inbound.
+func MasqueradeHost(origin string) string {
+	if len(origin) > 269 || !strings.HasPrefix(origin, "https://") || strings.ContainsAny(origin, "?#") {
+		return ""
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.User != nil || u.Path != "" && u.Path != "/" || u.RawPath != "" ||
+		u.Host != u.Hostname() && u.Host != u.Hostname()+":443" || !RealityDNSName(u.Hostname()) {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	for _, suffix := range []string{".localhost", ".local", ".lan", ".internal", ".localdomain", ".arpa", ".onion", ".invalid", ".test", ".example"} {
+		if strings.HasSuffix(host, suffix) {
+			return ""
+		}
+	}
+	return host
+}
+
+var salamanderPassword = regexp.MustCompile("^[0-9a-f]{64}$")
+
+func ValidHysteria2ObfsPassword(password string) bool {
+	return salamanderPassword.MatchString(password)
+}
+
 const TUICCapability = "engine.inbound.tuic.v1"
 
 func IsQUICInbound(protocol string) bool { return protocol == "hysteria2" || protocol == "tuic" }
@@ -346,6 +406,11 @@ func (c EngineCommand) Validate(operation string) error {
 		}
 		a, e := netip.ParseAddr(s.ListenHost)
 		if e != nil || a.Zone() != "" || a.Is4In6() || a.IsMulticast() || s.ListenPort < 1 || s.ListenPort > 65535 {
+			return bad
+		}
+		if !ValidHysteria2Options(s.Protocol, s.Masquerade, s.MasqueradeTitle, s.MasqueradeBody, s.MasqueradeUrl, s.Obfs) ||
+			(s.Obfs == "") != (s.ObfsPassword == "") ||
+			s.Obfs != "" && (!ValidHysteria2ObfsPassword(s.ObfsPassword) || s.ObfsPassword == s.Password) {
 			return bad
 		}
 		if s.HoppingPorts != "" {

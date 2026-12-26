@@ -3,6 +3,7 @@ module github.com/vioira/viorka-agent
 go 1.26.0
 
 require (
+	github.com/apernet/hysteria/extras/v2 v2.14.1
 	github.com/coder/websocket v1.8.14
 	github.com/ebitengine/purego v0.11.3
 	github.com/google/nftables v0.3.0
@@ -18,3 +19,6 @@ require (
 	golang.org/x/sync v0.24.0 // indirect
 	golang.org/x/text v0.43.0 // indirect
 )
+
+// extras/obfs does not import core. Ignore the upstream workspace placeholder.
+exclude github.com/apernet/hysteria/core/v2 v2.0.0-00010101000000-000000000000

@@ -123,6 +123,14 @@ Agent 同时声明 `engine.certificate.v1`。Panel 在握手确认 `certificate_
 轮换任务按本地已发布引擎 ID、修订、运行意愿和服务集合核对，只改变证书引用。运行中的同一引擎只重启一次，每个已启用 QUIC 服务都须通过 SNI、证书链及 SHA-256 指纹握手验证。已停止的引擎更新配置并保持停止。任一引擎失败时，按相反顺序恢复本次已切换的同节点引擎。回退仅使用仍有效且未撤销的旧证书，运行中的服务重新握手后才报告恢复。执行中断后的同一任务报告 `cert_result_unknown`，面板可以用只读检查区分落盘版本、配置版本和实际握手指纹。
 
 
+### Hysteria2 网站伪装与流量混淆
+
+支持托管 QUIC 入站时，Agent 同时声明 `engine.inbound.hysteria2.options.v1`。未设置时保持原有配置。网站响应仅使用已经配置的 QUIC 监听，不额外启动 TCP 服务。
+
+- 静态页面通过引擎原生的 `masquerade` 字符串响应提供。标题和正文按纯文本转义，固定返回 HTML、禁止脚本执行。反代模式使用原生 HTTPS `proxy`，重写 Host，保留上游证书校验。
+- 反代只接受可信的 HTTPS 域名和默认端口。应用、启动和升级前拒绝本机、非公网或混合解析结果。运行时 DNS 由引擎重新解析，节点仍应通过出站策略限制敏感地址。
+- sing-box 使用 `obfs`，Xray 使用 `streamSettings.finalmask.udp`。两者均为 Salamander，密码独立于登录凭据。启用后本机 QUIC 健康检查与证书检查使用相同的封装，不降级到明文 QUIC。普通 HTTP/3 浏览器无法直接打开启用了混淆的伪装页面。
+
 ### Hysteria2 端口跳跃
 
 具备托管 QUIC、nftables 管理权限和连接跟踪的 Linux 节点可通告 `engine.inbound.hysteria2.port_hopping.v1`。Panel 下发的 `hopping_ports` 是已换算的节点 UDP 端口。每个服务最多 16 段，sing-box 和 Xray 各自仍只监听主端口。

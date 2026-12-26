@@ -9,14 +9,17 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
+	"html"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/apernet/hysteria/extras/v2/obfs"
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 	"golang.org/x/net/quic"
 )
@@ -165,18 +168,70 @@ func fingerprint(leaf *x509.Certificate) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// Both engines expose the same HTTP/3 response modes, with different JSON
+// field names. Never interpolate user input into a template or a file path.
+func hysteria2Masquerade(engine string, s *v1.EngineService) map[string]any {
+	rewrite, status := "rewrite_host", "status_code"
+	if engine == "xray" {
+		rewrite, status = "rewriteHost", "statusCode"
+	}
+	if s.Masquerade == "proxy" {
+		return map[string]any{"type": "proxy", "url": s.MasqueradeUrl, rewrite: true}
+	}
+	title, body := strings.TrimSpace(s.MasqueradeTitle), strings.TrimSpace(s.MasqueradeBody)
+	if title == "" {
+		title = "Welcome"
+	}
+	if body == "" {
+		body = "This website is under construction."
+	}
+	title = html.EscapeString(title)
+	body = strings.ReplaceAll(html.EscapeString(body), "\n", "<br>")
+	content := `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>` + title +
+		`</title></head><body><main><h1>` + title + `</h1><p>` + body + `</p></main></body></html>`
+	return map[string]any{
+		"type": "string", status: 200, "content": content,
+		"headers": map[string]string{"Content-Type": "text/html; charset=utf-8", "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'"},
+	}
+}
+
 func quicInbound(engine string, s *v1.EngineService) map[string]any {
 	cert, key := serviceCertificatePaths(s)
 	if engine == "xray" {
-		return map[string]any{"tag": s.ID, "listen": s.ListenHost, "port": s.ListenPort, "protocol": "hysteria",
+		hy := map[string]any{"version": 2}
+		stream := map[string]any{
+			"network": "hysteria", "hysteriaSettings": hy, "security": "tls",
+			"tlsSettings": map[string]any{"alpn": []string{"h3"}, "certificates": []any{map[string]any{"certificateFile": cert, "keyFile": key}}},
+		}
+		if s.Masquerade != "" {
+			hy["masquerade"] = hysteria2Masquerade(engine, s)
+		}
+		if s.Obfs != "" {
+			stream["finalmask"] = map[string]any{"udp": []any{map[string]any{
+				"type": s.Obfs, "settings": map[string]any{"password": s.ObfsPassword},
+			}}}
+		}
+		return map[string]any{
+			"tag": s.ID, "listen": s.ListenHost, "port": s.ListenPort, "protocol": "hysteria",
 			"settings":       map[string]any{"version": 2, "users": []any{map[string]any{"auth": s.Password}}},
-			"streamSettings": map[string]any{"network": "hysteria", "hysteriaSettings": map[string]any{"version": 2}, "security": "tls", "tlsSettings": map[string]any{"alpn": []string{"h3"}, "certificates": []any{map[string]any{"certificateFile": cert, "keyFile": key}}}}}
+			"streamSettings": stream,
+		}
 	}
 	user := map[string]any{"password": s.Password}
 	if s.Protocol == "tuic" {
 		user["uuid"] = s.Uuid
 	}
-	return map[string]any{"tag": s.ID, "type": s.Protocol, "listen": s.ListenHost, "listen_port": s.ListenPort, "users": []any{user}, "tls": map[string]any{"enabled": true, "server_name": s.ServerName, "alpn": []string{"h3"}, "certificate_path": cert, "key_path": key}}
+	inbound := map[string]any{
+		"tag": s.ID, "type": s.Protocol, "listen": s.ListenHost, "listen_port": s.ListenPort, "users": []any{user},
+		"tls": map[string]any{"enabled": true, "server_name": s.ServerName, "alpn": []string{"h3"}, "certificate_path": cert, "key_path": key},
+	}
+	if s.Masquerade != "" {
+		inbound["masquerade"] = hysteria2Masquerade(engine, s)
+	}
+	if s.Obfs != "" {
+		inbound["obfs"] = map[string]any{"type": s.Obfs, "password": s.ObfsPassword}
+	}
+	return inbound
 }
 
 func checkQUIC(ctx context.Context, host string, s *v1.EngineService) error {
@@ -197,14 +252,14 @@ func probeCertificate(ctx context.Context, host string, s *v1.EngineService) (st
 		}
 		return nil
 	}
-	err := dialQUIC(ctx, host, s.ListenPort, conf)
+	err := dialQUIC(ctx, host, s.ListenPort, conf, s.ObfsPassword)
 	if value := observed.Load(); value != nil {
 		return *value, err
 	}
 	return "", err
 }
 
-func dialQUIC(ctx context.Context, host string, port uint64, config *tls.Config) error {
+func dialQUIC(ctx context.Context, host string, port uint64, config *tls.Config, obfsPassword string) error {
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	ip := net.ParseIP(host)
@@ -217,8 +272,21 @@ func dialQUIC(ctx context.Context, host string, port uint64, config *tls.Config)
 	} else if !ip.IsLoopback() {
 		local = "0.0.0.0:0"
 	}
-	endpoint, err := quic.Listen(network, local, nil)
+	packet, err := (&net.ListenConfig{}).ListenPacket(ctx, network, local)
 	if err != nil {
+		return err
+	}
+	if obfsPassword != "" {
+		wrapped, err := obfs.WrapPacketConnSalamander(packet, []byte(obfsPassword))
+		if err != nil {
+			packet.Close()
+			return err
+		}
+		packet = wrapped
+	}
+	endpoint, err := quic.NewEndpoint(packet, nil)
+	if err != nil {
+		packet.Close()
 		return err
 	}
 	defer func() { cancel(); endpoint.Close(ctx) }()
