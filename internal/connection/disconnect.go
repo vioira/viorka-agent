@@ -8,6 +8,8 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -20,6 +22,27 @@ type connectionFailure struct {
 	phase, reason string
 	status        int
 	cause         error
+	retryAfter    time.Duration
+}
+
+// Only locally understood Panel registration and authentication codes may
+// reach a CLI error or structured log. Unknown responses keep their HTTP class.
+func knownPanelCode(code string) bool {
+	switch code {
+	case "engine_conflict", "engine_recovery_owned", "engine_recovery_occupied", "engine_recovery_ports",
+		"engine_recovery_expired", "engine_recovery_unsupported", "engine_forbidden", "engine_invalid",
+		"conflict", "unauthorized", "forbidden", "registration_limit_reached", "invalid_request", "not_found", "unavailable":
+		return true
+	}
+	return false
+}
+
+// Panel uses delta seconds. Keep the normal jittered backoff for invalid hints.
+func (e *connectionFailure) rateLimited(res *http.Response) {
+	e.reason = "rate_limited"
+	if seconds, err := strconv.ParseUint(res.Header.Get("Retry-After"), 10, 32); err == nil {
+		e.retryAfter = time.Duration(min(seconds, 60)) * time.Second
+	}
 }
 
 // IsUnauthorized identifies a terminal Panel HTTP 401 for interactive recovery.
@@ -61,6 +84,8 @@ func connectionReasonChinese(reason string) string {
 		return "请求的节点或资源不存在"
 	case "unavailable":
 		return "Panel 服务暂不可用"
+	case "rate_limited":
+		return "Panel 请求过于频繁，请稍后重试"
 	case "http_error":
 		return "Panel 或反向代理返回错误，响应中没有可识别的错误码"
 	case "tls_verification_failed":

@@ -9,6 +9,7 @@ import (
 
 	"github.com/vioira/viorka-agent/internal/config"
 	"github.com/vioira/viorka-agent/internal/state"
+	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
 // The bootstrap origin remains the namespace for local identity and traffic history.
@@ -73,17 +74,14 @@ func (c *Client) issueSession(ctx context.Context, id state.Identity) (sessionCr
 		return sessionCredential{}, connectionError("authentication", "invalid_challenge", nil)
 	}
 	sig := ed25519.Sign(ed25519.PrivateKey(id.PrivateKey), []byte(ch.Message))
-	var result struct {
-		Token     string    `json:"token"`
-		ExpiresAt time.Time `json:"expires_at"`
-	}
+	var result v1.SessionRenewed
 	if err := c.postAt(ctx, trusted, "/api/v1/agents/session", map[string]string{"challenge_id": ch.ID, "signature": base64.StdEncoding.EncodeToString(sig)}, &result); err != nil {
 		if target != trusted {
 			return sessionCredential{}, connectionError("migration", "session_unconfirmed", nil)
 		}
 		return sessionCredential{}, err
 	}
-	if len(result.Token) != 64 || !result.ExpiresAt.After(time.Now()) {
+	if !result.Valid(time.Now(), time.Time{}) {
 		return sessionCredential{}, connectionError("authentication", "invalid_session", nil)
 	}
 	return sessionCredential{Origin: target, Token: result.Token, ExpiresAt: result.ExpiresAt}, nil

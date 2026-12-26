@@ -66,10 +66,12 @@ CLI 换钥成功后，按原运行方式启动 Agent。OpenRC 使用 `rc-service
 1. 请求 `POST <trusted>/api/v1/agents/challenge`，附带 `Viorka-Agent-Origin` 请求头，并严格校验返回的签名正文。
    `viorka-agent-session-v1\n<origin>\n<node_id>\n<challenge_id>\n<expires_at>`
    且 `expires_at` 在当前时间之后、不超过 2 分钟。
-2. 用本地 Ed25519 私钥签名并向 `POST /api/v1/agents/session` 换取 64 字符短期 Bearer Token（要求服务端签发有效期大于 30 秒且不超过 16 分钟）。
+2. 用本地 Ed25519 私钥签名并向 `POST /api/v1/agents/session` 换取 64 位小写十六进制短期 Bearer Token（要求服务端签发有效期大于 30 秒且不超过 16 分钟）。
 3. 管理连接单独工作或承载全部 Telemetry v3 时，支持续期的 Panel 会在同一条 WSS 上发送 `system.session.challenge`。Agent 对绑定旧令牌、节点、Origin 和有效期的一次性挑战签名。Panel 校验后替换旧令牌，连接及遥测会话代际继续沿用。
 4. 未完成原地续期的会话在到期前 30 秒轮换连接。若签名回执丢失，重连时重新走 HTTPS 挑战。
 5. Agent 将会话凭证存于内存，重启后重新签名获取。遇到永久身份拒绝（`ErrIdentityRejected`）或 TLS 证书校验失败时停止重试并退出。恢复被撤销的身份需要显式注册。
+
+管理连接在 HTTPS 认证或 WSS 握手收到 HTTP 429 时按临时限流处理。重连等待时间取本地指数退避与 `Retry-After` 秒数（最多采用 60 秒）中的较大值，并加入随机抖动。普通 WSS 握手限流保留仍有效的会话，无需重新注册。反向代理应透传唯一的 `Authorization` 请求头，不要注入 `Cookie`、`Origin` 或查询参数。
 
 ## 删除旧节点后注册新节点
 

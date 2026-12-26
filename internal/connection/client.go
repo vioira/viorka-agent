@@ -169,29 +169,32 @@ func (c *Client) postAt(ctx context.Context, origin, path string, v, out any) er
 	}
 	res, err := c.http.Do(r)
 	if err != nil {
-		return err
+		return connectionError("authentication", connectionReason(err), err)
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		failure := &connectionFailure{phase: "authentication", reason: "http_error", status: res.StatusCode}
+		if res.StatusCode == http.StatusTooManyRequests {
+			failure.rateLimited(res)
+			return failure
+		}
 		if res.StatusCode == 401 || res.StatusCode == 403 {
 			failure.reason, failure.cause = "identity_rejected", ErrIdentityRejected
 		}
-		// Only expose the bounded error code, never the remote message/body.
+		// A syntactically valid remote code can itself be a credential.
 		body, readErr := io.ReadAll(io.LimitReader(res.Body, 16385))
 		var response struct {
 			Code string `json:"code"`
 		}
 		if readErr == nil && len(body) <= 16384 && json.Unmarshal(body, &response) == nil &&
-			len(response.Code) > 0 && len(response.Code) <= 64 &&
-			strings.Trim(response.Code, "abcdefghijklmnopqrstuvwxyz0123456789_") == "" {
+			knownPanelCode(response.Code) {
 			failure.reason = response.Code
 		}
 		return failure
 	}
 	b, err = io.ReadAll(io.LimitReader(res.Body, 16385))
 	if err != nil {
-		return err
+		return connectionError("authentication", "invalid_response", err)
 	}
 	if len(b) > 16384 {
 		return connectionError("authentication", "response_too_large", nil)
@@ -331,9 +334,14 @@ func (c *Client) RunWithReady(ctx context.Context, ready func() error) (runErr e
 		if time.Since(started) > time.Minute {
 			delay = time.Second
 		}
-		c.logConnectionEnd(err, time.Since(started), delay, false)
+		retry := delay
+		var failure *connectionFailure
+		if errors.As(err, &failure) {
+			retry = max(retry, failure.retryAfter)
+		}
+		c.logConnectionEnd(err, time.Since(started), retry, false)
 		j, _ := rand.Int(rand.Reader, big.NewInt(int64(delay/2)))
-		wait := time.NewTimer(delay + time.Duration(j.Int64()))
+		wait := time.NewTimer(retry + time.Duration(j.Int64()))
 		select {
 		case <-ctx.Done():
 			wait.Stop()
@@ -381,6 +389,11 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		status := 0
 		if res != nil {
 			status = res.StatusCode
+		}
+		if status == http.StatusTooManyRequests {
+			failure := &connectionFailure{phase: "dial", status: status}
+			failure.rateLimited(res)
+			return failure
 		}
 		if credential.Origin != "" && credential.Origin != c.origin() {
 			return connectionError("migration", "target_unavailable", nil)
