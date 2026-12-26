@@ -53,6 +53,7 @@ type incomingMessage struct {
 }
 
 type Client struct {
+	panelHeader             atomic.Pointer[panelHeader]
 	engineWork              *engineWork
 	supportsEngines         func() bool
 	serviceMeters           *managed.Managed
@@ -137,19 +138,26 @@ func newClient(cfg config.Local, s *state.Store, supportsEngines func() bool) (*
 		}
 	}
 	addresses := collector.NewPublicIPs(cfg.DNSFallbackServers...).WithBudget(probeBudget)
-	return &Client{
+	client := &Client{
 		cfg: cfg, store: s, logLevel: level, telemetryEnabled: cfg.TelemetryV3,
 		addresses: addresses, probeBudget: probeBudget, inventory: collector.NewInventory(addresses).SampleEvery,
 		supportsEngines: supportsEngines,
 		logger:          slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})),
 		http:            &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-	}, nil
+	}
+	if err := client.loadPanelHeader(); err != nil {
+		return nil, err
+	}
+	return client, nil
 }
 func (c *Client) Close() { c.http.CloseIdleConnections() }
 func (c *Client) post(ctx context.Context, path string, v, out any) error {
 	return c.postAt(ctx, c.origin(), path, v, out)
 }
 func (c *Client) postAt(ctx context.Context, origin, path string, v, out any) error {
+	return c.postPanel(ctx, origin, path, v, out, "")
+}
+func (c *Client) postPanel(ctx context.Context, origin, path string, v, out any, registrationUA string) error {
 	if !config.ValidPanelOrigin(origin) {
 		return fmt.Errorf("invalid Panel origin")
 	}
@@ -164,34 +172,38 @@ func (c *Client) postAt(ctx context.Context, origin, path string, v, out any) er
 		return err
 	}
 	r.Header.Set("Content-Type", "application/json")
+	c.setPanelHeader(r.Header, registrationUA)
 	if path == "/api/v1/agents/challenge" {
 		r.Header.Set("Viorka-Agent-Origin", origin)
 	}
 	res, err := c.http.Do(r)
 	if err != nil {
-		return err
+		return connectionError("authentication", connectionReason(err), err)
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		failure := &connectionFailure{phase: "authentication", reason: "http_error", status: res.StatusCode}
+		if res.StatusCode == http.StatusTooManyRequests {
+			failure.rateLimited(res)
+			return failure
+		}
 		if res.StatusCode == 401 || res.StatusCode == 403 {
 			failure.reason, failure.cause = "identity_rejected", ErrIdentityRejected
 		}
-		// Only expose the bounded error code, never the remote message/body.
+		// A syntactically valid remote code can itself be a credential.
 		body, readErr := io.ReadAll(io.LimitReader(res.Body, 16385))
 		var response struct {
 			Code string `json:"code"`
 		}
 		if readErr == nil && len(body) <= 16384 && json.Unmarshal(body, &response) == nil &&
-			len(response.Code) > 0 && len(response.Code) <= 64 &&
-			strings.Trim(response.Code, "abcdefghijklmnopqrstuvwxyz0123456789_") == "" {
+			knownPanelCode(response.Code) {
 			failure.reason = response.Code
 		}
 		return failure
 	}
 	b, err = io.ReadAll(io.LimitReader(res.Body, 16385))
 	if err != nil {
-		return err
+		return connectionError("authentication", "invalid_response", err)
 	}
 	if len(b) > 16384 {
 		return connectionError("authentication", "response_too_large", nil)
@@ -331,9 +343,14 @@ func (c *Client) RunWithReady(ctx context.Context, ready func() error) (runErr e
 		if time.Since(started) > time.Minute {
 			delay = time.Second
 		}
-		c.logConnectionEnd(err, time.Since(started), delay, false)
+		retry := delay
+		var failure *connectionFailure
+		if errors.As(err, &failure) {
+			retry = max(retry, failure.retryAfter)
+		}
+		c.logConnectionEnd(err, time.Since(started), retry, false)
 		j, _ := rand.Int(rand.Reader, big.NewInt(int64(delay/2)))
-		wait := time.NewTimer(delay + time.Duration(j.Int64()))
+		wait := time.NewTimer(retry + time.Duration(j.Int64()))
 		select {
 		case <-ctx.Done():
 			wait.Stop()
@@ -375,12 +392,22 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		}()
 	}
 	dialCtx, stop := context.WithTimeout(ctx, 15*time.Second)
-	conn, res, err := websocket.Dial(dialCtx, "wss"+strings.TrimPrefix(c.credentialOrigin(credential), "https")+"/api/v1/agents/ws", &websocket.DialOptions{HTTPClient: c.http, HTTPHeader: http.Header{"Authorization": []string{"Bearer " + token}}})
+	headers := http.Header{"Authorization": []string{"Bearer " + token}}
+	c.setPanelHeader(headers, "")
+	conn, res, err := websocket.Dial(dialCtx, "wss"+strings.TrimPrefix(c.credentialOrigin(credential), "https")+"/api/v1/agents/ws", &websocket.DialOptions{HTTPClient: c.http, HTTPHeader: headers})
 	stop()
 	if err != nil {
 		status := 0
 		if res != nil {
 			status = res.StatusCode
+		}
+		if status == http.StatusPreconditionFailed {
+			return &connectionFailure{phase: "dial", reason: "user_agent_required", status: status}
+		}
+		if status == http.StatusTooManyRequests {
+			failure := &connectionFailure{phase: "dial", status: status}
+			failure.rateLimited(res)
+			return failure
 		}
 		if credential.Origin != "" && credential.Origin != c.origin() {
 			return connectionError("migration", "target_unavailable", nil)
@@ -415,7 +442,7 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		}
 		return nil
 	}
-	capabilities := []string{"node.inspect", "node.inventory.v1", v1.OriginMigrationCapability, v1.SessionRenewalCapability, v1.CalibrationErrorsCapability}
+	capabilities := []string{"node.inspect", "node.inventory.v1", v1.OriginMigrationCapability, v1.PanelUserAgentCapability, v1.SessionRenewalCapability, v1.CalibrationErrorsCapability}
 	managedEnabled := !c.cfg.ProbeOnly && c.supportsEngines != nil && c.supportsEngines()
 	if managedEnabled {
 		capabilities = append(capabilities, v1.RealityProbeCapability)
@@ -948,6 +975,12 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 		case message := <-incoming:
 			incomingBytes.Add(-message.bytes)
 			e := message.envelope
+			if e.Type == v1.PanelUserAgentType {
+				if err := c.applyPanelHeader(e, id.NodeID, send); err != nil {
+					return err
+				}
+				continue
+			}
 			if e.Type == v1.SessionRenewalChallengeType || e.Type == v1.SessionRenewedType {
 				if c.telemetryEnabled && (!telemetry.applied || telemetry.awaitingActivation) {
 					return connectionError("session", "unnegotiated_session_renewal", nil)

@@ -35,8 +35,10 @@ func main() {
     if status == "" { expected += " --registration" }
     if status != "registered" {
         expected += " --token-stdin"
-        b, err := io.ReadAll(io.LimitReader(os.Stdin, 130))
-        if err != nil || strings.TrimSpace(string(b)) != strings.Repeat("a", 64) {
+        b, err := io.ReadAll(io.LimitReader(os.Stdin, 512))
+        want := strings.Repeat("a", 64)
+        if os.Getenv("VIORKA_FIXTURE_HEADER") == "1" { want += "." + strings.Repeat("41", 192) }
+        if err != nil || strings.TrimSpace(string(b)) != want {
             fmt.Fprintln(os.Stderr, "Fixture received invalid registration token on stdin")
             os.Exit(3)
         }
@@ -85,9 +87,16 @@ func main() {
     }
 '@
     $run = [scriptblock]::Create($script.Substring(0,$start) + $fakeDownload + "`n" + $script.Substring($end))
-    foreach ($scenario in @('hash','version','good','bom')) {
+    foreach ($scenario in @('hash','version','good','header','bom')) {
         $badHash = $scenario -eq 'hash'
         $tag = if ($scenario -eq 'version') { 'v1.2.4' } else { 'v1.2.3' }
+        $stdinToken = 'a' * 64
+        $env:VIORKA_FIXTURE_HEADER = '0'
+        if ($scenario -eq 'header') {
+            Remove-Item -LiteralPath $marker
+            $env:VIORKA_FIXTURE_HEADER = '1'
+            $stdinToken += '.' + ('41' * 192)
+        }
         if ($scenario -eq 'bom') {
             Remove-Item -LiteralPath $marker
             # Exercise both .NET Framework's stdin writer and PowerShell's pipeline encoding.
@@ -95,7 +104,7 @@ func main() {
             [Console]::InputEncoding = $OutputEncoding
         }
         try {
-            ('a' * 64) | & $run -Url 'https://panel.test' -Version $tag -Registration -TokenStdin
+            $stdinToken | & $run -Url 'https://panel.test' -Version $tag -Registration -TokenStdin
             if ($scenario -in @('hash','version')) { throw 'Bad candidate accepted' }
         } catch {
             if (($scenario -eq 'hash' -and $_.Exception.Message -eq 'SHA-256 mismatch.') -or
@@ -126,6 +135,7 @@ func main() {
 } finally {
     [Console]::InputEncoding = $originalInputEncoding
     $OutputEncoding = $originalOutputEncoding
+    Remove-Item Env:VIORKA_FIXTURE_HEADER -ErrorAction SilentlyContinue
     Remove-Item Env:VIORKA_FIXTURE_STATUS -ErrorAction SilentlyContinue
     Remove-Item Env:VIORKA_FIXTURE_MARKER -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $dir -Recurse -Force

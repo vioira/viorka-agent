@@ -24,6 +24,7 @@ viorka-agent config-check --config /root/.viorka-agent/agent.json --registration
 
 | 字段 | 类型 | 必填 | 默认值 | 校验规则与说明 |
 | --- | --- | --- | --- | --- |
+| `panel_user_agent` | `string` | 否 | 空 | 仅引导 Panel HTTPS 与 WSS，可在首次连接前指定。保存过面板下发的策略后以后者优先。 |
 | `panel_url` | `string` | 是 | 无 | 必须为 `https://` Origin，包含有效主机名或 IP 地址，IPv6 使用方括号。可选端口为 1–65535。禁止用户信息、路径及查询或片段分隔符，包括末尾单独的 `?` 和 `#` |
 | `node_name` | `string` | 是 | 无 | 非空白字符串，作为本地启动标签 |
 | `state_dir` | `string` | 是 | 无 | 非空白路径，存放身份、设置、账本与任务 Journal |
@@ -141,6 +142,7 @@ Panel 协商 `node.tcp_probe.settings.v2` 后，可通过 `TelemetrySettings.tcp
 | 层级 | 来源 | 存储位置与权限 | 说明 |
 | --- | --- | --- | --- |
 | Bootstrap | 本地运维/安装器 | `agent.json`（`0600`） | Panel 初始地址、状态路径与本地运行参数 |
+| Panel User-Agent | 安装引导或已认证 WSS 下发 | `<state_dir>/panel-user-agent.json`（Unix `0600`） | 初始 Panel 地址、节点 ID、修订与请求头值 |
 | Identity | 本地生成 + 注册响应 | `<state_dir>/identity.json`（`0600`） | Ed25519 私钥、`node_id`、`panel_url`、`active_origin` |
 | Remote Settings | Panel `node.settings.v3` | `<state_dir>/node-telemetry-settings.json` 或带并发字段的 `<state_dir>/node-telemetry-settings-concurrency.json`（`0600`） | 单调 `revision`、采集/上报周期、日志等级、流量与探测设置 |
 | Traffic Ledger | Agent 本地采集与校准 | `<state_dir>/traffic.dat`（`0600`） | 带 SHA-256 校验的月计费周期累计、日流量与校准幂等记录 |
@@ -152,6 +154,12 @@ Panel 协商 `node.tcp_probe.settings.v2` 后，可通过 `TelemetrySettings.tcp
 - Unix 使用当前用户所有的 `0700` 目录，拒绝末级符号链接。`agent.lock` 使用非阻塞排他 `flock`。写入时先同步同目录的 `.pending-*`，原子替换后再同步目录。
 - Unix 使用 `O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC` 打开文件，按文件描述符检查普通文件、精确 `0600`、单硬链接及当前 UID。Windows 通过文件句柄检查类型、硬链接数、所有者及私有 DACL，拒绝路径重解析点。系统服务目录仅允许 SYSTEM 和本地管理员组访问。使用 `LockFileEx` 独占状态，写入后同步并用 `MoveFileEx` 写穿替换。表中八进制权限仅适用于 Unix。
 - 两份遥测设置快照各自上限为 64 KiB，`traffic.dat` 上限为 256 KiB。身份与任务 Journal 等通用状态文件上限为 4 MiB。文件损坏或不满足访问限制时保留原文件。
+
+### 全局节点 User-Agent
+
+默认沿用 HTTP 客户端的请求头。需手工引导时，`panel_user_agent` 可填 1 到 192 个可打印 ASCII 字符，禁止首尾空格、双引号与反斜杠。已有面板策略时修改启动配置不会覆盖它。仅 Panel 的注册、挑战、会话及 WSS 握手使用此头，下载更新、探针和第三方请求不使用它。
+
+支持 `panel.user_agent.v1` 的 Agent 会在已认证 WSS 接收全局修订。保存成功后以新值重新连接，重复下发相同值不触发重连。旧修订或同一修订不同值会被拒绝。面板关闭已配置的策略时下发空值，恢复默认请求头。不要将状态文件复制到其他节点。
 
 ## 4. Panel 公开地址迁移（`panel.origin.v1`）
 

@@ -6,6 +6,12 @@ Agent 使用每节点独立的 Ed25519 密钥对与短期 Challenge-Response 会
 
 注册时**必须通过 `--token-stdin` 从标准输入提供 64 字符令牌**，禁止在 CLI 参数、URL query 或日志中暴露令牌。`register` 与原生探针安装命令 `probe-install` 最多等待读取令牌 30 秒，收到 `SIGINT` 或 `SIGTERM` 时取消等待。单次注册 HTTP 请求另有 30 秒超时。
 
+### 面板强制校验 User-Agent 时
+
+优先使用新版 Panel 生成的安装命令。普通 64 位十六进制注册令牌继续有效。强制模式下命令用标准输入传入一行 `<64 位令牌>.<UA 的 ASCII 字节小写十六进制编码>`，单节点、批量和显式重新注册共用此格式。只把原始令牌放入注册请求体，解码后的 UA 只作为 Panel 请求头。编码可逆，整条命令、脚本历史和剪贴板都应当作敏感信息处理。手动部署也可在首次连接前使用 [本地启动配置](CONFIGURATION.md#全局节点-user-agent) 指定 UA 并继续使用普通令牌。
+
+旧 Panel 不下发该能力。存量节点先升级 Agent，在面板观察模式下完成一次 WSS 同步并确认回连，再开启强制模式。收到 HTTP 412 时核对 UA 策略。离线期间旧值已停用时，应先调整 Cloudflare 规则并切回观察模式，让节点重新连接和同步，无须删除身份。代理返回 403 后若 Agent 已停止，请修正规则再启动。
+
 ### 单节点与批量自动注册
 
 ```bash
@@ -66,10 +72,12 @@ CLI 换钥成功后，按原运行方式启动 Agent。OpenRC 使用 `rc-service
 1. 请求 `POST <trusted>/api/v1/agents/challenge`，附带 `Viorka-Agent-Origin` 请求头，并严格校验返回的签名正文。
    `viorka-agent-session-v1\n<origin>\n<node_id>\n<challenge_id>\n<expires_at>`
    且 `expires_at` 在当前时间之后、不超过 2 分钟。
-2. 用本地 Ed25519 私钥签名并向 `POST /api/v1/agents/session` 换取 64 字符短期 Bearer Token（要求服务端签发有效期大于 30 秒且不超过 16 分钟）。
+2. 用本地 Ed25519 私钥签名并向 `POST /api/v1/agents/session` 换取 64 位小写十六进制短期 Bearer Token（要求服务端签发有效期大于 30 秒且不超过 16 分钟）。
 3. 管理连接单独工作或承载全部 Telemetry v3 时，支持续期的 Panel 会在同一条 WSS 上发送 `system.session.challenge`。Agent 对绑定旧令牌、节点、Origin 和有效期的一次性挑战签名。Panel 校验后替换旧令牌，连接及遥测会话代际继续沿用。
 4. 未完成原地续期的会话在到期前 30 秒轮换连接。若签名回执丢失，重连时重新走 HTTPS 挑战。
 5. Agent 将会话凭证存于内存，重启后重新签名获取。遇到永久身份拒绝（`ErrIdentityRejected`）或 TLS 证书校验失败时停止重试并退出。恢复被撤销的身份需要显式注册。
+
+管理连接在 HTTPS 认证或 WSS 握手收到 HTTP 429 时按临时限流处理。重连等待时间取本地指数退避与 `Retry-After` 秒数（最多采用 60 秒）中的较大值，并加入随机抖动。普通 WSS 握手限流保留仍有效的会话，无需重新注册。反向代理应透传唯一的 `Authorization` 请求头，不要注入 `Cookie`、`Origin` 或查询参数。
 
 ## 删除旧节点后注册新节点
 

@@ -137,8 +137,17 @@ main() {
         fi
     }
     validate_token() {
-        [ "${#enrollment_token}" -eq 64 ] || fail '注册令牌格式无效。'
-        case "$enrollment_token" in *[!a-f0-9]*) fail '注册令牌格式无效。' ;; esac
+        reg_token=${enrollment_token%%.*}
+        [ "${#reg_token}" -eq 64 ] || fail '注册令牌格式无效。'
+        case "$reg_token" in *[!a-f0-9]*) fail '注册令牌格式无效。' ;; esac
+        if [ "$reg_token" != "$enrollment_token" ]; then
+            [ "$token_stdin" -eq 1 ] || fail '带节点请求头的注册信息仅支持 --token-stdin。'
+            reg_ua=${enrollment_token#*.}
+            case "$reg_ua" in ''|*[!a-f0-9]*) fail '节点请求头格式无效。' ;; esac
+            [ "${#reg_ua}" -le 384 ] && [ $((${#reg_ua} % 2)) -eq 0 ] || fail '节点请求头格式无效。'
+            unset reg_ua
+        fi
+        unset reg_token
     }
     reinstall_help() {
         cat >&2 <<'HELP'
@@ -1626,7 +1635,7 @@ update-supervisor') procd_template=supervised ;;
     [ "$probe_only" -eq 0 ] || [ -z "$engine_profile" ] || fail '此环境仅支持纯探针，请移除 --engine。'
     if [ "$token_stdin" -eq 1 ]; then
         [ "$token_supplied" -eq 0 ] || fail '--token 与 --token-stdin 不能同时使用。'
-        enrollment_token=$(dd bs=1 count=130 2>/dev/null) || fail '无法读取注册令牌。'
+        enrollment_token=$(dd bs=1 count=512 2>/dev/null) || fail '无法读取注册令牌。'
         token_supplied=1
     fi
     if [ "$token_supplied" -eq 1 ]; then validate_token; fi

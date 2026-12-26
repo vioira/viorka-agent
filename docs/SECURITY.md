@@ -13,7 +13,8 @@ Agent 常运行于具备较高权限的 VPS/NAT 节点。所有来自 Panel 或�
 | 路径穿越与符号链接逃逸 | 本地 `state_dir` 的末级目录及常规引擎操作使用的托管目录拒绝符号链接。`node-telemetry-settings.json`、`node-telemetry-settings-concurrency.json` 与 `traffic.dat` 使用 `O_RDONLY\|O_NOFOLLOW\|O_NONBLOCK\|O_CLOEXEC` 打开，并用 `fstat` 核验普通文件、精确 `0600`、所有者 UID 和单硬链接。Unix 的身份、任务 Journal 和锁文件同样按文件描述符检查，使用 `flock` 排他锁、临时文件、`fsync`、原子 `rename` 和目录 `fsync`。Windows 在创建目录与敏感文件时指定私有 DACL，拒绝重解析点、多硬链接、非受信所有者和额外授权，使用 `LockFileEx` 排他锁及 `MoveFileEx` 写穿替换 |
 | 误接管或破坏第三方服务 | Agent 安装器按模板、归属和权限核验自己的 `viorka-agent` 服务，拒绝 systemd drop-in 或 OpenRC `conf.d` 覆盖。托管引擎常规操作检查已有的 `engine_id` 与已读到的服务标记，安装前额外扫描常见第三方实例。注册快照和 `engine.recover` 校验完整服务模板，systemd 上另查 `FragmentPath` 与 `DropInPaths`。见 [引擎服务归属检查](RUNTIMES.md#第三方服务隔离) |
 | 供应链与恶意二进制替换 | 引擎二进制仅从固定 `engine-releases.json` HTTPS 来源下载并校验 SHA-256、ELF 头与 `version`；Agent 自更新额外验证构建期嵌入的 Ed25519 公钥签名 `.sig` |
-| 敏感凭据泄露 | 日志、诊断回执与错误消息自动脱敏，不输出注册令牌、Bearer Token、私钥、代理配置正文、下载签名 URL 或校验器原始输出 |
+| 节点请求头泄露 | 全局 User-Agent 仅作请求过滤，不能替代签名与短期会话。限制状态目录、安装命令、WAF 规则与代理访问日志的读取权限。回执仅发送修订与结果，禁止回显 UA。 |
+| 敏感凭据泄露 | 注册与会话错误只显示本地认可的错误码和固定说明，未知错误码按 HTTP 状态归类。日志、诊断回执与错误消息自动脱敏，不输出注册令牌、Bearer Token、私钥、代理配置正文、下载签名 URL 或校验器原始输出 |
 
 ## 2. 运行权限边界
 

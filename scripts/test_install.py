@@ -25,7 +25,7 @@ TOKEN = "a" * 64
 
 
 class InstallerTests(unittest.TestCase):
-    def run_install(self, failure="", extra=(), arch="x86_64", pinned=False, token_arg=False, retry=False, running=False, retry_failure="", reenroll=False, replacement=False, choice=None, locked_state=False, omit_url=False, retry_omit_url=False, registration=False, token_stdin=False, retry_latest=False, current_probe="", github_proxy="", expected_downloads=None, retry_ca=False, asset_arch=None, elf=None, hexdump=False, diagnostic=None, installer=ROOT / "install.sh"):
+    def run_install(self, failure="", extra=(), arch="x86_64", pinned=False, token_arg=False, retry=False, running=False, retry_failure="", reenroll=False, replacement=False, choice=None, locked_state=False, omit_url=False, retry_omit_url=False, registration=False, token_stdin=False, retry_latest=False, current_probe="", github_proxy="", expected_downloads=None, retry_ca=False, asset_arch=None, elf=None, hexdump=False, diagnostic=None, installer=ROOT / "install.sh", header=""):
         with tempfile.TemporaryDirectory(prefix="viorka-install-") as tmp:
             home = pathlib.Path(tmp) / 'home "quote" \\ slash'
             home.mkdir()
@@ -103,7 +103,12 @@ case "$1" in
    echo 'configuration format OK (connection not attempted)' ;;
  register)
    token=$(cat)
-   test "${#token}" -eq 64
+   if [ -n "${TEST_HEADER:-}" ]; then
+     test "${#token}" -eq $((65 + ${#TEST_HEADER}))
+     test "${token#*.}" = "$TEST_HEADER"
+   else
+     test "${#token}" -eq 64
+   fi
    if [ "$FAILURE" = enroll ]; then
      printf '{"node_id":"","private_key":"retained-key"}' > state/identity.json
      exit 1
@@ -184,7 +189,9 @@ else:
             if token_stdin:
                 args.append("--token-stdin")
                 env = dict(os.environ, HOME=str(home), PATH=f"{bin_dir}:{os.environ['PATH']}", FAILURE=failure, PAYLOAD=str(payload))
-                result = subprocess.run(args, input=(TOKEN + "\n").encode(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, start_new_session=True, timeout=15)
+                env["TEST_HEADER"] = header.encode().hex()
+                stdin = TOKEN + ("." + env["TEST_HEADER"] if header else "")
+                result = subprocess.run(args, input=(stdin + "\n").encode(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, start_new_session=True, timeout=15)
                 output = result.stdout
                 status = result.returncode << 8
             elif token_arg:
@@ -234,6 +241,9 @@ else:
                         os.waitpid(pid, 0)
                     os.close(fd)
             self.assertNotIn(TOKEN.encode(), output, "token leaked to terminal")
+            if header:
+                self.assertNotIn(header.encode(), output)
+                self.assertNotIn(header.encode().hex().encode(), output)
             if expected_downloads is not None:
                 log = payload.with_name("download-urls")
                 downloads = log.read_text().splitlines() if log.exists() else []
@@ -684,6 +694,11 @@ else:
         self.run_install(registration=True)
         self.run_install(registration=True, token_stdin=True)
         self.run_install(registration=True, token_stdin=True, failure="enroll")
+
+    def test_custom_header_registration_stdin(self):
+        self.run_install(token_stdin=True, header="A" * 192)
+        self.run_install(token_stdin=True, registration=True, header="Viorka/1.0 (test)")
+        self.run_install(extra=("--token=" + TOKEN + ".4142",))
 
     def test_token_argument_without_terminal(self):
         self.run_install(token_arg=True)

@@ -50,6 +50,7 @@ flowchart TB
 | 声明条件 | 能力标识 | 用途 |
 | --- | --- | --- |
 | 始终声明 | `node.inspect`、`node.inventory.v1`、`panel.origin.v1`、`system.session.renewal.v1` | 节点检查、OS 与公网 IP 资产上报、Panel 地址迁移、管理连接原地续期 |
+| 始终声明 | `panel.user_agent.v1` | 处理 `panel.user_agent`，以同修订的 `panel.user_agent_result` 确认并在值改变后重连 |
 | 全部发行平台 | `node.cpu_cores.v1` | Linux 读取 CPU 亲和掩码，原生探针使用 `runtime.NumCPU()` |
 | Linux `amd64`/`arm64`，非 DSM，签名构建且官方受管服务匹配 | `agent.update.v1` | Panel 触发的签名自更新与试运行回滚 |
 | Linux `amd64`/`arm64` + root + systemd、OpenRC 或无 init 容器，排除 DSM 与纯探针 | `engine.manage.v9`、`engine.endpoints.v1`、`engine.recovery.v1`，以及所选引擎支持的能力 | 托管引擎全生命周期、已发布公网入口备份、恢复核对。配置 `engine` 时声明 `engine.profile.<engine>.v1` |
@@ -84,6 +85,7 @@ Agent 自身数据与托管代理引擎目录物理隔离：
 | `<state_dir>/` | `0700` | Agent 私有状态目录（拒绝符号链接） |
 | `<state_dir>/agent.lock` | `0600` | 单实例内核 `flock` 锁文件 |
 | `<state_dir>/identity.json` | `0600` | Ed25519 私钥、`node_id`、`panel_url` 与 `active_origin` |
+| `<state_dir>/panel-user-agent.json` | `0600` | 当前节点专用的 Panel 请求头与策略修订，仅启用过此功能时存在 |
 | `<state_dir>/reenrollment.json` | `0600` | 显式换钥重注册时的幂等重试密钥缓存 |
 | `<state_dir>/node-telemetry-settings.json` | `0600` | 未携带并发字段的 Telemetry v3 设置快照 |
 | `<state_dir>/node-telemetry-settings-concurrency.json` | `0600` | 携带并发字段的完整设置快照，启动时使用两份快照中版本较高的一份 |
