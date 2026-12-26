@@ -295,7 +295,7 @@ func TestNativeProbeOnlyCommands(t *testing.T) {
 	if runtime.GOOS == "linux" {
 		t.Skip("native probe platforms only")
 	}
-	for _, cmd := range []string{"update-supervisor", "container-service", "uninstall-engine", "singbox-start", "realm-admission"} {
+	for _, cmd := range []string{"update-supervisor", "container-service", "uninstall-engine", "singbox-start", "realm-admission", "hy2-hopping"} {
 		var out, stderr bytes.Buffer
 		if Main([]string{cmd, "--supported"}, &out, &stderr) == 0 || out.Len() != 0 || stderr.Len() == 0 {
 			t.Fatalf("unsupported %s command", cmd)

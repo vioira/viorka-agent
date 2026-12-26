@@ -36,13 +36,13 @@ func Main(args []string, out, errOut io.Writer) int {
 	}
 	if platform.ProbeOnly() {
 		switch args[0] {
-		case "uninstall-engine", "singbox-start", "realm-admission", "container-service", "container-exec":
+		case "uninstall-engine", "singbox-start", "realm-admission", "hy2-hopping", "container-service", "container-exec":
 			fmt.Fprintln(errOut, "此平台仅支持纯探针，无法管理引擎或容器服务。")
 			return 1
 		}
 	}
 	switch args[0] {
-	case "container-service", "container-exec", "uninstall-engine", "singbox-start", "realm-admission", "windows-service":
+	case "container-service", "container-exec", "uninstall-engine", "singbox-start", "realm-admission", "hy2-hopping", "windows-service":
 		return platformCommand(args, out, errOut)
 	case "probe-install":
 		if probeInstaller == nil {

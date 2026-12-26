@@ -161,6 +161,17 @@ func platformCommand(args []string, out, errOut io.Writer) int {
 			return 1
 		}
 		return 0
+	case "hy2-hopping":
+		if len(args) != 2 || runtime.GOOS != "linux" || os.Geteuid() != 0 {
+			return 1
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := managed.RestoreHopping(ctx, args[1]); err != nil {
+			fmt.Fprintln(errOut, "Hysteria2 端口跳跃恢复失败")
+			return 1
+		}
+		return 0
 	case "realm-admission":
 		if len(args) != 1 || runtime.GOOS != "linux" || os.Geteuid() != 0 {
 			return 1

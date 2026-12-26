@@ -630,7 +630,7 @@ func (m *Managed) executeSingboxBatch(ctx context.Context, dir string, state man
 	return fail("engine_rollback_failed")
 }
 
-func (m *Managed) applySingboxSharedBase(ctx context.Context, dir string, state managedState, c v1.EngineCommand, r v1.EngineResult) v1.EngineResult {
+func (m *Managed) applySingboxSharedBase(ctx context.Context, dir string, state managedState, c v1.EngineCommand, r v1.EngineResult) (result v1.EngineResult) {
 	fail := func(code string) v1.EngineResult { r.ErrorCode = code; return r }
 	if c.SingboxMetering && probeSingboxMeter(ctx) != nil {
 		return fail("engine_dependency_missing")
@@ -667,6 +667,16 @@ func (m *Managed) applySingboxSharedBase(ctx context.Context, dir string, state 
 	}
 	if err := preflight(ctx, effectiveSingboxCommand(c, grants), effectiveSingboxCommand(state.Command, grants), wasRunning); err != nil {
 		return fail(err.Error())
+	}
+	undoHop, err := m.stageHopping(ctx, dir, state.EngineID, c, state.Command)
+	defer func() {
+		if result.ErrorCode != "" && !rollbackHopping(ctx, undoHop) {
+			result.ErrorCode = "engine_rollback_failed"
+			result.Status = "degraded"
+		}
+	}()
+	if err != nil {
+		return fail(hoppingFailure(ctx, err))
 	}
 	unit, err := readManagedUnit(m.unitPath("sing-box"))
 	if err != nil || !m.singboxUnitOwned(dir, unit) && (len(journal.Current.grants()) != 0 || !bytes.Equal(unit, m.unit("sing-box", dir))) {

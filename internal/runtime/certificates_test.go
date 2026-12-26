@@ -24,17 +24,9 @@ import (
 	"golang.org/x/net/quic"
 )
 
-// Isolate fallback roots in a child process. The real verifier and QUIC client
-// exercise their normal system trust checks without modifying the host trust store.
-func TestPanelCertificateRotation(t *testing.T) {
-	if os.Getenv("VIORKA_TEST_ROTATION_CHILD") == "" {
-		cmd := exec.Command(os.Args[0], "-test.run=^TestPanelCertificateRotation$")
-		cmd.Env = append(os.Environ(), "VIORKA_TEST_ROTATION_CHILD=1", "GODEBUG=x509usefallbackroots=1")
-		if output, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("rotation: %v\n%s", err, output)
-		}
-		return
-	}
+// Call only in a test subprocess with x509usefallbackroots enabled.
+func managedTestIssuer(t *testing.T) func(uint64, x509.Certificate) (*v1.CertificateSyncCommand, tls.Certificate) {
+	t.Helper()
 	pub, caKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -51,7 +43,7 @@ func TestPanelCertificateRotation(t *testing.T) {
 	roots := x509.NewCertPool()
 	roots.AddCert(authority)
 	x509.SetFallbackRoots(roots)
-	issue := func(version uint64, leaf x509.Certificate) (*v1.CertificateSyncCommand, tls.Certificate) {
+	return func(version uint64, leaf x509.Certificate) (*v1.CertificateSyncCommand, tls.Certificate) {
 		pub, key, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
 			t.Fatal(err)
@@ -79,6 +71,20 @@ func TestPanelCertificateRotation(t *testing.T) {
 		}
 		return &v1.CertificateSyncCommand{CertificateID: "cert_edge", Version: version, LeafSHA256: fingerprint(cert), FullchainPem: string(chain), PrivkeyPem: string(private), Engines: []*v1.CertificateEngineTarget{}}, pair
 	}
+}
+
+// Isolate fallback roots in a child process. The real verifier and QUIC client
+// exercise their normal system trust checks without modifying the host trust store.
+func TestPanelCertificateRotation(t *testing.T) {
+	if os.Getenv("VIORKA_TEST_ROTATION_CHILD") == "" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestPanelCertificateRotation$")
+		cmd.Env = append(os.Environ(), "VIORKA_TEST_ROTATION_CHILD=1", "GODEBUG=x509usefallbackroots=1")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("rotation: %v\n%s", err, output)
+		}
+		return
+	}
+	issue := managedTestIssuer(t)
 	makeCertificate := func(v uint64) (*v1.CertificateSyncCommand, tls.Certificate) {
 		return issue(v, x509.Certificate{DNSNames: []string{"one.example", "two.example", "*.jp.example", "jp.example"}})
 	}

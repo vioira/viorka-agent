@@ -128,6 +128,13 @@ func containerCommand(ctx context.Context, name string) (string, []string, error
 			return "", nil, err
 		}
 	}
+	if name == "sing-box" || name == "xray" {
+		if _, err := os.Lstat(filepath.Join(dir, hoppingFile)); !os.IsNotExist(err) {
+			if err := m.restoreHopping(ctx, name); err != nil {
+				return "", nil, err
+			}
+		}
+	}
 	path, args := engineCommand(name, dir, wrapped)
 	return path, args, nil
 }

@@ -123,6 +123,14 @@ Agent 同时声明 `engine.certificate.v1`。Panel 在握手确认 `certificate_
 轮换任务按本地已发布引擎 ID、修订、运行意愿和服务集合核对，只改变证书引用。运行中的同一引擎只重启一次，每个已启用 QUIC 服务都须通过 SNI、证书链及 SHA-256 指纹握手验证。已停止的引擎更新配置并保持停止。任一引擎失败时，按相反顺序恢复本次已切换的同节点引擎。回退仅使用仍有效且未撤销的旧证书，运行中的服务重新握手后才报告恢复。执行中断后的同一任务报告 `cert_result_unknown`，面板可以用只读检查区分落盘版本、配置版本和实际握手指纹。
 
 
+### Hysteria2 端口跳跃
+
+具备托管 QUIC、nftables 管理权限和连接跟踪的 Linux 节点可通告 `engine.inbound.hysteria2.port_hopping.v1`。Panel 下发的 `hopping_ports` 是已换算的节点 UDP 端口。每个服务最多 16 段，sing-box 和 Xray 各自仍只监听主端口。
+
+Agent 检查本机 UDP 监听，再通过 netlink 在独立的 inet 表 `viorka_hy2_singbox` 或 `viorka_hy2_xray` 管理 PREROUTING 端口转换。规则只匹配发往本机的 UDP，限定监听地址和端口范围，跳过主端口，保留原始目的 IP。提交后回读规则，拒绝接管不匹配的表或规则。云端安全组、服务商端口映射以及现有防火墙放行策略由管理员维护。
+
+引擎私有目录的 `hopping.json` 只保存引擎标识、目标监听和区间。systemd 和 OpenRC 在引擎启动前调用本地 `restore-hopping`，容器通过引擎启动入口恢复。停止或卸载 Agent 不清理运行中的引擎规则。停止受管引擎、移除跳跃范围或卸载引擎时清理相应转发规则。应用失败会尝试恢复原规则和配置，检查发现策略或内核规则不一致时返回未确认。
+
 ## Xray VLESS REALITY 共享用户
 
 受支持的 Xray 26.x 支持在一个已发布入站上为不同账号在线增删 VLESS 身份。Linux Agent 启用了受管引擎和遥测时，通告 `engine.user.xray.v1`。共享服务的基础配置保留监听、REALITY 和传输参数，客户列表初始为空。私有 `engine.user.change` 任务以实际基础配置修订、服务、授权及版本定位目标，通过节点本机 Xray 管理接口在线操作。节点拒绝过期版本、同一版本的冲突修改，以及与其他身份冲突的凭据。

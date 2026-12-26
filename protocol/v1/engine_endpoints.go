@@ -35,13 +35,29 @@ func (b EngineEndpointBackup) Matches(id string, c EngineCommand) bool {
 	if id != b.EngineID || c.Name != b.Name || b.CommandSHA256 != EndpointCommandDigest(c) || b.Endpoints == nil || len(b.Endpoints) > len(c.Services) {
 		return false
 	}
-	services := make(map[string]bool, len(c.Services))
+	services := make(map[string]*EngineService, len(c.Services))
 	for _, s := range c.Services {
-		services[s.ID] = true
+		if s == nil {
+			return false
+		}
+		services[s.ID] = s
 	}
 	for _, ep := range b.Endpoints {
-		if ep == nil || !services[ep.ServiceID] || !engineHost(ep.Host) || ep.Port < 1 || ep.Port > 65535 {
+		if ep == nil || services[ep.ServiceID] == nil || !engineHost(ep.Host) || ep.Port < 1 || ep.Port > 65535 {
 			return false
+		}
+		svc := services[ep.ServiceID]
+		if svc.HoppingPorts != "" || ep.HoppingPorts != "" || ep.HopInterval != 0 {
+			public, ok := ParseHoppingPorts(ep.HoppingPorts)
+			local, mapped := ParseHoppingPorts(svc.HoppingPorts)
+			if !ok || !mapped || svc.Protocol != "hysteria2" || len(public) != len(local) || ep.HopInterval < 5 || ep.HopInterval > 86400 {
+				return false
+			}
+			for i, r := range public {
+				if r.End-r.Start != local[i].End-local[i].Start {
+					return false
+				}
+			}
 		}
 		delete(services, ep.ServiceID)
 	}

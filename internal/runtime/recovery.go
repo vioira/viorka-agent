@@ -105,6 +105,9 @@ func (m *Managed) observeManaged(ctx context.Context, name string, checkHealth b
 		return nil, code
 	}
 	snapshot.Status = status
+	if m.verifyHopping(ctx, dir, state) != nil {
+		return nil, "engine_result_unknown"
+	}
 	if name == "realm" && (admissionPolicyExists(dir) || relayBlocked(command) || hasRelayFlowLimits(state.SessionLimits)) && setRelayAdmission(ctx, command, true, state.SessionLimits) != nil {
 		return nil, "engine_result_unknown"
 	}

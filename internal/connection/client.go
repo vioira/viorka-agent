@@ -477,6 +477,10 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 	}
 	udpAvailable := managedEnabled && managed.SupportsQUIC()
 	quicEnabled := proxyEnabled && udpAvailable
+	hoppingEnabled := quicEnabled && managed.SupportsHopping()
+	if hoppingEnabled {
+		capabilities = append(capabilities, v1.Hysteria2HoppingCapability)
+	}
 	if quicEnabled {
 		capabilities = append(capabilities, v1.Hysteria2Capability, v1.CertificateCapability)
 		if engineSelected("sing-box") {
@@ -1142,6 +1146,9 @@ func (c *Client) connect(ctx context.Context, id state.Identity, exec *executor.
 				}
 				if d.Engine != nil && d.Engine.OutboundIpMode != "" && !proxyEnabled {
 					return connectionError("task", "outbound_ip_mode_unavailable", nil)
+				}
+				if d.Engine != nil && d.Engine.UsesHopping() && !hoppingEnabled {
+					return connectionError("task", "hopping_unavailable", nil)
 				}
 				if d.Engine != nil && !offProfile && !relayAdmission {
 					if d.Engine.RelayAdmissionOnly {

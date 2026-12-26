@@ -295,6 +295,14 @@ func (m *Managed) managedUnit(name, dir string, singboxBootstrapEnabled bool) []
 		return []byte(unitMarker + "container " + binary + " " + args + "\n")
 	}
 	var preStart string
+	if (name == "sing-box" || name == "xray") && hasHoppingHook(dir) {
+		hook := filepath.Join(dir, hoppingHelper) + " hy2-hopping " + name
+		if m.openrc {
+			preStart = "start_pre() { " + hook + "; }\n"
+		} else {
+			preStart = "ExecStartPre=" + hook + "\n"
+		}
+	}
 	if name == "realm" {
 		helper := filepath.Join(dir, "restore-admission")
 		if m.openrc {
@@ -446,6 +454,7 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			if err != nil || !m.singboxUnitOwned(dir, unit) {
 				return fail("engine_external")
 			}
+			pending := journal.Pending
 			_, running, err := m.reconcileSingboxSwitch(ctx, dir, &journal, r.Status == "running")
 			if err != nil {
 				return fail("engine_result_unknown")
@@ -457,6 +466,15 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			r.Status = "stopped"
 			if running {
 				r.Status = "running"
+			}
+			// An interrupted switch can leave the other generation's port
+			// policy on disk. Restore the proven selection before acknowledging it.
+			if pending.Candidate.Command.UsesHopping() || pending.Rollback.Command.UsesHopping() {
+				listeners, err := hoppingListeners(old.Command)
+				if err != nil || checkHoppingSockets(ctx, m.hostRoot, listeners) != nil ||
+					m.saveHopping(ctx, dir, id, c.Name, listeners) != nil || m.verifyHopping(ctx, dir, old) != nil {
+					return fail("engine_result_unknown")
+				}
 			}
 			if old.Command.Revision == c.Revision && singboxDigest(old.Command) == singboxDigest(c) {
 				return r, nil
@@ -628,6 +646,9 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			reportFailure(ctx, err)
 			return fail("engine_io_failed")
 		}
+		if err := m.clearHopping(ctx, dir, old); err != nil {
+			return fail("engine_result_unknown")
+		}
 		if managedSingbox != nil {
 			if m.dropUserMeter(ctx) != nil {
 				return fail("engine_result_unknown")
@@ -662,6 +683,13 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			reportFailure(ctx, err)
 			return fail("engine_io_failed")
 		}
+		if c.Name != "realm" {
+			for _, file := range []string{hoppingFile, hoppingHelper} {
+				if err = os.Remove(filepath.Join(dir, file)); err != nil && !os.IsNotExist(err) {
+					return fail("engine_io_failed")
+				}
+			}
+		}
 		if err = os.Remove(filepath.Join(dir, c.Name)); err != nil {
 			reportFailure(ctx, err)
 			return fail("engine_io_failed")
@@ -683,6 +711,9 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			return fail("engine_io_failed")
 		}
 		if c.Name == "realm" && (admissionPolicyExists(dir) || relayBlocked(old.Command) || hasRelayFlowLimits(old.SessionLimits)) && setRelayAdmission(ctx, old.Command, true, old.SessionLimits) != nil {
+			return fail("engine_result_unknown")
+		}
+		if err := m.verifyHopping(ctx, dir, old); err != nil {
 			return fail("engine_result_unknown")
 		}
 		_, configErr := os.Lstat(activeConfig(dir, c.Name))
@@ -797,6 +828,9 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			return fail(code)
 		}
 		r.Status = "stopped"
+		if err := m.clearHopping(ctx, dir, old); err != nil {
+			return fail("engine_result_unknown")
+		}
 		if c.Name == "realm" && (admissionPolicyExists(dir) || hasRelayFlowLimits(old.SessionLimits)) && m.saveAdmission(ctx, dir, id, current, old.SessionLimits) != nil {
 			return fail("engine_result_unknown")
 		}
@@ -846,7 +880,14 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 				return m.verifySingboxSelection(ctx, dir, managedSingbox.Current, true)
 			}
 		}
-		err := m.ctl(ctx, c.Name, "enable")
+		undoHop, err := m.stageHopping(ctx, dir, id, current, old.Command)
+		if err != nil {
+			if !rollbackHopping(ctx, undoHop) {
+				return fail("engine_rollback_failed")
+			}
+			return fail(hoppingFailure(ctx, err))
+		}
+		err = m.ctl(ctx, c.Name, "enable")
 		if err == nil {
 			err = m.ctl(ctx, c.Name, "start")
 		}
@@ -857,7 +898,9 @@ func (m *Managed) Execute(ctx context.Context, id, operation string, c v1.Engine
 			reportUnrecordedFailure(ctx, err)
 			recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			defer cancel()
-			if m.ctl(recovery, c.Name, "disable") != nil || m.ctl(recovery, c.Name, "stop") != nil {
+			restored := rollbackHopping(recovery, undoHop)
+			stopErr := errors.Join(m.ctl(recovery, c.Name, "disable"), m.ctl(recovery, c.Name, "stop"))
+			if !restored || stopErr != nil {
 				r.Status = "degraded"
 				return fail("engine_rollback_failed")
 			}
@@ -1105,16 +1148,25 @@ func (m *Managed) apply(ctx context.Context, id string, c v1.EngineCommand, old 
 		}
 		return fail(code)
 	}
-	rollbackAdmission, err := m.stageBaseAdmission(ctx, dir, id, c, old)
+	var rollbackNetwork func(context.Context) error
+	var err error
+	if c.Name == "realm" {
+		rollbackNetwork, err = m.stageBaseAdmission(ctx, dir, id, c, old)
+	} else {
+		rollbackNetwork, err = m.stageHopping(ctx, dir, id, c, old.Command)
+	}
 	if err != nil {
 		recoverCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		var gateErr error
-		if rollbackAdmission != nil {
-			gateErr = rollbackAdmission(recoverCtx)
+		if rollbackNetwork != nil {
+			gateErr = rollbackNetwork(recoverCtx)
 		}
 		if rollbackConfig(recoverCtx) != nil || gateErr != nil {
 			return fail("engine_rollback_failed")
+		}
+		if c.Name != "realm" {
+			return fail(hoppingFailure(ctx, err))
 		}
 		if errors.Is(err, errRelayFlowLimitsUnavailable) {
 			reportFailure(ctx, err)
@@ -1137,7 +1189,7 @@ func (m *Managed) apply(ctx context.Context, id string, c v1.EngineCommand, old 
 			err = m.ctl(ctx, c.Name, "stop")
 		}
 	}
-	if err == nil && rollbackAdmission != nil {
+	if err == nil && c.Name == "realm" && rollbackNetwork != nil {
 		err = setRelayAdmission(ctx, c, false, m.sessionLimits)
 	}
 	next := managedState{EngineID: id, Command: c, Installed: true, SessionLimits: m.sessionLimits}
@@ -1160,8 +1212,8 @@ func (m *Managed) apply(ctx context.Context, id string, c v1.EngineCommand, old 
 				rollback = errors.New(code)
 			}
 		}
-		if rollback == nil && rollbackAdmission != nil {
-			rollback = rollbackAdmission(recovery)
+		if rollback == nil && rollbackNetwork != nil {
+			rollback = rollbackNetwork(recovery)
 		}
 		if rollback == nil {
 			rollback = rollbackConfig(recovery)

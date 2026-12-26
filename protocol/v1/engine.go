@@ -348,11 +348,16 @@ func (c EngineCommand) Validate(operation string) error {
 		if e != nil || a.Zone() != "" || a.Is4In6() || a.IsMulticast() || s.ListenPort < 1 || s.ListenPort > 65535 {
 			return bad
 		}
+		if s.HoppingPorts != "" {
+			if _, ok := ParseHoppingPorts(s.HoppingPorts); !ok || s.Protocol != "hysteria2" || a.IsLoopback() {
+				return bad
+			}
+		}
 		for _, other := range c.Services[:index] {
 			if other == nil {
 				return bad
 			}
-			if InboundNetwork(s.Protocol) == InboundNetwork(other.Protocol) && s.ListenPort == other.ListenPort {
+			if InboundNetwork(s.Protocol) == InboundNetwork(other.Protocol) && PortSetsOverlap(int(s.ListenPort), s.HoppingPorts, int(other.ListenPort), other.HoppingPorts) {
 				b, _ := netip.ParseAddr(other.ListenHost)
 				if a == b || a == netip.IPv6Unspecified() || b == netip.IPv6Unspecified() || a.Is4() == b.Is4() && (a.IsUnspecified() || b.IsUnspecified()) {
 					return bad

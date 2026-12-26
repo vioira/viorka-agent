@@ -2391,6 +2391,11 @@
         },
         "admission_blocked": {
           "type": "boolean"
+        },
+        "hopping_ports": {
+          "type": "string",
+          "maxLength": 191,
+          "pattern": "^[1-9][0-9]{0,4}(-[1-9][0-9]{0,4})?(,[1-9][0-9]{0,4}(-[1-9][0-9]{0,4})?){0,15}$"
         }
       },
       "allOf": [
@@ -2803,6 +2808,23 @@
             "properties": {
               "uuid": {
                 "const": ""
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "hopping_ports"
+            ]
+          },
+          "then": {
+            "required": [
+              "protocol"
+            ],
+            "properties": {
+              "protocol": {
+                "const": "hysteria2"
               }
             }
           }
@@ -4034,13 +4056,32 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 65535
+        },
+        "hopping_ports": {
+          "type": "string",
+          "maxLength": 191,
+          "pattern": "^[1-9][0-9]{0,4}(-[1-9][0-9]{0,4})?(,[1-9][0-9]{0,4}(-[1-9][0-9]{0,4})?){0,15}$"
+        },
+        "hop_interval": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 86400,
+          "default": 30
         }
       },
       "required": [
         "service_id",
         "host",
         "port"
-      ]
+      ],
+      "dependentRequired": {
+        "hopping_ports": [
+          "hop_interval"
+        ],
+        "hop_interval": [
+          "hopping_ports"
+        ]
+      }
     },
     "EngineEndpointBackup": {
       "type": "object",

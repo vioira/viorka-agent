@@ -39,6 +39,14 @@ func serviceKey(l serviceListener) [32]byte {
 }
 
 func serviceMatch(l serviceListener, output bool) []expr.Any {
+	return append(servicePortLoad(l, output),
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binary.BigEndian.AppendUint16(nil, l.addr.Port())},
+		&expr.Counter{})
+}
+
+// servicePortLoad matches the listener's address and transport and loads the
+// transport port into register 1 for a single-port or range comparison.
+func servicePortLoad(l serviceListener, output bool) []expr.Any {
 	ip := l.addr.Addr()
 	var rules []expr.Any
 	// The IPv6 wildcard can receive IPv4-mapped connections on dual-stack
@@ -73,8 +81,6 @@ func serviceMatch(l serviceListener, output bool) []expr.Any {
 		&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
 		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{protocol}},
 		&expr.Payload{Base: expr.PayloadBaseTransportHeader, DestRegister: 1, Offset: portOffset, Len: 2},
-		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binary.BigEndian.AppendUint16(nil, l.addr.Port())},
-		&expr.Counter{},
 	)
 }
 

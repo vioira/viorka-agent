@@ -82,6 +82,12 @@ python3 scripts/build_linux.py --probes --output dist
   - 无 init 容器可运行 Linux runtime 测试二进制的 `-test.run '^TestContainerEngineLifecycle$'`。设置 `VIORKA_DISPOSABLE_CONTAINER_TEST=yes`，用 `VIORKA_TEST_INSTALLER` 和 `VIORKA_TEST_AGENT_BINARY` 指向安装脚本和同版本的 Linux Agent。测试通过本地 TLS 注册夹具安装 Agent，检查身份保留、服务启停和卸载。带临时更新公钥的构建设置 `VIORKA_TEST_SIGNED_CONTAINER=yes`，要求安装器启用监管，验证服务摘要、残留安装锁、主程序损坏后的试运行与恢复中断、过期更新。可选的 `VIORKA_TEST_REALM`、`VIORKA_TEST_XRAY`、`VIORKA_TEST_SINGBOX` 指向已校验的对应架构引擎，用于验证引擎转发。
   - 在相邻 Panel 仓库运行 `./scripts/test_container_update.sh`，用隔离的本地发行包和真实 WSS 会话验证签名、摘要、版本切换及回滚结果。
 
+### Hysteria2 跳跃专项验收
+
+仅在可丢弃的 Linux 网络命名空间设置 `VIORKA_TEST_HOPPING=1` 并授予该空间 `NET_ADMIN`，执行 `go test ./internal/runtime -run '^TestHopping' -count=1`。这会检查实际 UDP 占用、nftables 写入与漂移、恢复和启动失败回滚。常规测试不改主机规则。
+
+跨端口传输使用两个隔离的容器，不发布任何主机端口。把 Linux runtime 测试二进制和受支持的引擎二进制只读挂载，设置 `VIORKA_TEST_SINGBOX` 和 `VIORKA_TEST_XRAY` 为容器内的可执行文件路径。服务端具备 `NET_ADMIN`，分别设置 `VIORKA_TEST_HOPPING_SERVER=sing-box` 或 `xray`，执行 `-test.run '^TestNativeHoppingServer$'`。客户端将 `VIORKA_TEST_HOPPING_PEER` 设为同一隔离网络中服务端的私网 IPv4，执行 `-test.run '^TestNativeHoppingClient$'`。检查主端口、范围边界和独立端口握手，连续传输 13 秒并核对主监听计量。
+
 ## 2. 协议同步与代码生成
 
 - **权威来源**：Panel 仓库 `viorka/api/agent/v1/envelope.schema.json` 与 `viorka/api/agent/v1/engine-releases.json` 为唯一协议与引擎清单权威源；任何协议字段变更必须先在 Panel 仓库定稿，再同步到本仓库 `protocol/v1/`。

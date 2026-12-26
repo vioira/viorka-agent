@@ -87,7 +87,13 @@ func (m *Managed) UninstallLocal(ctx context.Context, name string, purge bool) e
 			return fmt.Errorf("clear Realm admission rules: %w", err)
 		}
 	}
+	if err := m.clearHopping(ctx, dir, s); err != nil {
+		return err
+	}
 	binaries := []string{name, "previous-binary"}
+	if name != "realm" {
+		binaries = append(binaries, hoppingHelper, hoppingFile)
+	}
 	switch name {
 	case "realm":
 		binaries = append(binaries, "restore-admission")
