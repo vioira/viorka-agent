@@ -101,6 +101,7 @@ func trafficDelta(previous *TrafficSnapshot, boot, filter string, interfaces []T
 	}
 	return rx, tx, 0
 }
+
 // observeDaily runs under the ledger sampling lock. Only byte deltas enter the
 // daily ledger; monthly calibration and monthly resets never participate.
 func (l *TrafficLedger) observeDaily(next *TrafficSnapshot, previous *TrafficSnapshot) error {
@@ -141,18 +142,21 @@ func (l *TrafficLedger) observeDaily(next *TrafficSnapshot, previous *TrafficSna
 	last := *records[len(records)-1]
 	records[len(records)-1] = &last
 	d := &last
-	boundary := at.Equal(last.DayEnd)
-	newDay := false
-	if boundary {
-		// The boundary sample belongs to the day that just ended.
-	} else if at.After(last.DayEnd) {
+	newDay := at.After(last.DayEnd)
+	if !at.Before(last.DayEnd) {
 		start, end := dailyInterval(at, l.settings.Timezone)
-		if start.IsZero() || !end.After(start) || end.Sub(start) > 26*time.Hour {
+		if start.IsZero() || start.After(at) || !end.After(at) || end.Sub(start) > 26*time.Hour {
 			return fmt.Errorf("invalid daily traffic boundary")
 		}
-		d = &v1.TelemetryDailyTraffic{DayStart: start, DayEnd: end, SampledAt: at, Revision: sampleRevision}
-		records = append(records, d)
-		newDay = true
+		// A timezone change must not overlap the previously pinned day.
+		if start.Before(last.DayEnd) {
+			start = last.DayEnd
+		}
+		current := &v1.TelemetryDailyTraffic{DayStart: start, DayEnd: end, RXBytes: "0", TXBytes: "0", SampledAt: at, Revision: sampleRevision}
+		records = append(records, current)
+		if newDay {
+			d = current
+		}
 	}
 	oldRX, _ := strconv.ParseUint(d.RXBytes, 10, 63)
 	oldTX, _ := strconv.ParseUint(d.TXBytes, 10, 63)
@@ -175,13 +179,6 @@ func (l *TrafficLedger) observeDaily(next *TrafficSnapshot, previous *TrafficSna
 		d.Revision = max(d.Revision+1, sampleRevision)
 	}
 	d.Quality |= quality
-	if boundary {
-		start, end := dailyInterval(at, l.settings.Timezone)
-		if start.IsZero() || !end.After(start) || end.Sub(start) > 26*time.Hour {
-			return fmt.Errorf("invalid daily traffic boundary")
-		}
-		records = append(records, &v1.TelemetryDailyTraffic{DayStart: start, DayEnd: end, SampledAt: at, Revision: sampleRevision})
-	}
 	if len(records) > maxDailyRecords {
 		records = records[len(records)-maxDailyRecords:]
 		records[len(records)-1].Quality |= v1.DailyTrafficHistoryGap

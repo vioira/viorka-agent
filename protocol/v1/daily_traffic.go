@@ -9,8 +9,8 @@ import (
 const DailyTrafficCapability = "node.traffic.daily.v1"
 const DailyTrafficReconcileCapability = "node.traffic.daily.reconcile.v1"
 const (
-	DailyTrafficPartial uint64 = 1 << iota
-	DailyTrafficBoundaryEstimated // legacy records only; current agents do not generate it
+	DailyTrafficPartial           uint64 = 1 << iota
+	DailyTrafficBoundaryEstimated        // legacy records only; current agents do not generate it
 	DailyTrafficMixedFilter
 	DailyTrafficHistoryGap
 )

@@ -148,6 +148,7 @@ func TestDailyTrafficBoundaryRestartCalibrationAndAck(t *testing.T) {
 	if snapshot.Daily[1].RXBytes != "300" || snapshot.Daily[1].TXBytes != "600" {
 		t.Fatal("calibration changed daily totals")
 	}
+	current := *snapshot.Daily[1]
 	ended := snapshot.Daily[0]
 	ledger.AcknowledgeDaily([]*v1.TelemetryDailyTrafficAck{{DayStart: ended.DayStart, Revision: ended.Revision - 1}})
 	snapshot, _ = ledger.Snapshot()
@@ -163,7 +164,7 @@ func TestDailyTrafficBoundaryRestartCalibrationAndAck(t *testing.T) {
 		t.Fatal(err)
 	}
 	snapshot, _ = ledger.Snapshot()
-	if len(snapshot.Daily) != 1 || snapshot.Daily[0].RXBytes != "200" {
+	if len(snapshot.Daily) != 1 || *snapshot.Daily[0] != current {
 		t.Fatal("acknowledgement restart", snapshot.Daily)
 	}
 }
@@ -277,7 +278,7 @@ func TestDailyTrafficSantiagoRollover(t *testing.T) {
 func TestDailyTrafficHistoryLimit(t *testing.T) {
 	l := trafficTestLedger(t)
 	at := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
-	observe := func(rx uint64, want int) {
+	observe := func(rx uint64, want int, gap bool) {
 		t.Helper()
 		if _, err := l.Observe(at, "11111111-1111-4111-8111-111111111111", strings.Repeat("a", 64), trafficTestInterface(rx, 0)); err != nil {
 			t.Fatal(err)
@@ -287,15 +288,25 @@ func TestDailyTrafficHistoryLimit(t *testing.T) {
 			t.Fatalf("got %d days, want %d", len(snapshot.Daily), want)
 		}
 		open := snapshot.Daily[want-1]
-		if open.Validate() != nil || !open.SampledAt.Equal(at) || rx > 0 && open.Quality&v1.DailyTrafficHistoryGap == 0 {
+		if open.Validate() != nil || !open.SampledAt.Equal(at) || (open.Quality&v1.DailyTrafficHistoryGap != 0) != gap {
 			t.Fatalf("invalid open day: %+v", open)
 		}
 	}
-	observe(0, 1)
+	observe(0, 1, false)
+	// A gap of exactly 366 days retains both samples without inventing days.
 	at = at.Add(maxDailyRecords * 24 * time.Hour)
-	observe(1000, maxDailyRecords)
+	observe(1000, 2, false)
 	at = at.Add(maxDailyRecords*24*time.Hour + time.Second)
-	observe(2000, 1)
+	observe(2000, 1, true)
+	// Fill the history with real observations and force one eviction.
+	for i := 1; i <= maxDailyRecords; i++ {
+		at = at.Add(24 * time.Hour)
+		observe(2000+uint64(i), min(i+1, maxDailyRecords), i == maxDailyRecords)
+	}
+	snapshot, _ := l.Snapshot()
+	if !snapshot.Daily[0].DayStart.Equal(at.Truncate(24*time.Hour).AddDate(0, 0, 1-maxDailyRecords)) {
+		t.Fatalf("unexpected oldest day: %v", snapshot.Daily[0].DayStart)
+	}
 }
 
 func TestDailyReportsLatestObservationAcrossWriteFailureAndRestart(t *testing.T) {
@@ -529,7 +540,8 @@ func TestDailyCorrectionArrivesAfterRollover(t *testing.T) {
 	if err != nil || len(sent) != 1 {
 		t.Fatal(sent, err)
 	}
-	observe(5, 200) // 50 bytes on each side of midnight
+	observe(0, 150) // Measure the last 50 bytes of the closed day.
+	observe(5, 200)
 	canonical := *sent[0]
 	canonical.RXBytes = "103"
 	if err = l.ReconcileDaily(t.Context(), sent, []*v1.TelemetryDailyTrafficAck{{DayStart: canonical.DayStart, Revision: canonical.Revision, Correction: &canonical}}); err != nil {
