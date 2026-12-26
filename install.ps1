@@ -102,7 +102,7 @@ try {
         }
     }
     if ($token) {
-        if ($token -cnotmatch '\A[a-f0-9]{64}\z') { throw 'Invalid token.' }
+        if ($token -cnotmatch '\A[a-f0-9]{64}(?:\.(?:[a-f0-9]{2}){1,192})?\z') { throw 'Invalid token.' }
         # Windows PowerShell 5.1 can write a BOM from Console.InputEncoding
         # before the pipeline writes the token using $OutputEncoding.
         $oldInputEncoding = [Console]::InputEncoding

@@ -13,6 +13,7 @@ import (
 )
 
 type Local struct {
+	PanelUserAgent       string               `json:"panel_user_agent,omitempty"`
 	TelemetryBufferBytes int                  `json:"telemetry_buffer_bytes,omitempty"`
 	TCPProbe             *TCPProbe            `json:"tcp_probe,omitempty"`
 	DNSFallbackServers   []string             `json:"dns_fallback_servers,omitempty"`
@@ -86,6 +87,9 @@ func (c Local) Validate() error {
 
 	if err := c.NetworkFilter.Validate(); err != nil {
 		return err
+	}
+	if c.PanelUserAgent != "" && !v1.ValidPanelUserAgent(c.PanelUserAgent) {
+		return fmt.Errorf("invalid panel_user_agent")
 	}
 	if !ValidPanelOrigin(c.PanelURL) {
 		return fmt.Errorf("panel_url must be an HTTPS origin with a valid host and optional port 1–65535")

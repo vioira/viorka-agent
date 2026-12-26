@@ -31,7 +31,7 @@ func knownPanelCode(code string) bool {
 	switch code {
 	case "engine_conflict", "engine_recovery_owned", "engine_recovery_occupied", "engine_recovery_ports",
 		"engine_recovery_expired", "engine_recovery_unsupported", "engine_forbidden", "engine_invalid",
-		"conflict", "unauthorized", "forbidden", "registration_limit_reached", "invalid_request", "not_found", "unavailable":
+		"conflict", "unauthorized", "forbidden", "registration_limit_reached", "invalid_request", "not_found", "unavailable", "user_agent_required":
 		return true
 	}
 	return false
@@ -76,6 +76,8 @@ func connectionReasonChinese(reason string) string {
 		return "身份认证失败：注册令牌或节点凭证无效、过期或已被撤销"
 	case "engine_forbidden":
 		return "没有目标节点的引擎管理权限"
+	case "user_agent_required":
+		return "节点请求头不符合面板策略，请核对节点 User-Agent 与代理规则"
 	case "registration_limit_reached":
 		return "批量注册令牌配额已用尽"
 	case "invalid_request", "engine_invalid":

@@ -114,6 +114,10 @@ Windows 安装器先在私有安装记录中保存事件日志源的归属标识
 
 在 FreeBSD 或 macOS 上执行 `sh install.sh uninstall`，在 Windows 上执行 `.\install.ps1 uninstall`。卸载仅移除受管服务、程序和安装标记，保留配置、身份、账本及其他本地状态。再次安装无需换钥。原生安装器不支持 `--full`、`--foreground` 或引擎参数。
 
+## 自定义节点 User-Agent
+
+面板启用强制校验时，请复制最新安装命令，并用支持 `panel.user_agent.v1` 的安装器和 Agent。命令通过标准输入传递令牌和编码后的 UA，需作为整体保密。下方只有注册令牌的手动示例适用于关闭或观察模式。已有节点应在观察模式下升级并确认回连，无需重新注册。详见[注册与恢复说明](../docs/REGISTRATION.md#面板强制校验-user-agent-时)。
+
 ## Linux 安装
 
 仓库根目录的 `install.sh` 提供 POSIX sh 安装入口。以下是手动安装示例。
