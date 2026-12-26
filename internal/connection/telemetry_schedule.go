@@ -86,6 +86,9 @@ type telemetrySchedule struct {
 	fullPending                        bool
 	awaitingNetworkBaseline            bool
 	startupFollowup                    time.Time
+	dailyBoundary                      time.Time
+	dailyBoundaryPending               bool
+	dailyTimezone                      string
 	baseWanted, liveWanted, resumeBase bool
 }
 
@@ -98,11 +101,49 @@ func newTelemetrySchedule(ctx context.Context, settings v1.TelemetrySettings, ge
 	if err != nil {
 		return nil, err
 	}
-	return &telemetrySchedule{
+	s := &telemetrySchedule{
 		ledger: sources.dailyLedger, trafficError: sources.trafficError, cadence: cadence, retry: retry, setPeerDiagnostics: sources.setPeerDiagnostics,
 		lease: newTelemetryLease(serverGeneration), workers: startTelemetryWorkers(ctx, sources),
 		ip: now, save: now.Add(time.Minute), awaitingNetworkBaseline: true,
-	}, nil
+	}
+	s.resetDailyBoundary(settings, now)
+	return s, nil
+}
+
+func (s *telemetrySchedule) resetDailyBoundary(settings v1.TelemetrySettings, now time.Time) {
+	previousBoundary := s.dailyBoundary
+	pending := s.dailyBoundaryPending
+	s.dailyBoundary = time.Time{}
+	s.dailyBoundaryPending = false
+	s.dailyTimezone = ""
+	if s.ledger == nil {
+		return
+	}
+	traffic := settings.TrafficSettings()
+	boundary, err := state.NextDailyBoundary(now, traffic.Timezone)
+	if err != nil {
+		return
+	}
+	s.dailyTimezone = traffic.Timezone
+	s.dailyBoundary = boundary
+	// A settings update can wake the owner just after the old boundary. Keep
+	// that due sample instead of silently replacing it with tomorrow's deadline.
+	if pending || !previousBoundary.IsZero() && !now.Before(previousBoundary) {
+		s.dailyBoundaryPending = true
+	}
+}
+
+func (s *telemetrySchedule) advanceDailyBoundary(now time.Time) {
+	if s.dailyBoundary.IsZero() || now.Before(s.dailyBoundary) {
+		return
+	}
+	s.dailyBoundaryPending = true
+	boundary, err := state.NextDailyBoundary(now.Add(time.Nanosecond), s.dailyTimezone)
+	if err != nil {
+		s.dailyBoundary = time.Time{}
+		return
+	}
+	s.dailyBoundary = boundary
 }
 func (s *telemetrySchedule) mode(now time.Time) {
 	realtime := s.lease.realtime && !s.retry.degraded && !s.retry.blocked && !s.retry.unsupported
@@ -152,11 +193,15 @@ func (s *telemetrySchedule) advance(now time.Time) *v1.TelemetryDemandResult {
 	s.lease.expire(now)
 	result := s.lease.settle(now, s.active != nil)
 	s.mode(now)
+	s.advanceDailyBoundary(now)
 	due := s.cadence.due(now)
 	followupDue := !s.startupFollowup.IsZero() && !now.Before(s.startupFollowup)
-	if due.Fast || followupDue {
-		if s.workers.submit(0, now) && followupDue {
-			s.startupFollowup = time.Time{}
+	if due.Fast || followupDue || s.dailyBoundaryPending {
+		if s.workers.submit(0, now) {
+			s.dailyBoundaryPending = false
+			if followupDue {
+				s.startupFollowup = time.Time{}
+			}
 		}
 	}
 	if due.Full {
@@ -351,6 +396,7 @@ func (s *telemetrySchedule) settings(next v1.TelemetrySettings, now time.Time) e
 	if next.WssReportSeconds != old.WssReportSeconds && s.cadence.realtime {
 		s.liveWanted = false
 	}
+	s.resetDailyBoundary(next, now)
 	return s.retry.setReport(next.HttpReportSeconds)
 }
 
@@ -373,6 +419,13 @@ func (s *telemetrySchedule) nextWake(now time.Time) time.Time {
 	}
 	add(s.cadence.base)
 	add(s.cadence.live)
+	if s.dailyBoundaryPending {
+		if !s.workers.busy[0] {
+			add(now)
+		}
+	} else {
+		add(s.dailyBoundary)
+	}
 	add(s.ip)
 	add(s.save)
 	if (s.lease.realtime || s.lease.pending) && s.lease.current.Enabled {

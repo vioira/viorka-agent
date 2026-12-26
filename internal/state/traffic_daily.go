@@ -3,12 +3,12 @@ package state
 import (
 	"context"
 	"fmt"
-	v1 "github.com/vioira/viorka-agent/protocol/v1"
 	"math"
-	"math/bits"
 	"slices"
 	"strconv"
 	"time"
+
+	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
 const maxDailyRecords = 366
@@ -27,6 +27,21 @@ func dailyInterval(at time.Time, zone string) (time.Time, time.Time) {
 		return time.Time{}, time.Time{}
 	}
 	return localDailyInterval(at.In(loc))
+}
+
+// NextDailyBoundary returns the end of the local calendar day containing at.
+// The caller uses this as a one-shot sampling deadline. Keeping the calculation
+// here makes DST-shortened and DST-extended days use the same boundaries as the
+// daily ledger.
+func NextDailyBoundary(at time.Time, zone string) (time.Time, error) {
+	if at.IsZero() {
+		return time.Time{}, fmt.Errorf("invalid daily boundary time")
+	}
+	_, end := dailyInterval(at, zone)
+	if end.IsZero() {
+		return time.Time{}, fmt.Errorf("invalid daily traffic timezone")
+	}
+	return end, nil
 }
 
 func localDailyInterval(local time.Time) (time.Time, time.Time) {
@@ -86,12 +101,6 @@ func trafficDelta(previous *TrafficSnapshot, boot, filter string, interfaces []T
 	}
 	return rx, tx, 0
 }
-func apportioned(value uint64, part, total time.Duration) uint64 {
-	hi, lo := bits.Mul64(value, uint64(part))
-	q, _ := bits.Div64(hi, lo, uint64(total))
-	return q
-}
-
 // observeDaily runs under the ledger sampling lock. Only byte deltas enter the
 // daily ledger; monthly calibration and monthly resets never participate.
 func (l *TrafficLedger) observeDaily(next *TrafficSnapshot, previous *TrafficSnapshot) error {
@@ -124,72 +133,54 @@ func (l *TrafficLedger) observeDaily(next *TrafficSnapshot, previous *TrafficSna
 		next.Daily = records
 		return nil
 	}
-	// Observations only advance the open day. Share immutable closed records;
-	// receipts, persistence and exported snapshots still get private copies.
+	// Observations are assigned to the interval containing the sampled counter.
+	// A sample exactly at a boundary closes the previous interval and creates an
+	// empty current interval. A late sample keeps the full observed delta in its
+	// current interval instead of fabricating a time-proportional split.
 	records = slices.Clone(records)
-	open := *records[len(records)-1]
-	records[len(records)-1] = &open
-	var loc *time.Location
-	if !at.Before(open.DayEnd) {
-		var err error
-		loc, err = time.LoadLocation(l.settings.Timezone)
-		if err != nil {
-			return fmt.Errorf("daily traffic timezone: %w", err)
+	last := *records[len(records)-1]
+	records[len(records)-1] = &last
+	d := &last
+	boundary := at.Equal(last.DayEnd)
+	newDay := false
+	if boundary {
+		// The boundary sample belongs to the day that just ended.
+	} else if at.After(last.DayEnd) {
+		start, end := dailyInterval(at, l.settings.Timezone)
+		if start.IsZero() || !end.After(start) || end.Sub(start) > 26*time.Hour {
+			return fmt.Errorf("invalid daily traffic boundary")
 		}
-		quality |= v1.DailyTrafficBoundaryEstimated
+		d = &v1.TelemetryDailyTraffic{DayStart: start, DayEnd: end, SampledAt: at, Revision: sampleRevision}
+		records = append(records, d)
+		newDay = true
 	}
-	// Bound work under the sampling lock even with an unexpected zone
-	// transition. Allow for partial days and a pinned prior timezone.
-	for steps := 0; ; steps++ {
-		if steps >= maxDailyRecords+3 {
-			return fmt.Errorf("daily traffic interval limit exceeded")
-		}
-		d := records[len(records)-1]
-		if !from.Before(d.DayEnd) {
-			_, end := localDailyInterval(from.In(loc))
-			if !end.After(from) || end.Sub(from) > 26*time.Hour {
-				return fmt.Errorf("invalid daily traffic boundary")
-			}
-			d = &v1.TelemetryDailyTraffic{DayStart: from, DayEnd: end, RXBytes: "0", TXBytes: "0", SampledAt: from}
-			records = append(records, d)
-			if at.Equal(from) {
-				d.Revision = sampleRevision
-				break
-			}
-		}
-		until := at
-		if until.After(d.DayEnd) {
-			until = d.DayEnd
-		}
-		partRX, partTX := rx, tx
-		if until.Before(at) {
-			partRX = apportioned(rx, until.Sub(from), at.Sub(from))
-			partTX = apportioned(tx, until.Sub(from), at.Sub(from))
-		}
-		oldRX, _ := strconv.ParseUint(d.RXBytes, 10, 63)
-		oldTX, _ := strconv.ParseUint(d.TXBytes, 10, 63)
-		if partRX > math.MaxInt64-oldRX || partTX > math.MaxInt64-oldTX || d.Revision == math.MaxInt64 {
-			return fmt.Errorf("daily traffic counter overflow")
-		}
-		// A restored Panel snapshot can already cover part of this interval.
-		// Only add bytes when both local counter readings follow that snapshot.
-		if from.Before(d.SampledAt) {
-			d.Quality |= v1.DailyTrafficPartial
-		} else {
-			d.RXBytes = strconv.FormatUint(oldRX+partRX, 10)
-			d.TXBytes = strconv.FormatUint(oldTX+partTX, 10)
-		}
-		if until.After(d.SampledAt) {
-			d.SampledAt = until
-		}
+	oldRX, _ := strconv.ParseUint(d.RXBytes, 10, 63)
+	oldTX, _ := strconv.ParseUint(d.TXBytes, 10, 63)
+	if rx > math.MaxInt64-oldRX || tx > math.MaxInt64-oldTX || d.Revision == math.MaxInt64 {
+		return fmt.Errorf("daily traffic counter overflow")
+	}
+	// A restored Panel snapshot can already cover part of this interval. Only
+	// add bytes when the local counter reading follows that snapshot. New day
+	// records always receive the complete observed delta.
+	if !newDay && from.Before(d.SampledAt) {
+		d.Quality |= v1.DailyTrafficPartial
+	} else {
+		d.RXBytes = strconv.FormatUint(oldRX+rx, 10)
+		d.TXBytes = strconv.FormatUint(oldTX+tx, 10)
+	}
+	if at.After(d.SampledAt) {
+		d.SampledAt = at
+	}
+	if !newDay {
 		d.Revision = max(d.Revision+1, sampleRevision)
-		d.Quality |= quality
-		rx -= partRX
-		tx -= partTX
-		from = until
-		if until.Before(d.DayEnd) {
-			break
+	}
+	d.Quality |= quality
+	if boundary {
+		start, end := dailyInterval(at, l.settings.Timezone)
+		if start.IsZero() || !end.After(start) || end.Sub(start) > 26*time.Hour {
+			return fmt.Errorf("invalid daily traffic boundary")
 		}
+		records = append(records, &v1.TelemetryDailyTraffic{DayStart: start, DayEnd: end, SampledAt: at, Revision: sampleRevision})
 	}
 	if len(records) > maxDailyRecords {
 		records = records[len(records)-maxDailyRecords:]

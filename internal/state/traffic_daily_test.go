@@ -130,8 +130,8 @@ func TestDailyTrafficBoundaryRestartCalibrationAndAck(t *testing.T) {
 	observe(at, 100, 200)
 	observe(at.Add(20*time.Second), 300, 600)
 	snapshot, _ := ledger.Snapshot()
-	if len(snapshot.Daily) != 2 || snapshot.Daily[0].Quality != v1.DailyTrafficBoundaryEstimated || snapshot.Daily[0].RXBytes != "100" || snapshot.Daily[1].RXBytes != "100" || snapshot.Daily[1].TXBytes != "200" {
-		t.Fatalf("bad split: %+v", snapshot.Daily)
+	if len(snapshot.Daily) != 2 || snapshot.Daily[0].Quality != 0 || snapshot.Daily[0].RXBytes != "0" || snapshot.Daily[1].RXBytes != "200" || snapshot.Daily[1].TXBytes != "400" {
+		t.Fatalf("bad day assignment: %+v", snapshot.Daily)
 	}
 	if err = ledger.Save(context.Background(), at.Add(20*time.Second), true); err != nil {
 		t.Fatal(err)
@@ -145,7 +145,7 @@ func TestDailyTrafficBoundaryRestartCalibrationAndAck(t *testing.T) {
 	}
 	observe(at.Add(30*time.Second), 400, 800)
 	snapshot, _ = ledger.Snapshot()
-	if snapshot.Daily[1].RXBytes != "200" || snapshot.Daily[1].TXBytes != "400" {
+	if snapshot.Daily[1].RXBytes != "300" || snapshot.Daily[1].TXBytes != "600" {
 		t.Fatal("calibration changed daily totals")
 	}
 	ended := snapshot.Daily[0]
@@ -252,7 +252,7 @@ func TestDailyTrafficSantiagoRollover(t *testing.T) {
 		t.Fatalf("invalid day at exact boundary: %v", snapshot.Daily)
 	}
 	// Resume after the short Sunday, a full Monday and one hour on Tuesday.
-	// A non-divisible remainder belongs to the last interval.
+	// The complete observed delta belongs to the interval containing the sample.
 	l = trafficTestLedger(t)
 	if err := l.Configure(settings); err != nil {
 		t.Fatal(err)
@@ -262,13 +262,13 @@ func TestDailyTrafficSantiagoRollover(t *testing.T) {
 	}
 	observe(boundary.Add(48*time.Hour), 491, 982)
 	snapshot, ok = l.Snapshot()
-	if !ok || len(snapshot.Daily) != 4 {
+	if !ok || len(snapshot.Daily) != 3 {
 		t.Fatalf("missing days: %v", snapshot.Daily)
 	}
-	for i, want := range [][2]string{{"10", "20"}, {"230", "460"}, {"240", "481"}, {"11", "21"}} {
+	for i, want := range [][2]string{{"10", "20"}, {"0", "0"}, {"481", "962"}} {
 		d := snapshot.Daily[i]
-		if d.Validate() != nil || d.RXBytes != want[0] || d.TXBytes != want[1] || d.Quality&v1.DailyTrafficBoundaryEstimated == 0 ||
-			i > 0 && !snapshot.Daily[i-1].DayEnd.Equal(d.DayStart) || i < len(snapshot.Daily)-1 && !d.SampledAt.Equal(d.DayEnd) {
+		if d.Validate() != nil || d.RXBytes != want[0] || d.TXBytes != want[1] || d.Quality&v1.DailyTrafficBoundaryEstimated != 0 ||
+			i > 0 && snapshot.Daily[i-1].DayEnd.After(d.DayStart) {
 			t.Fatalf("day %d: %+v, want %v", i, d, want)
 		}
 	}

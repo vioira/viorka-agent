@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vioira/viorka-agent/internal/state"
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
@@ -120,6 +121,47 @@ func TestTelemetryScheduleOrdinaryRealtimeRecovery(t *testing.T) {
 		t.Fatal("recovery left offline backlog")
 	}
 	checkLeaseResult(t, s.demand(leaseDemand(1, true), now.Add(time.Minute+time.Second)), "rejected", "http", "lease_expired")
+}
+
+func TestTelemetryScheduleForcesDailyBoundarySample(t *testing.T) {
+	settings := v1.DefaultTelemetrySettings()
+	start := time.Date(2026, 11, 1, 23, 59, 50, 0, time.UTC)
+	ledger, err := state.NewTrafficLedger("https://panel.test", "node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var samples []time.Time
+	noop := func(context.Context, time.Time) (any, error) { return nil, nil }
+	sources := telemetrySources{
+		dailyLedger: ledger,
+		fast: func(_ context.Context, at time.Time) (any, error) {
+			samples = append(samples, at)
+			return nil, nil
+		},
+		full: noop,
+		ip:   noop,
+		save: func(context.Context, time.Time, bool) error { return nil },
+	}
+	s, err := newTelemetrySchedule(context.Background(), settings, 1, "generation-1", start, sources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := s.workers.stop(ctx); err != nil {
+			t.Error(err)
+		}
+	})
+	boundary := start.Add(10 * time.Second)
+	if !s.dailyBoundary.Equal(boundary) {
+		t.Fatalf("daily boundary = %v, want %v", s.dailyBoundary, boundary)
+	}
+	s.advance(boundary)
+	drainSchedule(t, s)
+	if len(samples) != 1 || !samples[0].Equal(boundary) {
+		t.Fatalf("boundary samples = %v", samples)
+	}
 }
 func TestTelemetryScheduleRenewalDuringFailedSend(t *testing.T) {
 	s, at := scheduleFixture(t, v1.DefaultTelemetrySettings())
