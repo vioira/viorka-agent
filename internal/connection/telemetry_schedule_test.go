@@ -123,9 +123,9 @@ func TestTelemetryScheduleOrdinaryRealtimeRecovery(t *testing.T) {
 	checkLeaseResult(t, s.demand(leaseDemand(1, true), now.Add(time.Minute+time.Second)), "rejected", "http", "lease_expired")
 }
 
-func TestTelemetryScheduleForcesDailyBoundarySample(t *testing.T) {
+func TestTelemetryScheduleForcesTrafficBoundarySamples(t *testing.T) {
 	settings := v1.DefaultTelemetrySettings()
-	start := time.Date(2026, 11, 1, 23, 59, 50, 0, time.UTC)
+	start := time.Date(2027, 2, 27, 23, 59, 50, 0, time.UTC)
 	ledger, err := state.NewTrafficLedger("https://panel.test", "node")
 	if err != nil {
 		t.Fatal(err)
@@ -153,14 +153,47 @@ func TestTelemetryScheduleForcesDailyBoundarySample(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	boundary := start.Add(10 * time.Second)
-	if !s.dailyBoundary.Equal(boundary) {
-		t.Fatalf("daily boundary = %v, want %v", s.dailyBoundary, boundary)
-	}
-	s.advance(boundary)
+	s.advance(start)
 	drainSchedule(t, s)
-	if len(samples) != 1 || !samples[0].Equal(boundary) {
-		t.Fatalf("boundary samples = %v", samples)
+	check := func(boundary time.Time) {
+		t.Helper()
+		if !s.trafficBoundary.Equal(boundary) || !s.nextWake(boundary.Add(-time.Second)).Equal(boundary) {
+			t.Fatalf("next traffic boundary = %v, want %v", s.trafficBoundary, boundary)
+		}
+		n := len(samples)
+		s.advance(boundary)
+		drainSchedule(t, s)
+		s.advance(boundary.Add(time.Millisecond))
+		drainSchedule(t, s)
+		if len(samples) != n+1 || !samples[n].Equal(boundary) {
+			t.Fatalf("boundary samples = %v", samples)
+		}
+	}
+	midnight := start.Add(10 * time.Second)
+	check(midnight)
+	// The applied schedule resets at 08:01 Shanghai on the last day of
+	// February. Neither the ordinary cadence nor local midnight lands there.
+	flow := v1.DefaultTrafficSettings()
+	flow.Timezone, flow.ResetDay, flow.ResetHour, flow.ResetMinute = "Asia/Shanghai", 30, 8, 1
+	settings.Revision++
+	settings.Traffic = &flow
+	changed := midnight.Add(time.Second)
+	if err := s.settings(settings, changed); err != nil {
+		t.Fatal(err)
+	}
+	if !s.nextWake(changed).Equal(changed) {
+		t.Fatal("schedule change did not request an immediate traffic reading")
+	}
+	s.advance(changed)
+	drainSchedule(t, s)
+	if !samples[len(samples)-1].Equal(changed) {
+		t.Fatalf("no reading under the new schedule: %v", samples)
+	}
+	s.advance(start.Add(time.Minute))
+	drainSchedule(t, s)
+	check(midnight.Add(time.Minute))
+	if !s.trafficBoundary.Equal(midnight.Add(16 * time.Hour)) {
+		t.Fatalf("lost next Shanghai midnight: %v", s.trafficBoundary)
 	}
 }
 func TestTelemetryScheduleRenewalDuringFailedSend(t *testing.T) {

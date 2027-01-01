@@ -119,7 +119,7 @@ func (l *TrafficLedger) observeDaily(next *TrafficSnapshot, previous *TrafficSna
 		from = previous.SampledAt.Truncate(time.Millisecond)
 	}
 	if len(records) == 0 || at.Sub(from) > maxDailyRecords*24*time.Hour {
-		start, end := dailyInterval(at, l.settings.Timezone)
+		start, end := dailyInterval(at, next.Cycle.Timezone)
 		if start.After(at) || !end.After(at) || end.Sub(start) > 26*time.Hour {
 			return fmt.Errorf("invalid daily traffic interval")
 		}
@@ -144,7 +144,7 @@ func (l *TrafficLedger) observeDaily(next *TrafficSnapshot, previous *TrafficSna
 	d := &last
 	newDay := at.After(last.DayEnd)
 	if !at.Before(last.DayEnd) {
-		start, end := dailyInterval(at, l.settings.Timezone)
+		start, end := dailyInterval(at, next.Cycle.Timezone)
 		if start.IsZero() || start.After(at) || !end.After(at) || end.Sub(start) > 26*time.Hour {
 			return fmt.Errorf("invalid daily traffic boundary")
 		}

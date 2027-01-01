@@ -44,7 +44,7 @@ type TrafficSnapshot struct {
 // Observations serialize under a short lock. Persistence copies one coherent
 // snapshot and performs filesystem I/O outside the sampling lock.
 type TrafficLedger struct {
-	settings      v1.TelemetryTrafficSettings
+	active        trafficPeriod
 	mu            sync.Mutex
 	writer        chan struct{}
 	store         *Store
@@ -67,7 +67,7 @@ func NewTrafficLedger(panel, node string) (*TrafficLedger, error) {
 	if !config.ValidPanelOrigin(panel) || node == "" || len(node) > 128 {
 		return nil, fmt.Errorf("invalid traffic identity")
 	}
-	return &TrafficLedger{writer: make(chan struct{}, 1), panel: panel, node: node, settings: v1.DefaultTrafficSettings()}, nil
+	return &TrafficLedger{writer: make(chan struct{}, 1), panel: panel, node: node}, nil
 }
 func trafficMonth(at time.Time) time.Time {
 	at = at.UTC()
@@ -199,6 +199,9 @@ func (l *TrafficLedger) Restore(s TrafficSnapshot) error {
 		return fmt.Errorf("traffic restore requires a fresh ledger")
 	}
 	copy := cloneTraffic(s)
+	if l.active.cycle.Timezone == "" && copy.Cycle != nil {
+		l.active.cycle = *copy.Cycle
+	}
 	l.reportEnabled = len(copy.DailyReport) > 0
 	l.report = copy.DailyReport
 	if len(l.report) == 0 {
@@ -247,21 +250,16 @@ func (l *TrafficLedger) Observe(at time.Time, boot, filter string, interfaces []
 		if !at.After(previous.SampledAt) {
 			return l.unknown(at, filter), fmt.Errorf("traffic observation time did not advance")
 		}
-		months := 0
-		if next.MonthStart.Before(previous.MonthStart) {
-			months = -1
-		} else if next.MonthStart.After(previous.MonthStart) {
-			months = 1
-			if at.Sub(previous.SampledAt) > 32*24*time.Hour {
-				months = 2
-			}
-		}
-		if months < 0 {
-			return l.unknown(at, filter), fmt.Errorf("traffic month moved backward")
-		}
-		if months == 0 {
+		// A settings change can move the start in either direction. Receipts
+		// belong to one exact start, while a shorter ledger's measured bytes
+		// still belong to a period extended backwards.
+		sameStart := next.MonthStart.Equal(previous.MonthStart)
+		crossed := previous.SampledAt.Before(next.MonthStart)
+		if sameStart {
 			next.Calibrations = previous.Calibrations
 			next.CalibrationBefore = previous.CalibrationBefore
+		}
+		if !next.MonthStart.After(previous.MonthStart) {
 			next.RX = previous.RX
 			next.TX = previous.TX
 			for _, q := range previous.Quality {
@@ -270,11 +268,10 @@ func (l *TrafficLedger) Observe(at time.Time, boot, filter string, interfaces []
 				}
 			}
 		}
-		if months == 1 {
-			quality("boundary_estimated")
-		}
-		if months > 1 {
+		if crossed && at.Sub(previous.SampledAt) > 32*24*time.Hour {
 			quality("period_gap")
+		} else if !sameStart && at.After(next.MonthStart) && !previous.SampledAt.Equal(next.MonthStart) {
+			quality("boundary_estimated")
 		}
 		if previous.FilterRevision != filter {
 			quality("mixed_filter")
@@ -288,7 +285,9 @@ func (l *TrafficLedger) Observe(at time.Time, boot, filter string, interfaces []
 		}
 		for _, i := range interfaces {
 			last, exists := old[i.Name]
-			if months > 0 || boot != previous.BootID || previous.FilterRevision != filter {
+			// A changed start can predate the last reading. Count the delta
+			// when both readings are in this period, never split a spanning one.
+			if crossed || boot != previous.BootID || previous.FilterRevision != filter {
 				continue
 			}
 			if !exists || last.Ifindex != i.Ifindex {

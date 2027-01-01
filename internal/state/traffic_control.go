@@ -4,9 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	v1 "github.com/vioira/viorka-agent/protocol/v1"
 	"strconv"
 	"time"
+
+	v1 "github.com/vioira/viorka-agent/protocol/v1"
 )
 
 var ErrTrafficPeriod = errors.New("traffic period changed")
@@ -28,43 +29,27 @@ func validTrafficPeriod(s TrafficSnapshot) bool {
 	end, err := time.Parse(time.RFC3339, s.PeriodEnd)
 	return err == nil && !s.MonthStart.After(s.SampledAt) && end.After(s.SampledAt) && end.After(s.MonthStart) && end.Sub(s.MonthStart) <= 63*24*time.Hour
 }
+
+// Cache only boundaries computed from the applied schedule. Older checkpoints
+// can contain a shortened transition period even when Cycle matches exactly.
 func (l *TrafficLedger) period(at time.Time) trafficPeriod {
-	cycle := l.settings
-	if cycle.Timezone == "" {
-		cycle = v1.DefaultTrafficSettings()
+	p := &l.active
+	if p.cycle.Timezone == "" {
+		p.cycle = v1.DefaultTrafficSettings()
 	}
-	var oldEnd time.Time
-	if old := l.snapshot; old != nil {
-		oldCycle := v1.DefaultTrafficSettings()
-		if old.Cycle != nil {
-			oldCycle = *old.Cycle
-		}
-		// The active boundary is pinned to the snapshot. Only load timezone
-		// data for legacy snapshots or when computing a new period.
-		var err error
-		oldEnd, err = time.Parse(time.RFC3339, old.PeriodEnd)
-		if err != nil {
-			_, oldEnd = oldCycle.Period(old.SampledAt)
-		}
-		if at.Before(oldEnd) {
-			return trafficPeriod{old.MonthStart, oldEnd, oldCycle}
-		}
+	if at.Before(p.start) || !at.Before(p.end) {
+		p.start, p.end = p.cycle.Period(at)
 	}
-	// A schedule change never resets the active period. The first new period
-	// starts at the prior boundary, even when the next configured day is later.
-	start, end := cycle.Period(at)
-	if !oldEnd.IsZero() && start.Before(oldEnd) {
-		start = oldEnd
-	}
-	return trafficPeriod{start, end, cycle}
+	return *p
 }
+
 func (l *TrafficLedger) Configure(settings v1.TelemetryTrafficSettings) error {
 	if err := settings.Validate(); err != nil {
 		return err
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.settings = settings
+	l.active = trafficPeriod{cycle: settings}
 	return nil
 }
 
