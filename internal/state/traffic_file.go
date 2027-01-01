@@ -169,7 +169,7 @@ func (l *TrafficLedger) saveLocked(ctx context.Context, at time.Time, force bool
 	if l.reportEnabled {
 		snapshot.DailyReport = selectDaily(l.report, at)
 		if len(snapshot.DailyReport) == 0 {
-			snapshot.DailyReport = selectDaily(snapshot.Daily, at)
+			snapshot.DailyReport = l.nextDailyReport(snapshot.Daily, at)
 		}
 	}
 	work := &TrafficLedger{

@@ -5,6 +5,7 @@ import (
 	"errors"
 	v1 "github.com/vioira/viorka-agent/protocol/v1"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -550,5 +551,99 @@ func TestDailyCorrectionArrivesAfterRollover(t *testing.T) {
 	disk, _, err := store.readTrafficFile()
 	if err != nil || len(disk.LastSettledDaily) != 0 || len(disk.DailyReport) != 2 || disk.DailyReport[0].RXBytes != "153" || disk.DailyReport[1].RXBytes != "50" || disk.DailyReport[0].Revision <= canonical.Revision {
 		t.Fatal(disk, err)
+	}
+}
+
+func TestTrafficLedgersShareCounterGaps(t *testing.T) {
+	const boot = "11111111-1111-4111-8111-111111111111"
+	filter := strings.Repeat("a", 64)
+	at := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name, flag string
+		second     []TrafficInterface
+	}{
+		{"reset", "counter_reset", []TrafficInterface{{Name: "eth1", Ifindex: 3, RX: 1, TX: 900}}},
+		{"changed", "identity_changed", []TrafficInterface{{Name: "eth1", Ifindex: 4, RX: 800, TX: 900}}},
+		{"disappeared", "identity_changed", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := trafficTestLedger(t)
+			first := append(trafficTestInterface(100, 200), TrafficInterface{Name: "eth1", Ifindex: 3, RX: 500, TX: 600})
+			if _, err := l.Observe(at, boot, filter, first); err != nil {
+				t.Fatal(err)
+			}
+			// Two validated observations in a single wire millisecond.
+			for i := 1; i <= 2; i++ {
+				nics := append(trafficTestInterface(100+uint64(i*20), 200+uint64(i*30)), tc.second...)
+				m, err := l.Observe(at.Add(time.Duration(i)*400*time.Microsecond), boot, filter, nics)
+				if err != nil || *m.RXBytes != uint64(i*20) || *m.TXBytes != uint64(i*30) || !slices.Contains(m.Quality, tc.flag) {
+					t.Fatal(m, err)
+				}
+				d, err := l.PendingDaily()
+				if err != nil || len(d) != 1 || d[0].Quality != v1.DailyTrafficPartial || d[0].Revision != uint64(at.UnixMilli())+uint64(i) || !d[0].SampledAt.Equal(at) {
+					t.Fatal(d, err)
+				}
+				if i == 2 && (d[0].RXBytes != "40" || d[0].TXBytes != "60") {
+					t.Fatal(d[0])
+				}
+			}
+		})
+	}
+}
+
+func TestDailyReconcileRotatesOnlyAfterConfirmedConflicts(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	open := func() *TrafficLedger {
+		l, err := OpenTrafficLedger(store, "https://panel.test", "node")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	l := open()
+	now := time.Now().UTC()
+	start := now.Truncate(24*time.Hour).AddDate(0, 0, -33)
+	for i := range 34 {
+		if _, err = l.Observe(start.AddDate(0, 0, i), "11111111-1111-4111-8111-111111111111", strings.Repeat("a", 64), trafficTestInterface(uint64(i), uint64(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = l.PendingDailyReport(); err != nil {
+		t.Fatal(err)
+	}
+	for round, want := range []int{0, 15, 30, 0} {
+		if err = l.Save(ctx, now, true); err != nil {
+			t.Fatal(err)
+		}
+		sent, err := l.PendingDailyReport()
+		if err != nil || len(sent) < 2 || len(sent) > 16 || !sent[0].DayStart.Equal(start.AddDate(0, 0, want)) || !sent[len(sent)-1].DayStart.Equal(start.AddDate(0, 0, 33)) {
+			t.Fatalf("round %d: wrong pending batch %v %v", round, sent, err)
+		}
+		// Losing the receipt and restarting must preserve the exact batch.
+		l = open()
+		replay, err := l.PendingDailyReport()
+		if err != nil || !slices.EqualFunc(sent, replay, func(a, b *v1.TelemetryDailyTraffic) bool { return *a == *b }) {
+			t.Fatalf("round %d: replay changed: %v", round, err)
+		}
+		var acks []*v1.TelemetryDailyTrafficAck
+		for _, d := range sent {
+			ack := &v1.TelemetryDailyTrafficAck{DayStart: d.DayStart, Revision: d.Revision}
+			if d.DayStart.Before(start.AddDate(0, 0, 30)) {
+				ack.Conflict = "overlapping_interval"
+			}
+			acks = append(acks, ack)
+		}
+		if err = l.ReconcileDaily(ctx, sent, acks); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap, _ := l.Snapshot()
+	if len(snap.Daily) != 31 {
+		t.Fatalf("lost conflicts or failed to settle valid days: %d", len(snap.Daily))
 	}
 }

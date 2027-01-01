@@ -60,6 +60,7 @@ type TrafficLedger struct {
 	writeBlocked  error // protects an unsafe or externally replaced file
 	persistFailed bool
 	reportEnabled bool
+	retryAfter    time.Time                   // last conflicting closed day, only used to select a new durable report
 	report        []*v1.TelemetryDailyTraffic // immutable until its receipt is consumed
 }
 
@@ -223,6 +224,30 @@ func (l *TrafficLedger) unknown(at time.Time, filter string) *v1.TelemetryTraffi
 	return &v1.TelemetryTraffic{MonthStart: l.period(at).start, FilterRevision: filter, Quality: []string{"unknown"}}
 }
 
+// Both ledgers use the same validated interface deltas. A missing counter
+// invalidates that interface's interval, not the other interfaces' traffic.
+func interfaceDeltas(before, after []TrafficInterface) (rx, tx uint64, changed, reset bool) {
+	old := make(map[string]TrafficInterface, len(before))
+	for _, i := range before {
+		old[i.Name] = i
+	}
+	changed = len(before) != len(after)
+	for _, i := range after {
+		last, ok := old[i.Name]
+		if !ok || last.Ifindex != i.Ifindex {
+			changed = true
+			continue
+		}
+		if i.RX < last.RX || i.TX < last.TX {
+			reset = true
+			continue
+		}
+		rx += i.RX - last.RX
+		tx += i.TX - last.TX
+	}
+	return
+}
+
 // Observe accepts complete, identity-validated interface counters. A failed
 // network sample must not call Observe with an empty list as a substitute.
 func (l *TrafficLedger) Observe(at time.Time, boot, filter string, interfaces []TrafficInterface) (*v1.TelemetryTraffic, error) {
@@ -245,6 +270,7 @@ func (l *TrafficLedger) Observe(at time.Time, boot, filter string, interfaces []
 		}
 	}
 	previous := l.snapshot
+	var rx, tx, dailyQuality uint64
 	if previous != nil {
 		next.LastSettledDaily = previous.LastSettledDaily
 		if !at.After(previous.SampledAt) {
@@ -275,39 +301,37 @@ func (l *TrafficLedger) Observe(at time.Time, boot, filter string, interfaces []
 		}
 		if previous.FilterRevision != filter {
 			quality("mixed_filter")
-		}
-		old := map[string]TrafficInterface{}
-		for _, i := range previous.Interfaces {
-			old[i.Name] = i
+			dailyQuality |= v1.DailyTrafficMixedFilter
 		}
 		if boot != previous.BootID {
 			quality("identity_changed")
+			dailyQuality |= v1.DailyTrafficPartial
 		}
-		for _, i := range interfaces {
-			last, exists := old[i.Name]
-			// A changed start can predate the last reading. Count the delta
-			// when both readings are in this period, never split a spanning one.
-			if crossed || boot != previous.BootID || previous.FilterRevision != filter {
-				continue
+		if dailyQuality == 0 {
+			var changed, reset bool
+			rx, tx, changed, reset = interfaceDeltas(previous.Interfaces, interfaces)
+			if changed || reset {
+				dailyQuality |= v1.DailyTrafficPartial
 			}
-			if !exists || last.Ifindex != i.Ifindex {
-				quality("identity_changed")
-				continue
+			// Only deltas wholly inside the current billing period belong
+			// to it. The daily ledger is independent of this boundary.
+			if !crossed {
+				if changed {
+					quality("identity_changed")
+				}
+				if reset {
+					quality("counter_reset")
+				}
+				if rx > math.MaxInt64-next.RX || tx > math.MaxInt64-next.TX {
+					l.blocked = fmt.Errorf("monthly traffic counter overflow")
+					return l.unknown(at, filter), l.blocked
+				}
+				next.RX += rx
+				next.TX += tx
 			}
-			if i.RX < last.RX || i.TX < last.TX {
-				quality("counter_reset")
-				continue
-			}
-			rx, tx := i.RX-last.RX, i.TX-last.TX
-			if rx > math.MaxInt64-next.RX || tx > math.MaxInt64-next.TX {
-				l.blocked = fmt.Errorf("monthly traffic counter overflow")
-				return l.unknown(at, filter), l.blocked
-			}
-			next.RX += rx
-			next.TX += tx
 		}
 	}
-	if err := l.observeDaily(&next, previous); err != nil {
+	if err := l.observeDaily(&next, previous, rx, tx, dailyQuality); err != nil {
 		l.blocked = err
 		return l.unknown(at, filter), err
 	}
@@ -317,6 +341,6 @@ func (l *TrafficLedger) Observe(at time.Time, boot, filter string, interfaces []
 	if l.persistFailed {
 		q = append(q, "persist_failed")
 	}
-	rx, tx := next.RX, next.TX
+	rx, tx = next.RX, next.TX
 	return &v1.TelemetryTraffic{MonthStart: next.MonthStart, PeriodEnd: period.end, FilterRevision: filter, RXBytes: &rx, TXBytes: &tx, Quality: q}, nil
 }

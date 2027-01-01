@@ -66,15 +66,41 @@ func (s TelemetryTrafficSettings) Period(at time.Time) (time.Time, time.Time) {
 	}
 	local := at.In(loc)
 	boundary := func(y int, m time.Month) time.Time {
-		day := min(int(s.ResetDay), time.Date(y, m+1, 0, 0, 0, 0, 0, loc).Day())
-		return time.Date(y, m, day, int(s.ResetHour), int(s.ResetMinute), 0, 0, loc).UTC()
+		// Calendar length must not depend on the existence of local midnight.
+		day := min(int(s.ResetDay), time.Date(y, m+1, 0, 0, 0, 0, 0, time.UTC).Day())
+		wall := time.Date(y, m, day, int(s.ResetHour), int(s.ResetMinute), 0, 0, time.UTC)
+		t := time.Date(y, m, day, wall.Hour(), wall.Minute(), 0, 0, loc)
+		_, offset := t.Zone()
+		actual := t.UTC().Add(time.Duration(offset) * time.Second)
+		prev, next := t.ZoneBounds()
+		// Date can normalize a skipped wall time in either direction.
+		// Reset at the first valid instant following the gap.
+		if actual.Before(wall) && !next.IsZero() {
+			return next.UTC()
+		}
+		if actual.After(wall) && !prev.IsZero() {
+			return prev.UTC()
+		}
+		// During a fold Date may have picked the second occurrence.
+		if !prev.IsZero() {
+			_, old := prev.Add(-time.Nanosecond).Zone()
+			first := wall.Add(-time.Duration(old) * time.Second)
+			if old > offset && first.Before(prev) {
+				return first
+			}
+		}
+		return t.UTC()
 	}
 	y, m, _ := local.Date()
 	start := boundary(y, m)
 	if at.Before(start) {
 		return boundary(y, m-1), start
 	}
-	return start, boundary(y, m+1)
+	end := boundary(y, m+1)
+	if !at.Before(end) { // A fold can put the local date back in the previous month.
+		return end, boundary(y, m+2)
+	}
+	return start, end
 }
 func (c TrafficCalibration) Validate() error {
 	if c.PeriodStart.IsZero() || c.PeriodStart.Unix() < 0 {

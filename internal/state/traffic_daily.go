@@ -72,41 +72,11 @@ func localDailyInterval(local time.Time) (time.Time, time.Time) {
 	}
 	return start, end
 }
-func trafficDelta(previous *TrafficSnapshot, boot, filter string, interfaces []TrafficInterface) (uint64, uint64, uint64) {
-	if previous == nil {
-		return 0, 0, 0
-	}
-	var quality uint64
-	if previous.FilterRevision != filter {
-		quality |= v1.DailyTrafficMixedFilter
-	}
-	if previous.BootID != boot {
-		quality |= v1.DailyTrafficPartial
-	}
-	if quality != 0 {
-		return 0, 0, quality
-	}
-	old := map[string]TrafficInterface{}
-	for _, i := range previous.Interfaces {
-		old[i.Name] = i
-	}
-	var rx, tx uint64
-	for _, i := range interfaces {
-		last, ok := old[i.Name]
-		if !ok || last.Ifindex != i.Ifindex || i.RX < last.RX || i.TX < last.TX {
-			continue
-		}
-		rx += i.RX - last.RX
-		tx += i.TX - last.TX
-	}
-	return rx, tx, 0
-}
 
 // observeDaily runs under the ledger sampling lock. Only byte deltas enter the
 // daily ledger; monthly calibration and monthly resets never participate.
-func (l *TrafficLedger) observeDaily(next *TrafficSnapshot, previous *TrafficSnapshot) error {
+func (l *TrafficLedger) observeDaily(next, previous *TrafficSnapshot, rx, tx, quality uint64) error {
 	at := next.SampledAt.Truncate(time.Millisecond)
-	rx, tx, quality := trafficDelta(previous, next.BootID, next.FilterRevision, next.Interfaces)
 	var records []*v1.TelemetryDailyTraffic
 	if previous != nil {
 		records = previous.Daily
@@ -130,10 +100,8 @@ func (l *TrafficLedger) observeDaily(next *TrafficSnapshot, previous *TrafficSna
 		next.Daily = records
 		return nil
 	}
-	if !at.After(from) {
-		next.Daily = records
-		return nil
-	}
+	// Observe already checked the full-precision timestamps. Two observations
+	// in the same wire millisecond still have distinct counters and revisions.
 	// Observations are assigned to the interval containing the sampled counter.
 	// A sample exactly at a boundary closes the previous interval and creates an
 	// empty current interval. A late sample keeps the full observed delta in its
@@ -142,7 +110,7 @@ func (l *TrafficLedger) observeDaily(next *TrafficSnapshot, previous *TrafficSna
 	last := *records[len(records)-1]
 	records[len(records)-1] = &last
 	d := &last
-	newDay := at.After(last.DayEnd)
+	newDay := next.SampledAt.After(last.DayEnd)
 	if !at.Before(last.DayEnd) {
 		start, end := dailyInterval(at, next.Cycle.Timezone)
 		if start.IsZero() || start.After(at) || !end.After(at) || end.Sub(start) > 26*time.Hour {
@@ -227,6 +195,21 @@ func selectDaily(records []*v1.TelemetryDailyTraffic, at time.Time) []*v1.Teleme
 	return append(out, cloneDaily(records[len(records)-1:])...)
 }
 
+// A confirmed conflict must not monopolize the first 15 slots forever.
+// Keep the report chronological and always include the latest day. When
+// the cursor reaches the end we retry from the oldest outstanding day.
+func (l *TrafficLedger) nextDailyReport(records []*v1.TelemetryDailyTraffic, at time.Time) []*v1.TelemetryDailyTraffic {
+	if len(records) > 16 && !l.retryAfter.IsZero() {
+		for i, d := range records[:len(records)-1] {
+			if d.DayStart.After(l.retryAfter) {
+				records = records[i:]
+				break
+			}
+		}
+	}
+	return selectDaily(records, at)
+}
+
 // AcknowledgeDaily only removes ended records with the exact acknowledged version.
 // Removal is persisted by the next save. A crash before that simply replays it.
 func (l *TrafficLedger) AcknowledgeDaily(acks []*v1.TelemetryDailyTrafficAck) {
@@ -305,11 +288,15 @@ func (l *TrafficLedger) ReconcileDaily(ctx context.Context, sent []*v1.Telemetry
 	next := cloneTraffic(*l.snapshot)
 	force := false
 	var settled []*v1.TelemetryDailyTraffic
+	var retryAfter time.Time
 	keep := next.Daily[:0]
 	for i, d := range next.Daily {
 		key := d.DayStart.UnixMilli()
 		ack := results[key]
 		base := submitted[key]
+		if ack != nil && ack.Conflict != "" && d.DayStart.Before(l.report[len(l.report)-1].DayStart) {
+			retryAfter = d.DayStart
+		}
 		if ack != nil && ack.Conflict == "" && d.DayEnd.Equal(base.DayEnd) {
 			closed := i < len(next.Daily)-1
 			if ack.Correction != nil {
@@ -333,6 +320,7 @@ func (l *TrafficLedger) ReconcileDaily(ctx context.Context, sent []*v1.Telemetry
 		next.LastSettledDaily = settled
 	}
 	l.snapshot, l.report, l.dirty = &next, nil, true
+	l.retryAfter = retryAfter
 	if force {
 		return l.saveLocked(ctx, time.Now(), true)
 	}

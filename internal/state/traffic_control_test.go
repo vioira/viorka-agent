@@ -292,3 +292,47 @@ func TestTrafficCalibrationDurableIdempotencyAndCycleChange(t *testing.T) {
 		t.Fatal("expired calibration accepted")
 	}
 }
+
+func TestCalibrationResolvesOnlyPriorMonthlyGaps(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	l, err := OpenTrafficLedger(store, "https://panel.test", "node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC().Truncate(24 * time.Hour)
+	observe := func(i int, n uint64) *v1.TelemetryTraffic {
+		v, err := l.Observe(at.Add(time.Duration(i)*time.Second), "11111111-1111-4111-8111-111111111111", strings.Repeat("a", 64), trafficTestInterface(n, n))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	observe(0, 1000)
+	before := observe(1, 100)
+	if !slices.Contains(before.Quality, "counter_reset") {
+		t.Fatal(before)
+	}
+	cal := v1.TrafficCalibration{PeriodStart: before.MonthStart, RXBytes: "60", TXBytes: "70"}
+	if err := l.Calibrate(t.Context(), "key", cal, at.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	after := observe(3, 101)
+	if len(after.Quality) != 0 || *after.RXBytes != 61 || *after.TXBytes != 71 {
+		t.Fatal(after)
+	}
+	snap, _ := l.Snapshot()
+	if snap.Daily[0].Quality&v1.DailyTrafficPartial == 0 {
+		t.Fatal("calibration changed daily coverage")
+	}
+	observe(4, 50)
+	if err := l.Calibrate(t.Context(), "key", cal, at.Add(5*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if v := observe(6, 51); !slices.Contains(v.Quality, "counter_reset") || *v.RXBytes != 62 {
+		t.Fatal(v)
+	}
+}

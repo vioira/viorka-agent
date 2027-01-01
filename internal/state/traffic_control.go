@@ -120,6 +120,9 @@ func (l *TrafficLedger) calibration(ctx context.Context, key string, c v1.Traffi
 	next.Calibrations[key] = c
 	next.RX, _ = v1.TrafficBytes(c.RXBytes)
 	next.TX, _ = v1.TrafficBytes(c.TXBytes)
+	// An explicit correction replaces the whole period total. Keep daily
+	// quality intact and never clear new gaps on an idempotent replay.
+	next.Quality = []string{}
 	l.snapshot = &next
 	l.dirty = true
 	return &before, l.saveLocked(ctx, at, true)
